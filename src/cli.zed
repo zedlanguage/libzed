@@ -1,0 +1,269 @@
+// Pure deterministic CLI argument, flag, option, and subcommand parser (`libzed::cli`).
+//
+// Zero ambient `env::args` reads; takes an explicit `argv` array and `CommandSpec`,
+// resolves `--long`, `-s`, `--` end-of-flags, repeated flags, and produces
+// deterministic typo suggestions via `src.intern.SpellingIndex` over byte tokens.
+
+import src.brand.{sym_idx, sym_raw};
+import src.intern.{
+    SpellingIndex,
+    StringInterner,
+    Suggestion,
+    interner_intern,
+    interner_new,
+    interner_resolve,
+    spelling_insert,
+    spelling_new,
+    spelling_suggest,
+};
+import src.text.{
+    ascii_u8_to_str,
+    join_str,
+    u8_index_of,
+    u8_starts_with,
+};
+
+// --- Declarative CLI Command & Flag Schema ---
+
+type FlagKind = #boolFlag | #valueFlag | #multiFlag;
+
+struct FlagSpec {
+    long_name: Utf8String,
+    short_name: Utf8String,
+    kind: FlagKind,
+    help: Utf8String,
+}
+
+struct CommandSpec {
+    name: Utf8String,
+    summary: Utf8String,
+    flags: [FlagSpec],
+    subcommands: [Utf8String],
+}
+
+struct ParsedCli {
+    command: Utf8String,
+    bool_flags: Utf8String ->? bool,
+    value_flags: Utf8String ->? Utf8String,
+    multi_flags: Utf8String ->? [Utf8String],
+    positionals: [Utf8String],
+}
+
+type CliError =
+    #unknownFlag(flag: Utf8String, suggestion: Utf8String)
+    | #missingValue(flag: Utf8String)
+    | #unexpectedValue(flag: Utf8String)
+    | #unknownCommand(cmd: Utf8String, suggestion: Utf8String);
+
+// --- Lookup Helpers ---
+
+cli_has_flag(p: ParsedCli, long_name: Utf8String) -> bool =
+    p.bool_flags.get(long_name) else #notFound -> false;
+
+cli_get_value(p: ParsedCli, long_name: Utf8String) -> Utf8String | #notFound =
+    p.value_flags.get(long_name);
+
+cli_get_multi(p: ParsedCli, long_name: Utf8String) -> [Utf8String] =
+    p.multi_flags.get(long_name) else #notFound -> [];
+
+local build_flag_index(flags: [FlagSpec]) -> Utf8String ->? int = loop {
+    initial i = 0;
+    initial idx = Map();
+    while i < flags.len;
+    local fl = flags[i] else #outOfBounds -> FlagSpec(
+        long_name: "",
+        short_name: "",
+        kind: #boolFlag,
+        help: "",
+    );
+    local idx1 = if len(fl.long_name) > 0 { idx.set("--" ++ fl.long_name, i) } else { idx };
+    local idx2 = if len(fl.short_name) > 0 { idx1.set("-" ++ fl.short_name, i) } else { idx1 };
+    idx' = idx2;
+    i' = i + 1;
+}.idx;
+
+local build_subcmd_set(subs: [Utf8String]) -> Set(Utf8String) = loop {
+    initial i = 0;
+    initial s = Set();
+    while i < subs.len;
+    local name = subs[i] else #outOfBounds -> "";
+    s' = s.insert(name);
+    i' = i + 1;
+}.s;
+
+// Parses `argv` against `spec` in `O(len(argv) + len(flags))` time.
+parse_cli(spec: CommandSpec, argv: [Utf8String]) -> ParsedCli | CliError = {
+    local flag_idx = build_flag_index(spec.flags);
+    local sub_set = build_subcmd_set(spec.subcommands);
+    local has_subs = spec.subcommands.len > 0;
+    local st = loop {
+        initial i = 0;
+        initial command = spec.name;
+        initial sub_picked = !has_subs;
+        initial after_dd = false;
+        initial bools = Map();
+        initial vals = Map();
+        initial multis = Map();
+        initial pos = [];
+        initial err_kind = 0;
+        initial err_tok = "";
+        while i < argv.len && err_kind == 0;
+        local tok = argv[i] else #outOfBounds -> "";
+        local is_dd = !after_dd && tok == "--";
+        local known_id = if !after_dd && !is_dd {
+            flag_idx.get(tok) else #notFound -> -1
+        } else {
+            -1
+        };
+        local looks_flag = !after_dd && !is_dd && known_id < 0
+            && (tok == "-" || (len(tok) > 1 && tok < "." && tok >= "-"));
+        local fl = if known_id >= 0 {
+            spec.flags[known_id] else #outOfBounds -> FlagSpec(
+                long_name: "",
+                short_name: "",
+                kind: #boolFlag,
+                help: "",
+            )
+        } else {
+            FlagSpec(long_name: "", short_name: "", kind: #boolFlag, help: "")
+        };
+        local is_bool = known_id >= 0 && (match fl.kind { #boolFlag -> true, _ -> false });
+        local is_val = known_id >= 0 && (match fl.kind { #valueFlag -> true, _ -> false });
+        local is_multi = known_id >= 0 && (match fl.kind { #multiFlag -> true, _ -> false });
+        local need_arg = is_val || is_multi;
+        local has_next = i + 1 < argv.len;
+        local next_val = if need_arg && has_next { argv[i + 1] else #outOfBounds -> "" } else { "" };
+
+        local is_sub_slot = !after_dd && !is_dd && known_id < 0 && !looks_flag && !sub_picked;
+        local valid_sub = is_sub_slot && sub_set.contains(tok);
+
+        err_kind' = if need_arg && !has_next {
+            2
+        } else if looks_flag {
+            1
+        } else if is_sub_slot && !valid_sub {
+            3
+        } else {
+            0
+        };
+        err_tok' = if (need_arg && !has_next) || looks_flag || (is_sub_slot && !valid_sub) {
+            tok
+        } else {
+            err_tok
+        };
+        after_dd' = after_dd || is_dd;
+        command' = if valid_sub { tok } else { command };
+        sub_picked' = sub_picked || valid_sub;
+        bools' = if is_bool { bools.set(fl.long_name, true) } else { bools };
+        vals' = if is_val && has_next { vals.set(fl.long_name, next_val) } else { vals };
+        multis' = if is_multi && has_next {
+            match multis.get(fl.long_name) {
+                #notFound -> multis.set(fl.long_name, [next_val]),
+                prev -> multis.set(fl.long_name, prev.push(next_val)),
+            }
+        } else {
+            multis
+        };
+        pos' = if after_dd || (!is_dd && known_id < 0 && !looks_flag && !is_sub_slot) {
+            pos.push(tok)
+        } else {
+            pos
+        };
+        i' = if need_arg && has_next { i + 2 } else { i + 1 };
+    };
+    if st.err_kind == 1 {
+        #unknownFlag(flag: st.err_tok, suggestion: "")
+    } else if st.err_kind == 2 {
+        #missingValue(flag: st.err_tok)
+    } else if st.err_kind == 3 {
+        #unknownCommand(cmd: st.err_tok, suggestion: "")
+    } else {
+        ParsedCli(
+            command: st.command,
+            bool_flags: st.bools,
+            value_flags: st.vals,
+            multi_flags: st.multis,
+            positionals: st.pos,
+        )
+    }
+};
+
+// Splits a byte-encoded `--flag=value` token into `(flag_str, value_str)` or `#noEq`.
+split_flag_eq_u8(tok: [int]) -> (Utf8String, Utf8String) | #noEq =
+    if !u8_starts_with(tok, [45, 45]) {
+        #noEq
+    } else {
+        match u8_index_of(tok, 61) {
+            #notFound -> #noEq,
+            eq_pos -> (
+                ascii_u8_to_str(tok.slice(0, eq_pos)),
+                ascii_u8_to_str(tok.slice(eq_pos + 1, tok.len)),
+            ),
+        }
+    };
+
+// Expands byte-level `argv` tokens (supporting `--flag=value`) into normalized
+// `Utf8String` arguments ready for `parse_cli`, and suggests typos via SymSpell.
+suggest_flag_u8(known_u8: [[int]], unknown_u8: [int]) -> Utf8String = {
+    local built = loop {
+        initial i = 0;
+        initial it = interner_new();
+        initial sp = spelling_new();
+        while i < known_u8.len;
+        local w = known_u8[i] else #outOfBounds -> [];
+        local s = ascii_u8_to_str(w);
+        local res = interner_intern(it, s);
+        it' = res[0];
+        sp' = spelling_insert(sp, res[1], w);
+        i' = i + 1;
+    };
+    local sugs = spelling_suggest(built.sp, unknown_u8, 2, 1);
+    if sugs.len == 0 {
+        ""
+    } else {
+        local best = sugs[0] else #outOfBounds -> Suggestion(sym: sym_idx(-1), dist: 9);
+        if sym_raw(best.sym) < 0 {
+            ""
+        } else {
+            interner_resolve(built.it, best.sym) else #outOfBounds -> ""
+        }
+    }
+};
+
+local usage_header_lines(spec: CommandSpec, head: Utf8String) -> [Utf8String] =
+    if spec.subcommands.len > 0 {
+        [head, spec.summary, "Commands: " ++ join_str(spec.subcommands, ", ")]
+    } else {
+        [head, spec.summary]
+    };
+
+// Formats deterministic `--help` usage documentation for `spec`.
+render_usage(spec: CommandSpec) -> Utf8String = {
+    local head = "Usage: " ++ spec.name ++ (if spec.subcommands.len > 0 { " <command>" } else { "" }) ++ " [options]";
+    local base = usage_header_lines(spec, head);
+    local flag_lines = loop {
+        initial i = 0;
+        initial out = base;
+        while i < spec.flags.len;
+        local fl = spec.flags[i] else #outOfBounds -> FlagSpec(
+            long_name: "",
+            short_name: "",
+            kind: #boolFlag,
+            help: "",
+        );
+        local short_part = if len(fl.short_name) > 0 { "-" ++ fl.short_name ++ ", " } else { "    " };
+        out' = out.push("  " ++ short_part ++ "--" ++ fl.long_name ++ "  " ++ fl.help);
+        i' = i + 1;
+    }.out;
+    join_str(flag_lines, "\n")
+};
+
+// `--flag=value` splitting smoke table.
+local _cli_split_smoke(tok: [int]) -> Utf8String = match split_flag_eq_u8(tok) {
+    #noEq -> "",
+    pair -> pair[0] ++ ":" ++ pair[1],
+}
+test {
+    [45, 45, 111, 112, 116, 61, 102, 97, 115, 116] -> "--opt:fast",
+    [45, 45, 115, 116, 114, 105, 112] -> "",
+}

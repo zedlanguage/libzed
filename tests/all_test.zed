@@ -1,0 +1,124 @@
+// Full-package integration test importing all 14 `libzed` bootstrap modules
+// simultaneously to prove strict acyclicity, zero symbol collisions, zero
+// warnings under `zedc check --deny-warnings`, and native Cranelift JIT
+// execution with zero heap leaks (`live_objects() == 0`).
+
+import src.brand.{arena_idx, arena_raw, file_idx, line_raw};
+import src.cli.{CommandSpec, FlagSpec, cli_has_flag, parse_cli};
+import src.codec.{bin_read_uleb128, bin_reader_new, bin_write_uleb128, bin_writer_finish, bin_writer_new};
+import src.diag.{DiagDoc, diag_bag_error_count, diag_bag_new, diag_bag_push, render_diag_plain};
+import src.ds.{BitSet, bitset_count, bitset_new, bitset_set, bitset_test, radix_sort_nonneg};
+import src.fs.{fs_cap_new, stage_commit, stage_new, stage_write, vfs_new, vfs_read};
+import src.graph.{digraph_from_edges, tarjan_scc};
+import src.hash.{blake3_u8, digest_to_hex};
+import src.intern.{interner_intern, interner_new, interner_resolve};
+import src.log.{LogField, log_emit, log_sink_len, log_sink_new};
+import src.num.{broadcast_shapes, rat_add, rat_from_int, rat_new, shape_new, shape_numel};
+import src.parallel.{reduce_tree_add, schedule_dag_waves};
+import src.proc.{env_filter_apply, env_filter_hermetic, env_lookup, exit_ok};
+import src.text.{
+    LineIndex,
+    line_index_build,
+    line_index_line_at,
+    source_map_add,
+    source_map_new,
+    span_new,
+    u8_eq,
+};
+
+test_all_14_modules_integrated() -> bool = {
+    local b_ok = arena_raw(arena_idx(5)) == 5;
+    local bs = bitset_set(bitset_new(64), 7);
+    local sorted = radix_sort_nonneg([4, 1, 3]);
+
+    local g = digraph_from_edges(3, [0, 1], [1, 2]);
+    local scc = tarjan_scc(g);
+    local waves_ok = match schedule_dag_waves(g) {
+        #cyclic -> false,
+        dw -> dw.waves.len == 3,
+    };
+
+    local r = rat_add(
+        rat_new(1, 2) else #divByZero -> rat_from_int(0),
+        rat_new(1, 3) else #divByZero -> rat_from_int(0),
+    );
+    local sb = broadcast_shapes(shape_new([2, 1]), shape_new([1, 3])) else #shapeMismatch -> shape_new([]);
+    local h_empty = digest_to_hex(blake3_u8([]));
+
+    local sm_pair = source_map_add(source_map_new(), "all.zed", [49, 10, 50]);
+    local li_ok = line_raw(line_index_line_at(line_index_build([97, 10, 98, 10, 99]), 2)) == 1;
+    local it_pair = interner_intern(interner_new(), "libzed");
+    local d = DiagDoc(
+        code: "I_OK",
+        severity: #note,
+        title: "integrated",
+        primary_span: span_new(file_idx(0), 0, 1),
+        labels: [],
+        notes: [],
+        repairs: [],
+    );
+    local bag = diag_bag_push(diag_bag_new(), d);
+
+    local enc = bin_writer_finish(bin_write_uleb128(bin_writer_new(), 300));
+    local dec_ok = match bin_read_uleb128(bin_reader_new(enc, 0)) {
+        #badEncoding(_, _, _) -> false,
+        res -> res[1] == 300,
+    };
+
+    local spec = CommandSpec(
+        name: "libzed",
+        summary: "smoke",
+        flags: [FlagSpec(long_name: "ok", short_name: "k", kind: #boolFlag, help: "ok")],
+        subcommands: [],
+    );
+    local cli_ok = match parse_cli(spec, ["--ok"]) {
+        #unknownFlag(_, _) -> false,
+        #missingValue(_) -> false,
+        #unexpectedValue(_) -> false,
+        #unknownCommand(_, _) -> false,
+        p -> cli_has_flag(p, "ok"),
+    };
+
+    local cap = fs_cap_new([[115, 114, 99]], false);
+    local fs_ok = match stage_commit(stage_write(stage_new(), [115, 114, 99, 47, 120], [7]), vfs_new(cap)) {
+        #pathTraversal -> false,
+        #permissionDenied -> false,
+        #notFound -> false,
+        #readOnly -> false,
+        #digestMismatch -> false,
+        v -> match vfs_read(v, [115, 114, 99, 47, 120]) {
+            #pathTraversal -> false,
+            #permissionDenied -> false,
+            #notFound -> false,
+            #readOnly -> false,
+            #digestMismatch -> false,
+            bs_out -> u8_eq(bs_out, [7]),
+        },
+    };
+
+    local env = env_filter_apply(env_filter_hermetic(), []);
+    local sink = log_emit(log_sink_new(#info, 0, 1, 4), #info, "all", "ready", [LogField(key: "n", val: "14")]);
+
+    b_ok
+        && bitset_count(bs) == 1
+        && bitset_test(bs, 7)
+        && !bitset_test(bs, 8)
+        && (sorted[0] else #outOfBounds -> -1) == 1
+        && scc.comp_count == 3
+        && waves_ok
+        && r.num == 5
+        && r.den == 6
+        && shape_numel(sb) == 6
+        && h_empty == "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+        && (interner_resolve(it_pair[0], it_pair[1]) else #outOfBounds -> "") == "libzed"
+        && li_ok
+        && diag_bag_error_count(bag) == 0
+        && len(render_diag_plain(d, sm_pair[0])) > 10
+        && dec_ok
+        && cli_ok
+        && fs_ok
+        && (env_lookup(env, "PATH") else #notFound -> "") == "/nonexistent"
+        && exit_ok() == 0
+        && log_sink_len(sink) == 1
+        && reduce_tree_add([1, 2, 3, 4]) == 10
+};

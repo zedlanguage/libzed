@@ -1,0 +1,332 @@
+// Comprehensive Phase 3 (`R8-00/libzed-io-sys`) verification suite covering
+// `src.fs`, `src.proc`, `src.log`, and `src.parallel`.
+
+import src.fs.{
+    fs_cap_can_read,
+    fs_cap_can_write,
+    fs_cap_new,
+    normalize_path_u8,
+    path_extension_u8,
+    path_is_under_u8,
+    path_join_u8,
+    path_parent_u8,
+    stage_commit,
+    stage_delete,
+    stage_len,
+    stage_new,
+    stage_write,
+    stage_write_checked,
+    vfs_delete,
+    vfs_exists,
+    vfs_file_digest,
+    vfs_new,
+    vfs_read,
+    vfs_write,
+};
+import src.graph.{digraph_from_edges};
+import src.hash.{blake3_u8, digest_eq};
+import src.log.{
+    LogField,
+    LogRecord,
+    format_log_json,
+    format_log_plain,
+    log_emit,
+    log_enabled,
+    log_level_name,
+    log_level_rank,
+    log_sink_dropped,
+    log_sink_len,
+    log_sink_new,
+};
+import src.parallel.{
+    ChunkSpan,
+    budget_charge,
+    budget_new,
+    budget_remaining_mem,
+    budget_remaining_work,
+    choose_fork_mode,
+    partition_chunks,
+    reduce_tree_add,
+    reduce_tree_f64_add,
+    reduce_tree_max,
+    schedule_dag_waves,
+    wq_is_empty,
+    wq_len,
+    wq_new,
+    wq_pop,
+    wq_push,
+};
+import src.proc.{
+    EnvVar,
+    ProcOutput,
+    env_filter_allow,
+    env_filter_apply,
+    env_filter_hermetic,
+    env_filter_set,
+    env_lookup,
+    exit_err,
+    exit_ok,
+    exit_usage,
+    mock_proc_new,
+    mock_proc_register,
+    mock_proc_run,
+    proc_cap_allow_program,
+    proc_cap_deny_all,
+    proc_cap_new,
+    proc_cap_validate,
+    proc_output_ok,
+    proc_spec_new,
+};
+import src.text.{ascii_u8_to_str, u8_eq};
+
+test_fs_paths_and_atomic_stage() -> bool = {
+    // Path join & normalization, hidden dotfiles, traversal rejection.
+    local joined_ok = match path_join_u8([115, 114, 99], [46, 47, 100, 115, 46, 122, 101, 100]) {
+        #pathTraversal -> false,
+        p -> ascii_u8_to_str(p) == "src/ds.zed"
+            && ascii_u8_to_str(path_parent_u8(p)) == "src"
+            && ascii_u8_to_str(path_extension_u8(p)) == "zed",
+    };
+    local hidden_no_ext = path_extension_u8([115, 114, 99, 47, 46, 103, 105, 116, 105, 103, 110, 111, 114, 101]).len == 0;
+    local abs_ok = match normalize_path_u8([47, 97, 47, 47, 98, 47, 46, 46, 47, 99]) {
+        #pathTraversal -> false,
+        p -> ascii_u8_to_str(p) == "/a/c"
+            && path_is_under_u8(p, [47, 97])
+            && !path_is_under_u8(p, [47, 97, 50]),
+    };
+
+    // Read-only capability blocks writes while allowing reads.
+    local ro_cap = fs_cap_new([[115, 114, 99]], true);
+    local ro_blocks = match vfs_write(vfs_new(ro_cap), [115, 114, 99, 47, 97], [1]) {
+        #readOnly -> true,
+        _ -> false,
+    };
+
+    // Multi-op atomic staging: write + checked overwrite + delete; rollback on mid-stage error.
+    local rw_cap = fs_cap_new([[115, 114, 99]], false);
+    local v0 = vfs_new(rw_cap);
+    local pa = [115, 114, 99, 47, 97];
+    local pb = [115, 114, 99, 47, 98];
+    local bad_p = [101, 116, 99, 47, 120];
+    local s1 = stage_write(stage_write(stage_new(), pa, [10, 20]), pb, [30]);
+    local v1 = match stage_commit(s1, v0) {
+        #pathTraversal -> v0,
+        #permissionDenied -> v0,
+        #notFound -> v0,
+        #readOnly -> v0,
+        #digestMismatch -> v0,
+        v -> v,
+    };
+    local dig_a = match vfs_file_digest(v1, pa) {
+        #pathTraversal -> blake3_u8([]),
+        #permissionDenied -> blake3_u8([]),
+        #notFound -> blake3_u8([]),
+        #readOnly -> blake3_u8([]),
+        #digestMismatch -> blake3_u8([]),
+        d -> d,
+    };
+    local s2 = stage_delete(stage_write_checked(stage_new(), pa, [40], dig_a), pb);
+    local v2_ok = match stage_commit(s2, v1) {
+        #pathTraversal -> false,
+        #permissionDenied -> false,
+        #notFound -> false,
+        #readOnly -> false,
+        #digestMismatch -> false,
+        v2 -> !vfs_exists(v2, pb)
+            && match vfs_read(v2, pa) {
+                #pathTraversal -> false,
+                #permissionDenied -> false,
+                #notFound -> false,
+                #readOnly -> false,
+                #digestMismatch -> false,
+                bs -> u8_eq(bs, [40]),
+            },
+    };
+    // Stage with second op out-of-scope must fail atomically with `#permissionDenied`.
+    local s_fail = stage_write(stage_write(stage_new(), pa, [99]), bad_p, [1]);
+    local fail_atomic = match stage_commit(s_fail, v1) {
+        #permissionDenied -> true,
+        _ -> false,
+    };
+    local del_ok = match vfs_delete(v1, pb) {
+        #pathTraversal -> false,
+        #permissionDenied -> false,
+        #notFound -> false,
+        #readOnly -> false,
+        #digestMismatch -> false,
+        vd -> !vfs_exists(vd, pb),
+    };
+
+    // Empty prefix must never grant access; distinct non-ASCII UTF-8 paths never collide.
+    local empty_pref_blocked = !path_is_under_u8([47, 101, 116, 99], []);
+    local u_alpha = [115, 114, 99, 47, 206, 177];
+    local u_beta = [115, 114, 99, 47, 206, 178];
+    local utf8_distinct = match vfs_write(v0, u_alpha, [1]) {
+        #pathTraversal -> false,
+        #permissionDenied -> false,
+        #notFound -> false,
+        #readOnly -> false,
+        #digestMismatch -> false,
+        va -> !vfs_exists(va, u_beta),
+    };
+
+    joined_ok
+        && hidden_no_ext
+        && abs_ok
+        && empty_pref_blocked
+        && utf8_distinct
+        && fs_cap_can_read(ro_cap, [115, 114, 99, 47, 97])
+        && !fs_cap_can_write(ro_cap, [115, 114, 99, 47, 97])
+        && ro_blocks
+        && stage_len(s1) == 2
+        && digest_eq(dig_a, blake3_u8([10, 20]))
+        && v2_ok
+        && fail_atomic
+        && del_ok
+};
+
+test_proc_hermetic_and_caps() -> bool = {
+    local filt = env_filter_set(
+        env_filter_allow(env_filter_hermetic(), "ALLOW_ME"),
+        "ZED_SEED",
+        "42",
+    );
+    local env = env_filter_apply(
+        filt,
+        [
+            EnvVar(key: "ALLOW_ME", val: "yes"),
+            EnvVar(key: "DROP_ME", val: "no"),
+            EnvVar(key: "PATH", val: "/bin"),
+        ],
+    );
+    local deny_all = proc_cap_deny_all();
+    local cap = proc_cap_allow_program(proc_cap_new(1000, false), "zedc");
+    local spec = proc_spec_new("zedc", ["check", "a.zed"], ".") with { timeout_ms = 500 };
+    local spec_slow = spec with { timeout_ms = 5000 };
+
+    local deny_hit = match proc_cap_validate(deny_all, spec) {
+        #programNotAllowed(p) -> p == "zedc",
+        _ -> false,
+    };
+    local timeout_hit = match proc_cap_validate(cap, spec_slow) {
+        #timeoutExceeded(req, lim) -> req == 5000 && lim == 1000,
+        _ -> false,
+    };
+    local runner = mock_proc_register(
+        mock_proc_new(),
+        "zedc",
+        ProcOutput(exit_code: exit_ok(), stdout: [48], stderr: []),
+    );
+    local run_ok = match mock_proc_run(runner, cap, spec) {
+        #programNotAllowed(_) -> false,
+        #networkDenied -> false,
+        #timeoutExceeded(_, _) -> false,
+        #notStubbed(_) -> false,
+        out -> proc_output_ok(out),
+    };
+    local not_stubbed = match mock_proc_run(
+        mock_proc_new(),
+        proc_cap_allow_program(cap, "other"),
+        proc_spec_new("other", [], ".") with { timeout_ms = 100 },
+    ) {
+        #notStubbed(p) -> p == "other",
+        _ -> false,
+    };
+
+    local spec_neg = spec with { timeout_ms = -5 };
+    local neg_timeout_hit = match proc_cap_validate(cap, spec_neg) {
+        #timeoutExceeded(req, lim) -> req == -5 && lim == 1000,
+        _ -> false,
+    };
+
+    exit_ok() == 0
+        && exit_err() == 1
+        && exit_usage() == 2
+        && neg_timeout_hit
+        && (env_lookup(env, "PATH") else #notFound -> "") == "/nonexistent"
+        && (env_lookup(env, "ALLOW_ME") else #notFound -> "") == "yes"
+        && (env_lookup(env, "ZED_SEED") else #notFound -> "") == "42"
+        && match env_lookup(env, "DROP_ME") { #notFound -> true, _ -> false }
+        && deny_hit
+        && timeout_hit
+        && run_ok
+        && not_stubbed
+};
+
+test_log_and_parallel() -> bool = {
+    // Log filtering, `#off` suppression, bounded ring eviction, plain & JSON formatting.
+    local s_off = log_emit(log_sink_new(#off, 0, 10, 4), #error, "sys", "silent", []);
+    local s0 = log_sink_new(#warn, 500, 25, 2);
+    local s1 = log_emit(s0, #info, "a", "drop", []);
+    local s2 = log_emit(s1, #warn, "b", "w1", [LogField(key: "k", val: "1")]);
+    local s3 = log_emit(s2, #error, "c", "e1", []);
+    local s4 = log_emit(s3, #error, "d", "e2", [LogField(key: "code", val: "E1")]);
+    local last = s4.records[1] else #outOfBounds -> LogRecord(
+        seq: -1,
+        timestamp_ns: 0,
+        level: #off,
+        target: "",
+        message: "",
+        fields: [],
+    );
+
+    // Parallel chunks, fork modes, work queue compaction, DAG waves, canonical reductions.
+    local guarded = match choose_fork_mode(60, 30, 4) { #guarded(t) -> t == 30, _ -> false };
+    local chunks = partition_chunks(11, 4);
+    local total_covered = loop {
+        initial i = 0;
+        initial sum = 0;
+        while i < chunks.len;
+        local c = chunks[i] else #outOfBounds -> ChunkSpan(worker: 0, start: 0, end: 0);
+        sum' = sum + (c.end - c.start);
+        i' = i + 1;
+    }.sum;
+
+    local b_work_err = match budget_charge(budget_new(10, 100), 11, 0) {
+        #workLimitExceeded -> true,
+        _ -> false,
+    };
+    local b_ok = match budget_charge(budget_new(50, 200), 20, 80) {
+        #workLimitExceeded -> budget_new(0, 0),
+        #memoryLimitExceeded -> budget_new(0, 0),
+        b -> b,
+    };
+
+    local q0 = wq_push(wq_push(wq_push(wq_new(), 1), 2), 3);
+    local q_len_ok = wq_len(q0) == 3 && !wq_is_empty(q0);
+    local pop1 = match wq_pop(q0) { #empty -> false, p -> p[1] == 1 && wq_len(p[0]) == 2 };
+
+    // 6-node layered DAG: 0 -> 2, 1 -> 2, 2 -> 3, 2 -> 4, 3 -> 5, 4 -> 5.
+    local g = digraph_from_edges(6, [0, 1, 2, 2, 3, 4], [2, 2, 3, 4, 5, 5]);
+    local waves_ok = match schedule_dag_waves(g) {
+        #cyclic -> false,
+        dw -> dw.scheduled_count == 6 && dw.waves.len == 4,
+    };
+
+    // Tree reduction determinism.
+    local xs_f = [0.125, 0.25, 0.5, 1.0, 2.0, 4.0];
+
+    !log_enabled(#off, #error)
+        && log_level_rank(#trace) == 0
+        && log_level_name(#warn) == "WARN"
+        && log_sink_len(s_off) == 0
+        && log_sink_len(s1) == 0
+        && log_sink_len(s4) == 2
+        && log_sink_dropped(s4) == 1
+        && last.seq == 2
+        && last.timestamp_ns == 550
+        && len(format_log_plain(last)) > 20
+        && len(format_log_json(last)) > 40
+        && guarded
+        && chunks.len == 4
+        && total_covered == 11
+        && b_work_err
+        && budget_remaining_work(b_ok) == 30
+        && budget_remaining_mem(b_ok) == 120
+        && q_len_ok
+        && pop1
+        && waves_ok
+        && reduce_tree_add([10, 20, 30, 40, 50]) == 150
+        && (reduce_tree_max([-5, -2, -9]) else #empty -> 0) == -2
+        && reduce_tree_f64_add(xs_f) == 7.875
+};

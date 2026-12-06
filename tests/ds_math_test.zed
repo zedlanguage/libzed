@@ -1,0 +1,467 @@
+// Comprehensive Phase 1 (`R8-00/libzed-ds-math`) verification suite covering
+// `src.brand`, `src.ds`, `src.graph`, `src.num`, and `src.hash`.
+
+import src.brand.{
+    arena_idx,
+    arena_is_valid,
+    arena_raw,
+    brand_meta,
+    brand_tag_code,
+    brand_tag_name,
+    byte_off,
+    byte_off_add,
+    byte_off_diff,
+    invalid_idx,
+    node_cmp,
+    node_idx,
+    sym_idx,
+    sym_raw,
+};
+import src.ds.{
+    bitset_clear,
+    bitset_count,
+    bitset_diff,
+    bitset_inter,
+    bitset_is_empty,
+    bitset_new,
+    bitset_ones,
+    bitset_set,
+    bitset_test,
+    bitset_union,
+    dense_map_contains,
+    dense_map_get,
+    dense_map_len,
+    dense_map_new,
+    dense_map_remove,
+    dense_map_set,
+    fill_ints,
+    int_arena_get,
+    int_arena_len,
+    int_arena_new,
+    int_arena_push,
+    int_arena_set,
+    radix_sort_nonneg,
+    radix_sort_pairs,
+    str_arena_get,
+    str_arena_new,
+    str_arena_push,
+    uf_components,
+    uf_connected,
+    uf_new,
+    uf_union,
+    undo_mark,
+    undo_new,
+    undo_record,
+    undo_rollback,
+};
+import src.graph.{
+    bourdoncle_wto,
+    compute_dominators,
+    digraph_edge_count,
+    digraph_from_edges,
+    digraph_out_degree,
+    digraph_out_neighbors,
+    digraph_reverse,
+    dom_frontier,
+    dominates,
+    scc_nodes_of,
+    shortest_cycle,
+    tarjan_scc,
+    topo_sort,
+};
+import src.hash.{
+    blake3_bytes,
+    blake3_u8,
+    digest_cmp,
+    digest_eq,
+    digest_to_hex,
+    fnv1a_64_bytes,
+    fnv1a_64_u8,
+    hash_domain_context,
+    hash_domain_tag,
+    hasher_finalize,
+    hasher_new,
+    hasher_write_bool,
+    hasher_write_bytes,
+    hasher_write_digest,
+    hasher_write_int,
+    hasher_write_list_len,
+    prng_new,
+    prng_next,
+    prng_range,
+    prng_split,
+};
+import src.num.{
+    broadcast_shapes,
+    ceil_div,
+    cong_contains,
+    cong_is_empty,
+    cong_meet,
+    cong_mod,
+    contiguous_strides,
+    crt,
+    dequant_affine,
+    egcd,
+    f64_approx_eq,
+    f64_is_nan,
+    f64_total_cmp,
+    flat_index,
+    floor_div,
+    iv_add,
+    iv_contains,
+    iv_empty,
+    iv_is_empty,
+    iv_join,
+    iv_meet,
+    iv_range,
+    iv_sub,
+    iv_widen,
+    mod_inv,
+    pow_mod,
+    quant_bits,
+    quant_packed_bytes,
+    rat_add,
+    rat_cmp,
+    rat_div,
+    rat_eq,
+    rat_from_int,
+    rat_mul,
+    rat_new,
+    rat_sub,
+    revolve_max_steps,
+    scaling_is_o1,
+    scaling_is_ologn,
+    scaling_within_hard_cap,
+    scaling_within_preferred,
+    shape_new,
+    shape_numel,
+    shape_rank,
+};
+
+test_brand_facets() -> bool = {
+    local meta = brand_meta(#symIdx);
+    local off = byte_off_add(byte_off(12), 8);
+    meta.erased_bytes == 0
+        && !meta.removable
+        && meta.enters_value_eq
+        && brand_tag_name(#arenaIdx) == "arenaIdx"
+        && brand_tag_code(#txMark) == 10
+        && arena_raw(arena_idx(9)) == 9
+        && !arena_is_valid(arena_idx(invalid_idx()))
+        && is_lt(node_cmp(node_idx(1), node_idx(5)))
+        && sym_raw(sym_idx(3)) == 3
+        && byte_off_diff(off, byte_off(12)) == 8
+};
+
+test_ds_arenas_and_bitsets() -> bool = {
+    local a0 = int_arena_new();
+    local p1 = int_arena_push(a0, 11);
+    local p2 = int_arena_push(p1[0], 22);
+    local a3 = int_arena_set(p2[0], p1[1], 99) else #outOfBounds -> p2[0];
+    local sa0 = str_arena_new();
+    local sp1 = str_arena_push(sa0, "alpha");
+    local s_val = str_arena_get(sp1[0], sp1[1]) else #outOfBounds -> "";
+
+    local dm = dense_map_remove(dense_map_set(dense_map_set(dense_map_new(2), 0, 5), 10, 50), 0);
+
+    local b0 = bitset_set(bitset_set(bitset_set(bitset_new(200), 0), 64), 199);
+    local b1 = bitset_clear(b0, 64);
+    local b2 = bitset_set(bitset_new(200), 199);
+    local u = bitset_union(b1, b2);
+    local inter = bitset_inter(b1, b2);
+    local diff = bitset_diff(b1, b2);
+    local ones = bitset_ones(u);
+
+    int_arena_len(a3) == 2
+        && (int_arena_get(a3, p1[1]) else #outOfBounds -> -1) == 99
+        && s_val == "alpha"
+        && dense_map_len(dm) == 1
+        && !dense_map_contains(dm, 0)
+        && (dense_map_get(dm, 10) else #notFound -> -1) == 50
+        && bitset_count(b1) == 2
+        && !bitset_test(b1, 64)
+        && bitset_count(inter) == 1
+        && bitset_test(diff, 0)
+        && !bitset_is_empty(diff)
+        && ones.len == 2
+        && (ones[0] else #outOfBounds -> -1) == 0
+        && (ones[1] else #outOfBounds -> -1) == 199
+};
+
+test_ds_uf_undo_and_radix() -> bool = {
+    // Deep chain compression and component counting.
+    local uf_done = loop {
+        initial i = 0;
+        initial uf = uf_new(16);
+        while i < 15;
+        local step = uf_union(uf, i, i + 1);
+        uf' = step[0];
+        i' = i + 1;
+    }.uf;
+
+    // Nested undo transaction rollback.
+    local log0 = undo_new();
+    local m1 = undo_mark(log0);
+    local log1 = undo_record(log0, 0, 1);
+    local m2 = undo_mark(log1);
+    local log2 = undo_record(log1, 1, 2);
+    local rb2 = undo_rollback(log2, [9, 8, 3], m2);
+    local rb1 = undo_rollback(rb2[0], rb2[1], m1);
+
+    // Stable radix sort preserving original value order on tied keys.
+    local pair_res = radix_sort_pairs([300, 5, 300, 0, 70000, 5], [10, 20, 30, 40, 50, 60]);
+    local sk = pair_res[0];
+    local sv = pair_res[1];
+    local simple = radix_sort_nonneg([9, 1, 5, 2, 0]);
+
+    // Signed + tied-key stability and mismatched-length clamping in radix_sort_pairs.
+    local signed_res = radix_sort_pairs([-5, 2, -1, 0, -5], [1, 2, 3, 4, 5]);
+    local clamp_res = radix_sort_pairs([9, 1, 5], [100, 200]);
+    local clamp1 = radix_sort_pairs([9, 1], [100]);
+    local signed_ok = (signed_res[0][0] else #outOfBounds -> 0) == -5
+        && (signed_res[1][0] else #outOfBounds -> 0) == 1
+        && (signed_res[0][1] else #outOfBounds -> 0) == -5
+        && (signed_res[1][1] else #outOfBounds -> 0) == 5
+        && (signed_res[0][2] else #outOfBounds -> 0) == -1
+        && (signed_res[0][3] else #outOfBounds -> 0) == 0
+        && (signed_res[0][4] else #outOfBounds -> 0) == 2
+        && clamp_res[0].len == 2
+        && clamp_res[1].len == 2
+        && (clamp_res[0][0] else #outOfBounds -> -1) == 1
+        && (clamp_res[1][0] else #outOfBounds -> -1) == 200
+        && clamp1[0].len == 1
+        && clamp1[1].len == 1;
+
+    uf_components(uf_done) == 1
+        && signed_ok
+        && uf_connected(uf_done, 0, 15)
+        && (rb2[1][0] else #outOfBounds -> -1) == 9
+        && (rb2[1][1] else #outOfBounds -> -1) == 2
+        && (rb1[1][0] else #outOfBounds -> -1) == 1
+        && (sk[0] else #outOfBounds -> -1) == 0
+        && (sk[1] else #outOfBounds -> -1) == 5
+        && (sv[1] else #outOfBounds -> -1) == 20
+        && (sv[2] else #outOfBounds -> -1) == 60
+        && (sv[3] else #outOfBounds -> -1) == 10
+        && (sv[4] else #outOfBounds -> -1) == 30
+        && (sk[5] else #outOfBounds -> -1) == 70000
+        && (simple[0] else #outOfBounds -> -1) == 0
+        && (simple[4] else #outOfBounds -> -1) == 9
+};
+
+test_graph_algorithms() -> bool = {
+    // Nested loop graph: 0 -> 1 -> 2 -> 3 -> 2, 3 -> 1, 1 -> 4
+    local g = digraph_from_edges(5, [0, 1, 2, 3, 3, 1], [1, 2, 3, 2, 1, 4]);
+    local rev = digraph_reverse(g);
+    local cyc_topo = match topo_sort(g) {
+        #acyclic(_) -> false,
+        #cyclic(rem) -> rem.len >= 3,
+    };
+    local scc = tarjan_scc(g);
+    local c1 = scc.comp_of[1] else #outOfBounds -> -1;
+    local c2 = scc.comp_of[2] else #outOfBounds -> -2;
+    local c3 = scc.comp_of[3] else #outOfBounds -> -3;
+    local c_nodes = scc_nodes_of(scc, c1);
+    local wto = bourdoncle_wto(g, 0);
+    local dom = compute_dominators(g, 0);
+    local df2 = dom_frontier(dom, 2);
+    local sc = shortest_cycle(g);
+
+    // Entry loop header dominance frontier (`0 -> 1 -> 0` and `0 -> 0` must include `0 in DF(0)`),
+    // plus multi-path join deduplication (`0 -> {1,2}, 1 -> {3,4}, {3,4,2} -> 5` => DF(1) = [5]).
+    local dom_loop = compute_dominators(digraph_from_edges(2, [0, 1], [1, 0]), 0);
+    local df_entry_loop = dom_frontier(dom_loop, 0);
+    local dom_self = compute_dominators(digraph_from_edges(1, [0], [0]), 0);
+    local df_entry_self = dom_frontier(dom_self, 0);
+    local dom_dedup = compute_dominators(
+        digraph_from_edges(6, [0, 0, 1, 1, 3, 4, 2], [1, 2, 3, 4, 5, 5, 5]),
+        0,
+    );
+    local df1_dedup = dom_frontier(dom_dedup, 1);
+    local entry_df_ok = df_entry_loop.len == 1
+        && (df_entry_loop[0] else #outOfBounds -> -1) == 0
+        && df_entry_self.len == 1
+        && (df_entry_self[0] else #outOfBounds -> -1) == 0
+        && dom_frontier(dom, 0).len == 0
+        && df1_dedup.len == 1
+        && (df1_dedup[0] else #outOfBounds -> -1) == 5;
+
+    digraph_edge_count(g) == 6
+        && entry_df_ok
+        && digraph_out_degree(g, 1) == 2
+        && digraph_out_neighbors(rev, 1).len == 2
+        && cyc_topo
+        && c1 == c2
+        && c2 == c3
+        && c_nodes.len == 3
+        && wto.len == 7
+        && dominates(dom, 0, 4)
+        && dominates(dom, 1, 3)
+        && !dominates(dom, 2, 4)
+        && df2.len >= 1
+        && sc.len == 3
+        && (sc[0] else #outOfBounds -> -1) == 1
+        && (sc[1] else #outOfBounds -> -1) == 2
+        && (sc[2] else #outOfBounds -> -1) == 3
+};
+
+test_num_exact_and_tensors() -> bool = {
+    // Refusal paths: division by zero, non-coprime mod_inv, incompatible CRT.
+    local div0 = match floor_div(5, 0) { #divByZero -> true, _ -> false };
+    local inv_bad = match mod_inv(6, 9) { #noInverse -> true, _ -> false };
+    local crt_bad = match crt(0, 4, 1, 6) { #incompatibleModuli -> true, _ -> false };
+    local rat0 = match rat_div(rat_from_int(3), rat_from_int(0)) { #divByZero -> true, _ -> false };
+    local eg = egcd(-42, 30);
+    local r1 = rat_new(-6, -9) else #divByZero -> rat_from_int(0);
+    local r2 = rat_new(1, 3) else #divByZero -> rat_from_int(0);
+    local r_diff = rat_sub(r1, r2);
+    local r_prod = rat_mul(r1, r2);
+
+    // Intervals & congruences.
+    local iv_a = iv_range(1, 5);
+    local iv_b = iv_range(3, 8);
+    local iv_sum = iv_add(iv_a, iv_b);
+    local iv_d = iv_sub(iv_b, iv_a);
+    local iv_w = iv_widen(iv_a, iv_range(1, 10));
+    local iv_disj = iv_meet(iv_range(0, 2), iv_range(5, 6));
+    local c_empty = cong_meet(cong_mod(0, 2), cong_mod(1, 4));
+    local c_ok = cong_meet(cong_mod(1, 3), cong_mod(3, 5));
+
+    // Canonical IEEE 754 totalOrder (`-0.0 < +0.0`, NaN above `+inf`).
+    local nan_v = 0.0 / 0.0;
+    local neg_zero = -0.0;
+    local pow_neg_bad = match pow_mod(2, -1, 7) { #negativeExponent -> true, _ -> false };
+    local pow_ok = match pow_mod(3, 13, 17) {
+        #divByZero -> -1,
+        #negativeExponent -> -2,
+        v -> v,
+    };
+
+    // Tensor broadcasting (including zero-sized `[0] x [1] -> [0]` and negative dim refusal).
+    local bad_bcast = match broadcast_shapes(shape_new([2, 3]), shape_new([2, 4])) {
+        #shapeMismatch -> true,
+        _ -> false,
+    };
+    local bad_neg_bcast = match broadcast_shapes(shape_new([-5]), shape_new([1])) {
+        #shapeMismatch -> true,
+        _ -> false,
+    };
+    local bad_neg_eq = match broadcast_shapes(shape_new([-5]), shape_new([-5])) {
+        #shapeMismatch -> true,
+        _ -> false,
+    };
+    local zero_bcast = broadcast_shapes(shape_new([0]), shape_new([1])) else #shapeMismatch -> shape_new([9]);
+    local ok_bcast = broadcast_shapes(shape_new([4, 1, 3]), shape_new([2, 3])) else #shapeMismatch -> shape_new([]);
+    local strides = contiguous_strides(ok_bcast);
+    local fi = flat_index(strides, [3, 1, 2]) else #rankMismatch -> -1;
+
+    div0
+        && inv_bad
+        && crt_bad
+        && rat0
+        && pow_neg_bad
+        && (ceil_div(-7, 3) else #divByZero -> 0) == -2
+        && eg.g == 6
+        && -42 * eg.x + 30 * eg.y == 6
+        && (mod_inv(7, 26) else #noInverse -> -1) == 15
+        && pow_ok == 12
+        && rat_eq(r_diff, r2)
+        && rat_eq(r_prod, rat_new(2, 9) else #divByZero -> rat_from_int(0))
+        && is_gt(rat_cmp(r1, r2))
+        && iv_contains(iv_sum, 13)
+        && iv_contains(iv_d, -2)
+        && iv_contains(iv_w, 1000000)
+        && iv_is_empty(iv_disj)
+        && iv_is_empty(iv_empty())
+        && iv_contains(iv_join(iv_a, iv_b), 8)
+        && cong_is_empty(c_empty)
+        && cong_contains(c_ok, 13)
+        && f64_is_nan(nan_v)
+        && is_lt(f64_total_cmp(neg_zero, 0.0))
+        && is_gt(f64_total_cmp(0.0, neg_zero))
+        && is_eq(f64_total_cmp(neg_zero, neg_zero))
+        && is_gt(f64_total_cmp(nan_v, 1.0 / 0.0))
+        && is_eq(f64_total_cmp(nan_v, nan_v))
+        && f64_approx_eq(dequant_affine(12, 0.25, 4), 2.0, 0.000001)
+        && bad_bcast
+        && bad_neg_bcast
+        && bad_neg_eq
+        && (zero_bcast.dims[0] else #outOfBounds -> -1) == 0
+        && shape_numel(zero_bcast) == 0
+        && shape_rank(ok_bcast) == 3
+        && shape_numel(ok_bcast) == 24
+        && fi == 23
+        && quant_bits(#fixed(4, 12)) == 16
+        && quant_packed_bytes(#t1_58, 5) == 2
+        && revolve_max_steps(4, 3) == 35
+        && scaling_within_preferred(50.0, 440.0)
+        && scaling_within_hard_cap(50.0, 520.0)
+        && !scaling_within_hard_cap(50.0, 525.0)
+        && scaling_is_o1(100.0, 145.0)
+        && scaling_is_ologn(100.0, 195.0)
+};
+
+test_hash_blake3_and_prng() -> bool = {
+    // Official BLAKE3-256 single-block and multi-chunk (>1024 B) hashing.
+    local h_empty = blake3_u8([]);
+    local h_abc = blake3_bytes(Bytes(97, 98, 99));
+    local big = fill_ints(1100, 65);
+    local h_big_1 = blake3_u8(big);
+    local h_big_2 = blake3_u8(fill_ints(1100, 65));
+    local h_big_diff = blake3_u8(fill_ints(1100, 66));
+
+    // Framed domain separation + chained digest writing.
+    local f1 = hasher_finalize(
+        hasher_write_digest(
+            hasher_write_bytes(
+                hasher_write_list_len(
+                    hasher_write_bool(hasher_write_int(hasher_new(#cert), -99), true),
+                    2,
+                ),
+                Bytes(1, 2),
+            ),
+            h_abc,
+        )
+    );
+    local f2 = hasher_finalize(
+        hasher_write_digest(
+            hasher_write_bytes(
+                hasher_write_list_len(
+                    hasher_write_bool(hasher_write_int(hasher_new(#tensor), -99), true),
+                    2,
+                ),
+                Bytes(1, 2),
+            ),
+            h_abc,
+        )
+    );
+
+    // Exact unbounded `int` hashing (zero 64-bit truncation collision) + exact Steele SplitMix64 & FNV-1a vectors.
+    local h_int0 = hasher_finalize(hasher_write_int(hasher_new(#value), 0));
+    local h_int2_64 = hasher_finalize(hasher_write_int(hasher_new(#value), shl(1, 64)));
+    local sm42 = prng_next(prng_new(42));
+    local sm42_expected = bitOr(shl(3184996902, 32), 803958421);
+    local fnv_foobar = fnv1a_64_u8([102, 111, 111, 98, 97, 114]);
+    local fnv_foobar_expected = bitOr(shl(2241085809, 32), 4147734504);
+
+    local rng0 = prng_new(777);
+    local r_a = prng_range(rng0, 100);
+    local r_b = prng_next(prng_split(rng0, 3));
+    local r_c = prng_next(prng_split(rng0, 4));
+
+    digest_to_hex(h_empty) == "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+        && digest_to_hex(h_abc) == "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
+        && digest_eq(h_big_1, h_big_2)
+        && !digest_eq(h_big_1, h_big_diff)
+        && !digest_eq(h_int0, h_int2_64)
+        && !digest_eq(f1, f2)
+        && !is_eq(digest_cmp(f1, f2))
+        && hash_domain_tag(#tensor) == 9
+        && hash_domain_context(#module) == "zed.domain.module.v1"
+        && fnv1a_64_u8([97, 98, 99]) == fnv1a_64_bytes(Bytes(97, 98, 99))
+        && fnv_foobar == fnv_foobar_expected
+        && sm42[1] == sm42_expected
+        && r_a[1] >= 0
+        && r_a[1] < 100
+        && r_b[1] != r_c[1]
+};

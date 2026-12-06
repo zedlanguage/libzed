@@ -1,0 +1,570 @@
+// Core flat data structures, bitsets, union-find, undo logs, and stable LSD
+// radix sort (`libzed::ds`).
+//
+// All structures use contiguous flat arrays and strictly iterative loops so
+// deep workloads incur zero stack blowup and scale linearly (`O(1)` point ops,
+// `O(alpha(N))` disjoint-set union, `O(N)` radix passes).
+
+import src.brand.{ArenaIdx, TxMark, arena_idx, arena_raw, tx_mark, tx_raw};
+
+// --- Shared O(N) array constructors ---
+
+fill_ints(n: int, v: int) -> [int] = loop {
+    initial i = 0;
+    initial out = [];
+    while i < n;
+    i' = i + 1;
+    out' = out.push(v);
+}.out;
+
+fill_bools(n: int, v: bool) -> [bool] = loop {
+    initial i = 0;
+    initial out = [];
+    while i < n;
+    i' = i + 1;
+    out' = out.push(v);
+}.out;
+
+iota_ints(n: int) -> [int] = loop {
+    initial i = 0;
+    initial out = [];
+    while i < n;
+    i' = i + 1;
+    out' = out.push(i);
+}.out;
+
+// --- Flat Owning Arenas (`O(1)` push and direct index lookup) ---
+
+struct IntArena {
+    local _tag: #intArena = #intArena,
+    items: [int],
+}
+
+int_arena_new() -> IntArena = IntArena(items: []);
+int_arena_len(a: IntArena) -> int = a.items.len;
+int_arena_is_empty(a: IntArena) -> bool = a.items.len == 0;
+
+int_arena_push(a: IntArena, val: int) -> (IntArena, ArenaIdx) = {
+    local idx = arena_idx(a.items.len);
+    local next = a with { items = a.items.push(val) };
+    (next, idx)
+};
+
+int_arena_get(a: IntArena, id: ArenaIdx) -> int | #outOfBounds = {
+    local i = arena_raw(id);
+    if i < 0 || i >= a.items.len {
+        #outOfBounds
+    } else {
+        a.items[i]
+    }
+};
+
+int_arena_set(a: IntArena, id: ArenaIdx, val: int) -> IntArena | #outOfBounds = {
+    local i = arena_raw(id);
+    if i < 0 || i >= a.items.len {
+        #outOfBounds
+    } else {
+        local next_items = a.items.set(i, val) else #outOfBounds -> a.items;
+        a with { items = next_items }
+    }
+};
+
+struct StrArena {
+    local _tag: #strArena = #strArena,
+    items: [Utf8String],
+}
+
+str_arena_new() -> StrArena = StrArena(items: []);
+str_arena_len(a: StrArena) -> int = a.items.len;
+
+str_arena_push(a: StrArena, val: Utf8String) -> (StrArena, ArenaIdx) = {
+    local idx = arena_idx(a.items.len);
+    local next = a with { items = a.items.push(val) };
+    (next, idx)
+};
+
+str_arena_get(a: StrArena, id: ArenaIdx) -> Utf8String | #outOfBounds = {
+    local i = arena_raw(id);
+    if i < 0 || i >= a.items.len {
+        #outOfBounds
+    } else {
+        a.items[i]
+    }
+};
+
+// --- Direct-Indexed Dense Side Table (`O(1)` lookup and update) ---
+
+struct DenseIntMap {
+    local _tag: #denseIntMap = #denseIntMap,
+    present: [bool],
+    values: [int],
+    count: int,
+}
+
+dense_map_new(capacity: int) -> DenseIntMap = {
+    local cap = if capacity < 0 { 0 } else { capacity };
+    DenseIntMap(
+        present: fill_bools(cap, false),
+        values: fill_ints(cap, 0),
+        count: 0,
+    )
+};
+
+dense_map_len(m: DenseIntMap) -> int = m.count;
+
+local dense_ensure(m: DenseIntMap, need_len: int) -> DenseIntMap =
+    if m.present.len >= need_len {
+        m
+    } else {
+        local st = loop {
+            initial p = m.present;
+            initial v = m.values;
+            while p.len < need_len;
+            p' = p.push(false);
+            v' = v.push(0);
+        };
+        m with { present = st.p, values = st.v }
+    };
+
+dense_map_set(m: DenseIntMap, key: int, val: int) -> DenseIntMap =
+    if key < 0 {
+        m
+    } else {
+        local grown = dense_ensure(m, key + 1);
+        local was_present = grown.present[key] else #outOfBounds -> false;
+        local p2 = grown.present.set(key, true) else #outOfBounds -> grown.present;
+        local v2 = grown.values.set(key, val) else #outOfBounds -> grown.values;
+        local next_cnt = if was_present { grown.count } else { grown.count + 1 };
+        grown with { present = p2, values = v2, count = next_cnt }
+    };
+
+dense_map_get(m: DenseIntMap, key: int) -> int | #notFound =
+    if key < 0 || key >= m.present.len {
+        #notFound
+    } else if m.present[key] else #outOfBounds -> false {
+        m.values[key] else #outOfBounds -> #notFound
+    } else {
+        #notFound
+    };
+
+dense_map_contains(m: DenseIntMap, key: int) -> bool =
+    if key < 0 || key >= m.present.len {
+        false
+    } else {
+        m.present[key] else #outOfBounds -> false
+    };
+
+dense_map_remove(m: DenseIntMap, key: int) -> DenseIntMap =
+    if key < 0 || key >= m.present.len {
+        m
+    } else if m.present[key] else #outOfBounds -> false {
+        local p2 = m.present.set(key, false) else #outOfBounds -> m.present;
+        m with { present = p2, count = m.count - 1 }
+    } else {
+        m
+    };
+
+// --- 60-Bit Unboxed Word-Packed BitSet (`O(1)` point ops, `O(N/60)` set algebra) ---
+// Uses 60 bits per word so every bit mask (`1 << 0..59`) and full-word mask
+// (`2^60 - 1`) stays strictly within unboxed `i64` with zero `BigInt` allocation.
+
+local bs_word_mask() -> int = 1152921504606846975;
+
+local bs_word_bit(offset: int) -> int = {
+    local s = offset mod 60;
+    if s < 0 { 1 } else { shl(1, s) }
+};
+
+local bs_word_popcount(w: int) -> int = loop {
+    initial x = bitAnd(w, bs_word_mask());
+    initial acc = 0;
+    while x > 0;
+    x' = bitAnd(x, x - 1);
+    acc' = acc + 1;
+}.acc;
+
+struct BitSet {
+    local _tag: #bitSet = #bitSet,
+    words: [int],
+    bit_cap: int,
+}
+
+bitset_new(num_bits: int) -> BitSet = {
+    local bits = if num_bits < 0 { 0 } else { num_bits };
+    local nwords = if bits == 0 { 0 } else { (bits + 59) div 60 };
+    BitSet(words: fill_ints(nwords, 0), bit_cap: nwords * 60)
+};
+
+local bitset_grow_words(bs: BitSet, need_words: int) -> BitSet =
+    if bs.words.len >= need_words {
+        bs
+    } else {
+        local w2 = loop {
+            initial ws = bs.words;
+            while ws.len < need_words;
+            ws' = ws.push(0);
+        }.ws;
+        bs with { words = w2, bit_cap = need_words * 60 }
+    };
+
+bitset_set(bs: BitSet, idx: int) -> BitSet =
+    if idx < 0 {
+        bs
+    } else {
+        local wi = idx div 60;
+        local grown = bitset_grow_words(bs, wi + 1);
+        local cur = grown.words[wi] else #outOfBounds -> 0;
+        local next_w = bitOr(cur, bs_word_bit(idx));
+        local ws = grown.words.set(wi, next_w) else #outOfBounds -> grown.words;
+        grown with { words = ws }
+    };
+
+bitset_clear(bs: BitSet, idx: int) -> BitSet =
+    if idx < 0 {
+        bs
+    } else {
+        local wi = idx div 60;
+        if wi >= bs.words.len {
+            bs
+        } else {
+            local cur = bs.words[wi] else #outOfBounds -> 0;
+            local mask = bitXor(bs_word_mask(), bs_word_bit(idx));
+            local next_w = bitAnd(cur, mask);
+            local ws = bs.words.set(wi, next_w) else #outOfBounds -> bs.words;
+            bs with { words = ws }
+        }
+    };
+
+bitset_test(bs: BitSet, idx: int) -> bool =
+    if idx < 0 {
+        false
+    } else {
+        local wi = idx div 60;
+        if wi >= bs.words.len {
+            false
+        } else {
+            local cur = bs.words[wi] else #outOfBounds -> 0;
+            bitAnd(cur, bs_word_bit(idx)) != 0
+        }
+    };
+
+bitset_count(bs: BitSet) -> int = loop {
+    initial i = 0;
+    initial acc = 0;
+    while i < bs.words.len;
+    local w = bs.words[i] else #outOfBounds -> 0;
+    acc' = acc + bs_word_popcount(w);
+    i' = i + 1;
+}.acc;
+
+bitset_is_empty(bs: BitSet) -> bool = loop {
+    initial i = 0;
+    initial empty = true;
+    while i < bs.words.len && empty;
+    local w = bs.words[i] else #outOfBounds -> 0;
+    empty' = w == 0;
+    i' = i + 1;
+}.empty;
+
+bitset_union(a: BitSet, b: BitSet) -> BitSet = {
+    local nw = max(a.words.len, b.words.len);
+    local ws = loop {
+        initial i = 0;
+        initial out = [];
+        while i < nw;
+        local wa = a.words[i] else #outOfBounds -> 0;
+        local wb = b.words[i] else #outOfBounds -> 0;
+        out' = out.push(bitOr(wa, wb));
+        i' = i + 1;
+    }.out;
+    BitSet(words: ws, bit_cap: nw * 60)
+};
+
+bitset_inter(a: BitSet, b: BitSet) -> BitSet = {
+    local nw = min(a.words.len, b.words.len);
+    local ws = loop {
+        initial i = 0;
+        initial out = [];
+        while i < nw;
+        local wa = a.words[i] else #outOfBounds -> 0;
+        local wb = b.words[i] else #outOfBounds -> 0;
+        out' = out.push(bitAnd(wa, wb));
+        i' = i + 1;
+    }.out;
+    BitSet(words: ws, bit_cap: nw * 60)
+};
+
+bitset_diff(a: BitSet, b: BitSet) -> BitSet = {
+    local nw = a.words.len;
+    local mask = bs_word_mask();
+    local ws = loop {
+        initial i = 0;
+        initial out = [];
+        while i < nw;
+        local wa = a.words[i] else #outOfBounds -> 0;
+        local wb = b.words[i] else #outOfBounds -> 0;
+        out' = out.push(bitAnd(wa, bitXor(mask, wb)));
+        i' = i + 1;
+    }.out;
+    BitSet(words: ws, bit_cap: nw * 60)
+};
+
+// Deterministic ascending list of all set bit indices (`O(W + popcount)`).
+bitset_ones(bs: BitSet) -> [int] = loop {
+    initial wi = 0;
+    initial out = [];
+    while wi < bs.words.len;
+    local w = bs.words[wi] else #outOfBounds -> 0;
+    local next_out = if w == 0 {
+        out
+    } else {
+        local base = wi * 60;
+        loop {
+            initial b = 0;
+            initial x = w;
+            initial acc = out;
+            while x > 0 && b < 60;
+            acc' = if bitAnd(x, 1) != 0 { acc.push(base + b) } else { acc };
+            x' = shr(x, 1);
+            b' = b + 1;
+        }.acc
+    };
+    out' = next_out;
+    wi' = wi + 1;
+}.out;
+
+// --- Iterative Disjoint-Set Union-Find (`O(alpha(N))` amortized) ---
+
+struct UnionFind {
+    local _tag: #unionFind = #unionFind,
+    parent: [int],
+    rank: [int],
+    components: int,
+}
+
+uf_new(n: int) -> UnionFind = {
+    local size = if n < 0 { 0 } else { n };
+    UnionFind(
+        parent: iota_ints(size),
+        rank: fill_ints(size, 0),
+        components: size,
+    )
+};
+
+uf_len(uf: UnionFind) -> int = uf.parent.len;
+uf_components(uf: UnionFind) -> int = uf.components;
+
+// Read-only iterative root lookup (`O(log N)` worst-case, zero mutation).
+uf_find_root(uf: UnionFind, x: int) -> int =
+    if x < 0 || x >= uf.parent.len {
+        -1
+    } else {
+        loop {
+            initial cur = x;
+            while (uf.parent[cur] else #outOfBounds -> cur) != cur;
+            cur' = uf.parent[cur] else #outOfBounds -> cur;
+        }.cur
+    };
+
+// Two-pass iterative path-compressing find returning `(updated_uf, root)`.
+uf_find(uf: UnionFind, x: int) -> (UnionFind, int) = {
+    local root = uf_find_root(uf, x);
+    if root < 0 {
+        (uf, -1)
+    } else {
+        local p2 = loop {
+            initial cur = x;
+            initial par = uf.parent;
+            while (par[cur] else #outOfBounds -> cur) != root;
+            local next_p = par[cur] else #outOfBounds -> cur;
+            par' = par.set(cur, root) else #outOfBounds -> par;
+            cur' = next_p;
+        }.par;
+        (uf with { parent = p2 }, root)
+    }
+};
+
+// Union by rank with iterative path compression; returns `(uf, merged)`.
+uf_union(uf: UnionFind, a: int, b: int) -> (UnionFind, bool) = {
+    local f1 = uf_find(uf, a);
+    local uf1 = f1[0];
+    local ra = f1[1];
+    local f2 = uf_find(uf1, b);
+    local uf2 = f2[0];
+    local rb = f2[1];
+    if ra < 0 || rb < 0 || ra == rb {
+        (uf2, false)
+    } else {
+        local rank_a = uf2.rank[ra] else #outOfBounds -> 0;
+        local rank_b = uf2.rank[rb] else #outOfBounds -> 0;
+        if rank_a < rank_b {
+            local p2 = uf2.parent.set(ra, rb) else #outOfBounds -> uf2.parent;
+            (uf2 with { parent = p2, components = uf2.components - 1 }, true)
+        } else if rank_a > rank_b {
+            local p2 = uf2.parent.set(rb, ra) else #outOfBounds -> uf2.parent;
+            (uf2 with { parent = p2, components = uf2.components - 1 }, true)
+        } else {
+            local p2 = uf2.parent.set(rb, ra) else #outOfBounds -> uf2.parent;
+            local r2 = uf2.rank.set(ra, rank_a + 1) else #outOfBounds -> uf2.rank;
+            (uf2 with { parent = p2, rank = r2, components = uf2.components - 1 }, true)
+        }
+    }
+};
+
+uf_connected(uf: UnionFind, a: int, b: int) -> bool = {
+    local ra = uf_find_root(uf, a);
+    local rb = uf_find_root(uf, b);
+    ra >= 0 && ra == rb
+};
+
+// --- O(edits) Transactional Undo Log (for checker/resolver trial tx) ---
+
+struct UndoEntry {
+    slot: int,
+    prev_val: int,
+}
+
+struct UndoLog {
+    local _tag: #undoLog = #undoLog,
+    entries: [UndoEntry],
+}
+
+undo_new() -> UndoLog = UndoLog(entries: []);
+undo_mark(log: UndoLog) -> TxMark = tx_mark(log.entries.len);
+
+undo_record(log: UndoLog, slot: int, prev_val: int) -> UndoLog =
+    log with { entries = log.entries.push(UndoEntry(slot: slot, prev_val: prev_val)) };
+
+// Rolls `table` and `log` back to `mark` in strict `O(edits)` LIFO order via `O(1)` `.pop()`.
+undo_rollback(log: UndoLog, table: [int], mark: TxMark) -> (UndoLog, [int]) = {
+    local target = clamp(tx_raw(mark), 0, log.entries.len);
+    local st = loop {
+        initial es = log.entries;
+        initial tbl = table;
+        while es.len > target;
+        local popped = match es.pop() {
+            #empty -> (es, UndoEntry(slot: -1, prev_val: 0)),
+            p -> p,
+        };
+        local e = popped[1];
+        tbl' = if e.slot >= 0 && e.slot < tbl.len {
+            tbl.set(e.slot, e.prev_val) else #outOfBounds -> tbl
+        } else {
+            tbl
+        };
+        es' = popped[0];
+    };
+    (log with { entries = st.es }, st.tbl)
+};
+
+// --- Stable 8-Bit LSD Radix Sort (`O(N * passes)`, zero comparison blowup) ---
+
+local radix_pass_u8(keys: [int], vals: [int], shift_bits: int[0..]) -> ([int], [int]) = {
+    local n = keys.len;
+    local counts = loop {
+        initial i = 0;
+        initial c = fill_ints(256, 0);
+        while i < n;
+        local k = keys[i] else #outOfBounds -> 0;
+        local b = bitAnd(shr(k, shift_bits), 255);
+        local cur = c[b] else #outOfBounds -> 0;
+        c' = c.set(b, cur + 1) else #outOfBounds -> c;
+        i' = i + 1;
+    }.c;
+    local starts = loop {
+        initial b = 0;
+        initial sum = 0;
+        initial pos = fill_ints(256, 0);
+        while b < 256;
+        local cnt = counts[b] else #outOfBounds -> 0;
+        pos' = pos.set(b, sum) else #outOfBounds -> pos;
+        sum' = sum + cnt;
+        b' = b + 1;
+    }.pos;
+    local scatter = loop {
+        initial i = 0;
+        initial pos = starts;
+        initial out_k = fill_ints(n, 0);
+        initial out_v = fill_ints(n, 0);
+        while i < n;
+        local k = keys[i] else #outOfBounds -> 0;
+        local v = vals[i] else #outOfBounds -> 0;
+        local b = bitAnd(shr(k, shift_bits), 255);
+        local dst = pos[b] else #outOfBounds -> 0;
+        out_k' = out_k.set(dst, k) else #outOfBounds -> out_k;
+        out_v' = out_v.set(dst, v) else #outOfBounds -> out_v;
+        pos' = pos.set(b, dst + 1) else #outOfBounds -> pos;
+        i' = i + 1;
+    };
+    (scatter.out_k, scatter.out_v)
+};
+
+// Stably sorts parallel `(keys, vals)` arrays (clamped to `min(keys.len, vals.len)`)
+// by arbitrary signed or non-negative integer `keys`.
+radix_sort_pairs(keys: [int], vals: [int]) -> ([int], [int]) = {
+    local n = min(keys.len, vals.len);
+    local ks0 = if keys.len == n { keys } else { keys.slice(0, n) };
+    local vs0 = if vals.len == n { vals } else { vals.slice(0, n) };
+    if n <= 1 {
+        (ks0, vs0)
+    } else {
+        local bounds = loop {
+            initial i = 1;
+            initial lo = ks0[0] else #outOfBounds -> 0;
+            initial hi = ks0[0] else #outOfBounds -> 0;
+            while i < n;
+            local v = ks0[i] else #outOfBounds -> 0;
+            lo' = if v < lo { v } else { lo };
+            hi' = if v > hi { v } else { hi };
+            i' = i + 1;
+        };
+        local offset = if bounds.lo < 0 { 0 - bounds.lo } else { 0 };
+        local shifted_ks = if offset == 0 {
+            ks0
+        } else {
+            loop {
+                initial i = 0;
+                initial out = [];
+                while i < n;
+                out' = out.push((ks0[i] else #outOfBounds -> 0) + offset);
+                i' = i + 1;
+            }.out
+        };
+        local span = bounds.hi + offset;
+        local st = loop {
+            initial shift = 0;
+            initial rem = span;
+            initial ks = shifted_ks;
+            initial vs = vs0;
+            while rem > 0 || shift == 0;
+            local s = if shift < 0 { 0 } else { shift };
+            local stepped = radix_pass_u8(ks, vs, s);
+            ks' = stepped[0];
+            vs' = stepped[1];
+            rem' = shr(rem, 8);
+            shift' = shift + 8;
+        };
+        local final_ks = if offset == 0 {
+            st.ks
+        } else {
+            loop {
+                initial i = 0;
+                initial out = [];
+                while i < st.ks.len;
+                out' = out.push((st.ks[i] else #outOfBounds -> 0) - offset);
+                i' = i + 1;
+            }.out
+        };
+        (final_ks, st.vs)
+    }
+};
+
+// Stably sorts non-negative integers in `O(N * byte_width)` time.
+radix_sort_nonneg(xs: [int]) -> [int] = {
+    local sorted = radix_sort_pairs(xs, iota_ints(xs.len));
+    sorted[0]
+}
+test {
+    [] -> [],
+    [512, 3, 255, 0, 1024, 3, 42] -> [0, 3, 3, 42, 255, 512, 1024],
+}

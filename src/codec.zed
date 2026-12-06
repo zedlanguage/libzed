@@ -1,0 +1,538 @@
+// Binary and text codecs (`libzed::codec`) built atop embedded prelude
+// `codec.zed`, `codec_bin.zed`, and `codec_text.zed`.
+//
+// Provides:
+// - `BinWriter` / `BinReader`: u8/u16/u32/u64 (`Endian`), ULEB128/SLEB128
+//   (via prelude `bin_zigzag_encode`/`bin_zigzag_decode`), length-prefixed bytes,
+//   and magic+version framed envelopes returning prelude `BadEncoding` with
+//   exact base-byte offsets on decode failure
+// - Strict RFC 4648 Hex and Base64 encoders/decoders
+// - Streaming `JsonWriter` with RFC 8259 string escaping
+// - RFC 4180 CSV row encoder reusing prelude `text_csv_needs_quote`
+
+import src.text.{
+    ascii_byte_str,
+    ascii_hex_val,
+    int_to_dec,
+    int_to_hex_padded,
+    u8_eq,
+};
+
+// --- Binary Stream Writer (`O(N)` flat byte accumulator) ---
+
+struct BinWriter {
+    local _tag: #binWriter = #binWriter,
+    buf: [int],
+}
+
+bin_writer_new() -> BinWriter = BinWriter(buf: []);
+bin_writer_len(w: BinWriter) -> int = w.buf.len;
+bin_writer_finish(w: BinWriter) -> [int] = w.buf;
+
+bin_write_u8(w: BinWriter, v: int) -> BinWriter =
+    w with { buf = w.buf.push(bitAnd(v, 255)) };
+
+bin_write_u16(w: BinWriter, v: int, endian: Endian) -> BinWriter = {
+    local b0 = bitAnd(v, 255);
+    local b1 = bitAnd(shr(v, 8), 255);
+    if bin_is_big_endian(endian) {
+        w with { buf = w.buf.push(b1).push(b0) }
+    } else {
+        w with { buf = w.buf.push(b0).push(b1) }
+    }
+};
+
+bin_write_u32(w: BinWriter, v: int, endian: Endian) -> BinWriter = {
+    local b0 = bitAnd(v, 255);
+    local b1 = bitAnd(shr(v, 8), 255);
+    local b2 = bitAnd(shr(v, 16), 255);
+    local b3 = bitAnd(shr(v, 24), 255);
+    if bin_is_big_endian(endian) {
+        w with { buf = w.buf.push(b3).push(b2).push(b1).push(b0) }
+    } else {
+        w with { buf = w.buf.push(b0).push(b1).push(b2).push(b3) }
+    }
+};
+
+bin_write_u64(w: BinWriter, v: int, endian: Endian) -> BinWriter = {
+    local lo = bitAnd(v, 4294967295);
+    local hi = bitAnd(shr(v, 32), 4294967295);
+    if bin_is_big_endian(endian) {
+        bin_write_u32(bin_write_u32(w, hi, #big), lo, #big)
+    } else {
+        bin_write_u32(bin_write_u32(w, lo, #little), hi, #little)
+    }
+};
+
+bin_write_uleb128(w: BinWriter, u: int) -> BinWriter =
+    if u <= 0 {
+        w with { buf = w.buf.push(0) }
+    } else {
+        local next_buf = loop {
+            initial rem = u;
+            initial out = w.buf;
+            while rem >= 128;
+            out' = out.push(bitOr(bitAnd(rem, 127), 128));
+            rem' = rem div 128;
+        };
+        w with { buf = next_buf.out.push(bitAnd(next_buf.rem, 127)) }
+    };
+
+// ZigZag-encoded signed varint reusing prelude `bin_zigzag_encode`.
+bin_write_sleb128(w: BinWriter, v: int) -> BinWriter =
+    bin_write_uleb128(w, bin_zigzag_encode(v));
+
+bin_write_raw_u8(w: BinWriter, data: [int]) -> BinWriter = {
+    local out = loop {
+        initial i = 0;
+        initial acc = w.buf;
+        while i < data.len;
+        acc' = acc.push(bitAnd(data[i] else #outOfBounds -> 0, 255));
+        i' = i + 1;
+    }.acc;
+    w with { buf = out }
+};
+
+bin_write_len_prefixed(w: BinWriter, data: [int]) -> BinWriter =
+    bin_write_raw_u8(bin_write_uleb128(w, data.len), data);
+
+// Writes a framed envelope: `magic || version(u16 LE) || payload_len(u32 LE) || payload`.
+bin_write_frame(w: BinWriter, magic: [int], version: int, payload: [int]) -> BinWriter = {
+    local w1 = bin_write_raw_u8(w, magic);
+    local w2 = bin_write_u16(w1, version, #little);
+    local w3 = bin_write_u32(w2, payload.len, #little);
+    bin_write_raw_u8(w3, payload)
+};
+
+// --- Binary Stream Reader (Exact Base-Byte `BadEncoding` Errors) ---
+
+struct BinReader {
+    local _tag: #binReader = #binReader,
+    data: [int],
+    pos: int,
+    base_offset: int,
+}
+
+bin_reader_new(data: [int], base_offset: int) -> BinReader =
+    BinReader(data: data, pos: 0, base_offset: base_offset);
+
+bin_reader_remaining(r: BinReader) -> int = sat_sub(r.data.len, r.pos);
+bin_reader_base_pos(r: BinReader) -> int = codec_compose_offset(r.base_offset, r.pos);
+
+bin_read_u8(r: BinReader) -> (BinReader, int) | BadEncoding =
+    if r.pos >= r.data.len {
+        codec_bad_encoding(bin_reader_base_pos(r), "u8", "unexpected EOF")
+    } else {
+        local b = bitAnd(r.data[r.pos] else #outOfBounds -> 0, 255);
+        (r with { pos = r.pos + 1 }, b)
+    };
+
+bin_read_u16(r: BinReader, endian: Endian) -> (BinReader, int) | BadEncoding =
+    if r.pos + 2 > r.data.len {
+        codec_bad_encoding(bin_reader_base_pos(r), "u16", "unexpected EOF")
+    } else {
+        local b0 = bitAnd(r.data[r.pos] else #outOfBounds -> 0, 255);
+        local b1 = bitAnd(r.data[r.pos + 1] else #outOfBounds -> 0, 255);
+        local val = if bin_is_big_endian(endian) {
+            bitOr(shl(b0, 8), b1)
+        } else {
+            bitOr(b0, shl(b1, 8))
+        };
+        (r with { pos = r.pos + 2 }, val)
+    };
+
+bin_read_u32(r: BinReader, endian: Endian) -> (BinReader, int) | BadEncoding =
+    if r.pos + 4 > r.data.len {
+        codec_bad_encoding(bin_reader_base_pos(r), "u32", "unexpected EOF")
+    } else {
+        local b0 = bitAnd(r.data[r.pos] else #outOfBounds -> 0, 255);
+        local b1 = bitAnd(r.data[r.pos + 1] else #outOfBounds -> 0, 255);
+        local b2 = bitAnd(r.data[r.pos + 2] else #outOfBounds -> 0, 255);
+        local b3 = bitAnd(r.data[r.pos + 3] else #outOfBounds -> 0, 255);
+        local val = if bin_is_big_endian(endian) {
+            bitOr(bitOr(shl(b0, 24), shl(b1, 16)), bitOr(shl(b2, 8), b3))
+        } else {
+            bitOr(bitOr(b0, shl(b1, 8)), bitOr(shl(b2, 16), shl(b3, 24)))
+        };
+        (r with { pos = r.pos + 4 }, val)
+    };
+
+bin_read_u64(r: BinReader, endian: Endian) -> (BinReader, int) | BadEncoding =
+    if r.pos + 8 > r.data.len {
+        codec_bad_encoding(bin_reader_base_pos(r), "u64", "unexpected EOF")
+    } else {
+        local p1 = bin_read_u32(r, endian);
+        match p1 {
+            #badEncoding(at, layer, why) -> #badEncoding(at, layer, why),
+            res1 -> {
+                local p2 = bin_read_u32(res1[0], endian);
+                match p2 {
+                    #badEncoding(at, layer, why) -> #badEncoding(at, layer, why),
+                    res2 -> {
+                        local val = if bin_is_big_endian(endian) {
+                            bitOr(shl(res1[1], 32), res2[1])
+                        } else {
+                            bitOr(res1[1], shl(res2[1], 32))
+                        };
+                        (res2[0], val)
+                    },
+                }
+            },
+        }
+    };
+
+bin_read_uleb128(r: BinReader) -> (BinReader, int) | BadEncoding = {
+    local start_pos = r.pos;
+    local st = loop {
+        initial p = r.pos;
+        initial shift = 0;
+        initial acc = 0;
+        initial done = false;
+        initial err = 0;
+        while !done && err == 0;
+        local eof = p >= r.data.len;
+        local overflow = shift >= 70;
+        local b = if !eof { bitAnd(r.data[p] else #outOfBounds -> 0, 255) } else { 0 };
+        local s = if shift < 0 { 0 } else { shift };
+        err' = if eof { 1 } else if overflow { 2 } else { 0 };
+        acc' = if !eof && !overflow { bitOr(acc, shl(bitAnd(b, 127), s)) } else { acc };
+        done' = !eof && !overflow && bitAnd(b, 128) == 0;
+        p' = if !eof && !overflow { p + 1 } else { p };
+        shift' = shift + 7;
+    };
+    if st.err == 1 {
+        codec_bad_encoding(codec_compose_offset(r.base_offset, start_pos), "uleb128", "unexpected EOF")
+    } else if st.err == 2 {
+        codec_bad_encoding(codec_compose_offset(r.base_offset, start_pos), "uleb128", "varint overflow")
+    } else {
+        (r with { pos = st.p }, st.acc)
+    }
+};
+
+bin_read_sleb128(r: BinReader) -> (BinReader, int) | BadEncoding =
+    match bin_read_uleb128(r) {
+        #badEncoding(at, layer, why) -> #badEncoding(at, layer, why),
+        res -> (res[0], bin_zigzag_decode(res[1])),
+    };
+
+bin_read_exact(r: BinReader, n: int) -> (BinReader, [int]) | BadEncoding =
+    if n < 0 || r.pos + n > r.data.len {
+        codec_bad_encoding(bin_reader_base_pos(r), "fixedSize", "truncated payload")
+    } else {
+        (r with { pos = r.pos + n }, r.data.slice(r.pos, r.pos + n))
+    };
+
+bin_read_len_prefixed(r: BinReader) -> (BinReader, [int]) | BadEncoding =
+    match bin_read_uleb128(r) {
+        #badEncoding(at, layer, why) -> #badEncoding(at, layer, why),
+        res -> bin_read_exact(res[0], res[1]),
+    };
+
+// Decodes and validates a magic + version + length-prefixed binary frame.
+bin_read_frame(r: BinReader, magic: [int], expected_version: int) -> (BinReader, [int]) | BadEncoding = {
+    local start_at = bin_reader_base_pos(r);
+    match bin_read_exact(r, magic.len) {
+        #badEncoding(at, _, why) -> codec_bad_encoding(at, "frame", why),
+        m_res -> if !u8_eq(m_res[1], magic) {
+            codec_bad_encoding(start_at, "frame", "magic mismatch")
+        } else {
+            match bin_read_u16(m_res[0], #little) {
+                #badEncoding(at, _, why) -> codec_bad_encoding(at, "frame", why),
+                v_res -> if v_res[1] != expected_version {
+                    codec_bad_encoding(bin_reader_base_pos(m_res[0]), "frame", "unsupported version")
+                } else {
+                    match bin_read_u32(v_res[0], #little) {
+                        #badEncoding(at, _, why) -> codec_bad_encoding(at, "frame", why),
+                        l_res -> bin_read_exact(l_res[0], l_res[1]),
+                    }
+                },
+            }
+        },
+    }
+};
+
+// --- Strict Hex & Base64 Codecs ---
+
+hex_encode_u8(data: [int]) -> Utf8String = loop {
+    initial i = 0;
+    initial out = "";
+    while i < data.len;
+    local b = bitAnd(data[i] else #outOfBounds -> 0, 255);
+    out' = out ++ int_to_hex_padded(b, 2);
+    i' = i + 1;
+}.out;
+
+hex_decode_u8(ascii_hex: [int]) -> [int] | BadEncoding =
+    if (ascii_hex.len mod 2) != 0 {
+        codec_bad_encoding(ascii_hex.len, "hex", "odd hex length")
+    } else {
+        local st = loop {
+            initial i = 0;
+            initial out = [];
+            initial bad_at = -1;
+            while i < ascii_hex.len && bad_at < 0;
+            local b0 = ascii_hex[i] else #outOfBounds -> 0;
+            local b1 = ascii_hex[i + 1] else #outOfBounds -> 0;
+            local h0 = ascii_hex_val(b0) else #invalidHex -> -1;
+            local h1 = ascii_hex_val(b1) else #invalidHex -> -1;
+            bad_at' = if h0 < 0 { i } else if h1 < 0 { i + 1 } else { -1 };
+            out' = if h0 >= 0 && h1 >= 0 { out.push(bitOr(shl(h0, 4), h1)) } else { out };
+            i' = i + 2;
+        };
+        if st.bad_at >= 0 {
+            codec_bad_encoding(st.bad_at, "hex", "invalid hex digit")
+        } else {
+            st.out
+        }
+    };
+
+local b64_char(v: int) -> Utf8String = {
+    local code = if v < 26 {
+        65 + v
+    } else if v < 52 {
+        97 + (v - 26)
+    } else if v < 62 {
+        48 + (v - 52)
+    } else if v == 62 {
+        43
+    } else {
+        47
+    };
+    ascii_byte_str(code)
+};
+
+local b64_val(b: int) -> int =
+    if b >= 65 && b <= 90 {
+        b - 65
+    } else if b >= 97 && b <= 122 {
+        b - 97 + 26
+    } else if b >= 48 && b <= 57 {
+        b - 48 + 52
+    } else if b == 43 {
+        62
+    } else if b == 47 {
+        63
+    } else {
+        -1
+    };
+
+base64_encode_u8(data: [int]) -> Utf8String = loop {
+    initial i = 0;
+    initial out = "";
+    while i < data.len;
+    local rem = data.len - i;
+    local b0 = bitAnd(data[i] else #outOfBounds -> 0, 255);
+    local b1 = if rem >= 2 { bitAnd(data[i + 1] else #outOfBounds -> 0, 255) } else { 0 };
+    local b2 = if rem >= 3 { bitAnd(data[i + 2] else #outOfBounds -> 0, 255) } else { 0 };
+    local triple = bitOr(bitOr(shl(b0, 16), shl(b1, 8)), b2);
+    local c0 = b64_char(bitAnd(shr(triple, 18), 63));
+    local c1 = b64_char(bitAnd(shr(triple, 12), 63));
+    local c2 = if rem >= 2 { b64_char(bitAnd(shr(triple, 6), 63)) } else { "=" };
+    local c3 = if rem >= 3 { b64_char(bitAnd(triple, 63)) } else { "=" };
+    out' = out ++ c0 ++ c1 ++ c2 ++ c3;
+    i' = i + 3;
+}.out;
+
+base64_decode_u8(enc: [int]) -> [int] | BadEncoding =
+    if (enc.len mod 4) != 0 {
+        codec_bad_encoding(enc.len, "base64", "length not a multiple of 4")
+    } else {
+        local st = loop {
+            initial i = 0;
+            initial out = [];
+            initial bad_at = -1;
+            while i < enc.len && bad_at < 0;
+            local is_last = i + 4 == enc.len;
+            local c0 = enc[i] else #outOfBounds -> 0;
+            local c1 = enc[i + 1] else #outOfBounds -> 0;
+            local c2 = enc[i + 2] else #outOfBounds -> 0;
+            local c3 = enc[i + 3] else #outOfBounds -> 0;
+            local v0 = b64_val(c0);
+            local v1 = b64_val(c1);
+            local pad2 = is_last && c2 == 61 && c3 == 61;
+            local pad1 = is_last && c2 != 61 && c3 == 61;
+            local v2 = if pad2 { 0 } else { b64_val(c2) };
+            local v3 = if pad2 || pad1 { 0 } else { b64_val(c3) };
+            local ok = v0 >= 0 && v1 >= 0 && v2 >= 0 && v3 >= 0;
+            local triple = bitOr(bitOr(shl(v0, 18), shl(v1, 12)), bitOr(shl(v2, 6), v3));
+            local o1 = out.push(bitAnd(shr(triple, 16), 255));
+            local o2 = if !pad2 { o1.push(bitAnd(shr(triple, 8), 255)) } else { o1 };
+            local o3 = if !pad2 && !pad1 { o2.push(bitAnd(triple, 255)) } else { o2 };
+            bad_at' = if ok { -1 } else { i };
+            out' = if ok { o3 } else { out };
+            i' = i + 4;
+        };
+        if st.bad_at >= 0 {
+            codec_bad_encoding(st.bad_at, "base64", "invalid base64 alphabet or padding")
+        } else {
+            st.out
+        }
+    };
+
+// --- Streaming JSON Writer (Deterministic Escaping) ---
+
+// Escapes an ASCII/Unicode scalar sequence for RFC 8259 JSON string literals
+// (including `\uXXXX` for BMP non-ASCII/control scalars and UTF-16 surrogate
+// pairs for astral scalars `U+10000..=U+10FFFF`; invalid scalars -> `\ufffd`).
+json_escape_u8(bs: [int]) -> Utf8String = loop {
+    initial i = 0;
+    initial out = "";
+    while i < bs.len;
+    local b = bs[i] else #outOfBounds -> 0;
+    local frag = if b < 0 || b > 1114111 || (b >= 55296 && b <= 57343) {
+        "\\ufffd"
+    } else if b == 34 {
+        "\\\""
+    } else if b == 92 {
+        "\\\\"
+    } else if b == 10 {
+        "\\n"
+    } else if b == 13 {
+        "\\r"
+    } else if b == 9 {
+        "\\t"
+    } else if b >= 65536 {
+        local u = b - 65536;
+        local hi = 55296 + shr(u, 10);
+        local lo = 56320 + bitAnd(u, 1023);
+        "\\u" ++ int_to_hex_padded(hi, 4) ++ "\\u" ++ int_to_hex_padded(lo, 4)
+    } else if b < 32 || b >= 127 || text_escape_needed(b) {
+        "\\u" ++ int_to_hex_padded(b, 4)
+    } else {
+        ascii_byte_str(b)
+    };
+    out' = out ++ frag;
+    i' = i + 1;
+}.out;
+
+struct JsonWriter {
+    local _tag: #jsonWriter = #jsonWriter,
+    out: Utf8String,
+    need_comma: [bool],
+}
+
+json_new() -> JsonWriter = JsonWriter(out: "", need_comma: []);
+json_finish(w: JsonWriter) -> Utf8String = w.out;
+
+local json_emit_comma(w: JsonWriter) -> JsonWriter =
+    if w.need_comma.len == 0 {
+        w
+    } else {
+        local top_i = w.need_comma.len - 1;
+        local need = w.need_comma[top_i] else #outOfBounds -> false;
+        local flags = w.need_comma.set(top_i, true) else #outOfBounds -> w.need_comma;
+        w with { out = if need { w.out ++ "," } else { w.out }, need_comma = flags }
+    };
+
+json_begin_obj(w: JsonWriter) -> JsonWriter = {
+    local w1 = json_emit_comma(w);
+    w1 with { out = w1.out ++ "{", need_comma = w1.need_comma.push(false) }
+};
+
+json_end_obj(w: JsonWriter) -> JsonWriter = {
+    local next_flags = match w.need_comma.pop() {
+        #empty -> [],
+        p -> p[0],
+    };
+    w with { out = w.out ++ "}", need_comma = next_flags }
+};
+
+json_begin_arr(w: JsonWriter) -> JsonWriter = {
+    local w1 = json_emit_comma(w);
+    w1 with { out = w1.out ++ "[", need_comma = w1.need_comma.push(false) }
+};
+
+json_end_arr(w: JsonWriter) -> JsonWriter = {
+    local next_flags = match w.need_comma.pop() {
+        #empty -> [],
+        p -> p[0],
+    };
+    w with { out = w.out ++ "]", need_comma = next_flags }
+};
+
+json_field_key(w: JsonWriter, key: Utf8String) -> JsonWriter = {
+    local w1 = json_emit_comma(w);
+    local top_i = sat_sub(w1.need_comma.len, 1);
+    local flags = if w1.need_comma.len > 0 {
+        w1.need_comma.set(top_i, false) else #outOfBounds -> w1.need_comma
+    } else {
+        w1.need_comma
+    };
+    w1 with { out = w1.out ++ "\"" ++ key ++ "\":", need_comma = flags }
+};
+
+json_val_str(w: JsonWriter, val: Utf8String) -> JsonWriter = {
+    local w1 = json_emit_comma(w);
+    w1 with { out = w1.out ++ "\"" ++ val ++ "\"" }
+};
+
+json_val_int(w: JsonWriter, val: int) -> JsonWriter = {
+    local w1 = json_emit_comma(w);
+    w1 with { out = w1.out ++ int_to_dec(val) }
+};
+
+json_val_bool(w: JsonWriter, val: bool) -> JsonWriter = {
+    local w1 = json_emit_comma(w);
+    w1 with { out = w1.out ++ (if val { "true" } else { "false" }) }
+};
+
+json_val_null(w: JsonWriter) -> JsonWriter = {
+    local w1 = json_emit_comma(w);
+    w1 with { out = w1.out ++ "null" }
+};
+
+json_field_str(w: JsonWriter, key: Utf8String, val: Utf8String) -> JsonWriter =
+    json_val_str(json_field_key(w, key), val);
+
+json_field_int(w: JsonWriter, key: Utf8String, val: int) -> JsonWriter =
+    json_val_int(json_field_key(w, key), val);
+
+json_field_bool(w: JsonWriter, key: Utf8String, val: bool) -> JsonWriter =
+    json_val_bool(json_field_key(w, key), val);
+
+json_field_null(w: JsonWriter, key: Utf8String) -> JsonWriter =
+    json_val_null(json_field_key(w, key));
+
+// --- RFC 4180 CSV Row Encoder (Reuses Prelude `text_csv_needs_quote`) ---
+
+csv_encode_field_u8(field: [int], sep: int, quote: int) -> Utf8String = {
+    local needs_q = loop {
+        initial i = 0;
+        initial q = false;
+        while i < field.len && !q;
+        local b = field[i] else #outOfBounds -> 0;
+        q' = text_csv_needs_quote(b, sep, quote);
+        i' = i + 1;
+    }.q;
+    local body = loop {
+        initial i = 0;
+        initial out = "";
+        while i < field.len;
+        local b = field[i] else #outOfBounds -> 0;
+        local ch = ascii_byte_str(b);
+        out' = if needs_q && b == quote { out ++ ch ++ ch } else { out ++ ch };
+        i' = i + 1;
+    }.out;
+    if needs_q {
+        local qch = ascii_byte_str(quote);
+        qch ++ body ++ qch
+    } else {
+        body
+    }
+};
+
+csv_encode_row_u8(fields: [[int]], sep: int, quote: int) -> Utf8String = {
+    local sep_s = ascii_byte_str(sep);
+    loop {
+        initial i = 0;
+        initial out = "";
+        while i < fields.len;
+        local f = fields[i] else #outOfBounds -> [];
+        local cell = csv_encode_field_u8(f, sep, quote);
+        out' = if i == 0 { cell } else { out ++ sep_s ++ cell };
+        i' = i + 1;
+    }.out
+}
+test {
+    ([[97, 44, 98], [99, 34, 100]], 44, 34) -> "\"a,b\",\"c\"\"d\"",
+}

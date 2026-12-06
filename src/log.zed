@@ -1,0 +1,182 @@
+// Capability-safe structured logging with explicit logical clock, monotonic
+// sequence numbers, level filtering, and plain / JSON formatting (`libzed::log`).
+//
+// Manifest grant: `src.log: stdio, clock`. Zero hidden global logger state;
+// every emitter threads an explicit `LogSink` value and rejects filtered-out
+// records in `O(1)`.
+
+import src.codec.{
+    JsonWriter,
+    json_begin_obj,
+    json_end_obj,
+    json_field_int,
+    json_field_key,
+    json_field_str,
+    json_finish,
+    json_new,
+};
+import src.text.{int_to_dec, join_str};
+
+// --- Log Levels & O(1) Threshold Filtering ---
+
+type LogLevel = #trace | #debug | #info | #warn | #error | #off;
+
+log_level_rank(lv: LogLevel) -> int = match lv {
+    #trace -> 0,
+    #debug -> 1,
+    #info -> 2,
+    #warn -> 3,
+    #error -> 4,
+    #off -> 5,
+};
+
+log_level_name(lv: LogLevel) -> Utf8String = match lv {
+    #trace -> "TRACE",
+    #debug -> "DEBUG",
+    #info -> "INFO",
+    #warn -> "WARN",
+    #error -> "ERROR",
+    #off -> "OFF",
+};
+
+log_enabled(min_level: LogLevel, msg_level: LogLevel) -> bool = {
+    local mr = log_level_rank(min_level);
+    local lr = log_level_rank(msg_level);
+    mr < 5 && lr < 5 && lr >= mr
+};
+
+// --- Immutable Structured Log Record & Bounded Deterministic Sink ---
+
+struct LogField {
+    key: Utf8String,
+    val: Utf8String,
+}
+
+struct LogRecord {
+    seq: int,
+    timestamp_ns: int,
+    level: LogLevel,
+    target: Utf8String,
+    message: Utf8String,
+    fields: [LogField],
+}
+
+struct LogSink {
+    local _tag: #logSink = #logSink,
+    min_level: LogLevel,
+    next_seq: int,
+    clock_ns: int,
+    clock_step_ns: int,
+    max_records: int,
+    records: [LogRecord],
+    dropped: int,
+}
+
+log_sink_new(min_level: LogLevel, start_ns: int, step_ns: int, max_records: int) -> LogSink =
+    LogSink(
+        min_level: min_level,
+        next_seq: 0,
+        clock_ns: if start_ns < 0 { 0 } else { start_ns },
+        clock_step_ns: if step_ns < 0 { 0 } else { step_ns },
+        max_records: if max_records < 0 { 0 } else { max_records },
+        records: [],
+        dropped: 0,
+    );
+
+log_sink_len(s: LogSink) -> int = s.records.len;
+log_sink_dropped(s: LogSink) -> int = s.dropped;
+
+// Emits a structured log record into `sink` (advancing `next_seq` and `clock_ns`
+// deterministically) or returns `sink` untouched in `O(1)` when filtered out.
+log_emit(
+    sink: LogSink,
+    level: LogLevel,
+    target: Utf8String,
+    message: Utf8String,
+    fields: [LogField],
+) -> LogSink =
+    if !log_enabled(sink.min_level, level) {
+        sink
+    } else if sink.max_records == 0 {
+        sink with {
+            next_seq = sink.next_seq + 1,
+            clock_ns = sink.clock_ns + sink.clock_step_ns,
+            dropped = sink.dropped + 1,
+        }
+    } else {
+        local rec = LogRecord(
+            seq: sink.next_seq,
+            timestamp_ns: sink.clock_ns,
+            level: level,
+            target: target,
+            message: message,
+            fields: fields,
+        );
+        local at_cap = sink.records.len >= sink.max_records;
+        local next_recs = if at_cap {
+            sink.records.slice(1, sink.records.len).push(rec)
+        } else {
+            sink.records.push(rec)
+        };
+        sink with {
+            next_seq = sink.next_seq + 1,
+            clock_ns = sink.clock_ns + sink.clock_step_ns,
+            records = next_recs,
+            dropped = if at_cap { sink.dropped + 1 } else { sink.dropped },
+        }
+    };
+
+// --- Deterministic Plain & JSON Record Formatters ---
+
+format_log_plain(rec: LogRecord) -> Utf8String = {
+    local head = "["
+        ++ int_to_dec(rec.timestamp_ns)
+        ++ "ns #"
+        ++ int_to_dec(rec.seq)
+        ++ " "
+        ++ log_level_name(rec.level)
+        ++ " "
+        ++ rec.target
+        ++ "] "
+        ++ rec.message;
+    if rec.fields.len == 0 {
+        head
+    } else {
+        local kv = loop {
+            initial i = 0;
+            initial out = [];
+            while i < rec.fields.len;
+            local f = rec.fields[i] else #outOfBounds -> LogField(key: "", val: "");
+            out' = out.push(f.key ++ "=" ++ f.val);
+            i' = i + 1;
+        }.out;
+        head ++ " {" ++ join_str(kv, ", ") ++ "}"
+    }
+};
+
+format_log_json(rec: LogRecord) -> Utf8String = {
+    local w1 = json_begin_obj(json_new());
+    local w2 = json_field_int(w1, "seq", rec.seq);
+    local w3 = json_field_int(w2, "ts_ns", rec.timestamp_ns);
+    local w4 = json_field_str(w3, "level", log_level_name(rec.level));
+    local w5 = json_field_str(w4, "target", rec.target);
+    local w6 = json_field_str(w5, "msg", rec.message);
+    local w7 = json_begin_obj(json_field_key(w6, "fields"));
+    local w8 = loop {
+        initial i = 0;
+        initial cur = w7;
+        while i < rec.fields.len;
+        local f = rec.fields[i] else #outOfBounds -> LogField(key: "", val: "");
+        cur' = json_field_str(cur, f.key, f.val);
+        i' = i + 1;
+    }.cur;
+    json_finish(json_end_obj(json_end_obj(w8)))
+};
+
+// Level-threshold filtering smoke table.
+local _log_enabled_smoke(min_lv: LogLevel, msg_lv: LogLevel) -> bool = log_enabled(min_lv, msg_lv)
+test {
+    (#info, #debug) -> false,
+    (#info, #warn) -> true,
+    (#off, #error) -> false,
+}

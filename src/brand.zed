@@ -1,0 +1,130 @@
+// Zero-byte `#semantic brand(#tag)` nominal facet module (`libzed::brand`).
+//
+// Attaches explicit nominal brand facets (`int with brand(#tag)`) that are
+// erased completely before codegen (zero runtime wrapper bytes) while preventing
+// accidental mixing of distinct index spaces (arena indices, graph nodes,
+// interned symbols, source files, byte offsets, diagnostics, transaction marks,
+// and PRNG seed keys).
+
+type BrandKind =
+    #arenaIdx
+    | #nodeIdx
+    | #edgeIdx
+    | #symIdx
+    | #fileIdx
+    | #byteOff
+    | #lineIdx
+    | #diagIdx
+    | #workId
+    | #txMark
+    | #seedKey
+    | #frameTag;
+
+type ArenaIdx = int with brand(#arenaIdx);
+type NodeIdx = int with brand(#nodeIdx);
+type EdgeIdx = int with brand(#edgeIdx);
+type SymIdx = int with brand(#symIdx);
+type FileIdx = int with brand(#fileIdx);
+type ByteOff = int with brand(#byteOff);
+type LineIdx = int with brand(#lineIdx);
+type DiagIdx = int with brand(#diagIdx);
+type WorkId = int with brand(#workId);
+type TxMark = int with brand(#txMark);
+type SeedKey = int with brand(#seedKey);
+type FrameTag = int with brand(#frameTag);
+
+// Metadata descriptor summarizing the `#semantic` facet laws of a nominal brand.
+struct BrandMeta {
+    tag: BrandKind,
+    local facet_kind: #semantic = #semantic,
+    erased_bytes: int = 0,
+    removable: bool = false,
+    enters_value_eq: bool = true,
+}
+
+brand_meta(tag: BrandKind) -> BrandMeta = BrandMeta(tag: tag);
+
+brand_tag_name(tag: BrandKind) -> Utf8String = match tag {
+    #arenaIdx -> "arenaIdx",
+    #nodeIdx -> "nodeIdx",
+    #edgeIdx -> "edgeIdx",
+    #symIdx -> "symIdx",
+    #fileIdx -> "fileIdx",
+    #byteOff -> "byteOff",
+    #lineIdx -> "lineIdx",
+    #diagIdx -> "diagIdx",
+    #workId -> "workId",
+    #txMark -> "txMark",
+    #seedKey -> "seedKey",
+    #frameTag -> "frameTag",
+};
+
+brand_tag_code(tag: BrandKind) -> int = match tag {
+    #arenaIdx -> 1,
+    #nodeIdx -> 2,
+    #edgeIdx -> 3,
+    #symIdx -> 4,
+    #fileIdx -> 5,
+    #byteOff -> 6,
+    #lineIdx -> 7,
+    #diagIdx -> 8,
+    #workId -> 9,
+    #txMark -> 10,
+    #seedKey -> 11,
+    #frameTag -> 12,
+}
+test {
+    #arenaIdx -> 1,
+    #symIdx -> 4,
+    #frameTag -> 12,
+}
+
+// Nominal wrap / unwrap / sentinel / comparison operations (`O(1)`, 0 bytes).
+
+invalid_idx() -> int = -1;
+
+arena_idx(raw: int) -> ArenaIdx = raw;
+arena_raw(id: ArenaIdx) -> int = id;
+arena_is_valid(id: ArenaIdx) -> bool = id >= 0;
+arena_cmp(a: ArenaIdx, b: ArenaIdx) -> Ordering = compare(a, b);
+
+node_idx(raw: int) -> NodeIdx = raw;
+node_raw(id: NodeIdx) -> int = id;
+node_is_valid(id: NodeIdx) -> bool = id >= 0;
+node_cmp(a: NodeIdx, b: NodeIdx) -> Ordering = compare(a, b);
+
+edge_idx(raw: int) -> EdgeIdx = raw;
+edge_raw(id: EdgeIdx) -> int = id;
+edge_is_valid(id: EdgeIdx) -> bool = id >= 0;
+
+sym_idx(raw: int) -> SymIdx = raw;
+sym_raw(id: SymIdx) -> int = id;
+sym_is_valid(id: SymIdx) -> bool = id >= 0;
+sym_cmp(a: SymIdx, b: SymIdx) -> Ordering = compare(a, b);
+
+file_idx(raw: int) -> FileIdx = raw;
+file_raw(id: FileIdx) -> int = id;
+file_is_valid(id: FileIdx) -> bool = id >= 0;
+
+byte_off(raw: int) -> ByteOff = raw;
+byte_off_raw(off: ByteOff) -> int = off;
+byte_off_add(off: ByteOff, delta: int) -> ByteOff = off + delta;
+byte_off_diff(hi: ByteOff, lo: ByteOff) -> int = hi - lo;
+
+line_idx(raw: int) -> LineIdx = raw;
+line_raw(id: LineIdx) -> int = id;
+
+diag_idx(raw: int) -> DiagIdx = raw;
+diag_raw(id: DiagIdx) -> int = id;
+
+work_id(raw: int) -> WorkId = raw;
+work_raw(id: WorkId) -> int = id;
+
+tx_mark(raw: int) -> TxMark = raw;
+tx_raw(m: TxMark) -> int = m;
+
+seed_key(raw: int) -> SeedKey = raw;
+seed_raw(k: SeedKey) -> int = k;
+
+frame_tag(raw: int) -> FrameTag = raw;
+frame_raw(t: FrameTag) -> int = t;

@@ -1,0 +1,11 @@
+// Package manifest for `libzed` — the Zed standard library bootstrap core.
+// Pure modules (`src.brand`, `src.ds`, `src.graph`, `src.num`, `src.hash`,
+// `src.text`, `src.intern`, `src.diag`, `src.codec`, `src.cli`, `src.parallel`)
+// hold zero ambient capabilities; only capability-safe I/O modules receive
+// explicit least-privilege grants below.
+
+version = "0.1.0";
+compiler = "0.1.0";
+cprefix = "libzed";
+options = "bootstrap, deterministic";
+grants = "src.fs: fs; src.proc: proc, env; src.log: stdio, clock;";
