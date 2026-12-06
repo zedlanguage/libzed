@@ -1,0 +1,321 @@
+// Pinned hardware-PMU `1x -> 8x` benchmark drivers exercising all 8 `R9-00`
+// push-down `libzed` packages (`incremental`, `peg`, `fixpoint`, `egraph`,
+// `tensor_ad`, `cache`, `diff_patch`, `json_rpc`).
+//
+// Every driver returns strictly `> 0` on valid execution; O(1) and early-cutoff
+// fixtures are constructed strictly outside the timed closures.
+
+import src.cache.{
+    FlatCache,
+    flat_cache_get_o1,
+    flat_cache_insert,
+    flat_cache_new,
+    lru_cache_new,
+    lru_cache_put,
+    rc_cache_insert,
+    rc_cache_new,
+    rc_cache_release,
+    rc_cache_sweep_zero,
+};
+import src.diff_patch.{
+    PatchHunk,
+    apply_patch_atomic,
+    compute_impact_cone,
+    semantic_diff_snapshots,
+};
+import src.ds.{fill_bools, fill_ints};
+import src.egraph.{
+    eg_add_node,
+    eg_extract_acyclic,
+    eg_new,
+    eg_op_add,
+    eg_op_const,
+    eg_op_mul,
+    eg_op_var,
+    eg_saturate_bounded,
+};
+import src.fixpoint.{scalar_contains_o1, wto_solve_fixpoint};
+import src.graph.{digraph_from_edges};
+import src.hash.{blake3_u8};
+import src.incremental.{
+    IncDag,
+    inc_dag_build,
+    inc_eval_batch,
+    inc_eval_wave_cutoff,
+    inc_o1_stratum_lookup,
+    inc_plan_strata,
+};
+import src.json_rpc.{rpc_decode_frame, rpc_encode_frame, rpc_err_code_lookup_o1};
+import src.peg.{
+    peg_compile_rules,
+    peg_op_choice,
+    peg_op_lit,
+    peg_op_seq,
+    peg_op_star,
+    peg_parse_packrat,
+};
+import src.tensor_ad.{
+    ad_tape_add,
+    ad_tape_input,
+    ad_tape_new,
+    ad_tape_square,
+    ad_tape_vjp_reverse,
+    swizzle_eval_o1,
+};
+
+// 1. O(V + E) linear incremental DAG build + strata plan + full batch eval (`MustAllocate`).
+bench_inc_plan_linear(n: int) -> int = {
+    local sz = if n < 4 { 4 } else { n };
+    local edges = loop {
+        initial i = 0;
+        initial s: [int] = [];
+        initial d: [int] = [];
+        initial ops: [int] = [];
+        initial pars: [int] = [];
+        initial init_v: [int] = [];
+        while i < sz;
+        local has_e = i > 0;
+        s' = if has_e { s.push(i - 1) } else { s };
+        d' = if has_e { d.push(i) } else { d };
+        ops' = ops.push(if i == 0 { 0 } else if i == 1 { 4 } else { 1 });
+        pars' = pars.push(if i == 1 { 10 } else { 1 });
+        init_v' = init_v.push(if i == 0 { 20 } else { 0 });
+        i' = i + 1;
+    };
+    match inc_dag_build(
+        sz,
+        edges.s,
+        edges.d,
+        edges.init_v,
+        edges.ops,
+        edges.pars,
+        fill_ints(sz, 1),
+        fill_bools(sz, false),
+    ) {
+        #invalidDag -> -1,
+        #cyclic -> -2,
+        dag -> {
+            local st = inc_plan_strata(dag);
+            local bv = inc_eval_batch(dag);
+            1 + st.len + (bv[sz - 1] else #outOfBounds -> 0)
+        },
+    }
+};
+
+// 2. Fixture builder (setup only!) + O(1) Adapton early-cutoff wave on `n`-node DAG (`<= 1.5x`).
+bench_inc_build_fixture(n: int) -> IncDag = {
+    local sz = if n < 4 { 4 } else { n };
+    local edges = loop {
+        initial i = 0;
+        initial s: [int] = [];
+        initial d: [int] = [];
+        initial ops: [int] = [];
+        initial pars: [int] = [];
+        initial init_v: [int] = [];
+        while i < sz;
+        s' = if i > 0 { s.push(i - 1) } else { s };
+        d' = if i > 0 { d.push(i) } else { d };
+        ops' = ops.push(if i == 0 { 0 } else if i == 1 { 4 } else { 1 });
+        pars' = pars.push(if i == 1 { 10 } else { 1 });
+        init_v' = init_v.push(if i == 0 { 20 } else { 0 });
+        i' = i + 1;
+    };
+    inc_dag_build(
+        sz,
+        edges.s,
+        edges.d,
+        edges.init_v,
+        edges.ops,
+        edges.pars,
+        fill_ints(sz, 3),
+        fill_bools(sz, false),
+    ) else #invalidDag -> IncDag(
+        node_count: 0, fwd: digraph_from_edges(0, [], []), rev: digraph_from_edges(0, [], []),
+        topo_order: [], topo_rank: [], op_kinds: [], params: [], base_strata: [],
+        is_secret: [], vals: [], epoch: 0, seen_epoch: [],
+    ) else #cyclic -> IncDag(
+        node_count: 0, fwd: digraph_from_edges(0, [], []), rev: digraph_from_edges(0, [], []),
+        topo_order: [], topo_rank: [], op_kinds: [], params: [], base_strata: [],
+        is_secret: [], vals: [], epoch: 0, seen_epoch: [],
+    )
+};
+
+bench_inc_early_cutoff_o1(dag: IncDag) -> int =
+    match inc_eval_wave_cutoff(dag, 0, 25) {
+        #invalidNode -> -1,
+        res -> 1 + res[1].evaluated * 10 + res[1].cutoffs,
+    };
+
+// 3. O(N) flat-arena e-graph add + bounded saturation + acyclic extract (`MustAllocate`).
+bench_egraph_linear(n: int) -> int = {
+    local count = if n < 4 { 4 } else { n };
+    local eg0 = eg_new(count * 4 + 8);
+    local r0 = eg_add_node(eg0, eg_op_const(), -1, -1, 0);
+    local r1 = eg_add_node(r0[0], eg_op_const(), -1, -1, 1);
+    local built = loop {
+        initial i = 0;
+        initial g = r1[0];
+        initial last_cls = 0;
+        while i < count;
+        local vx = eg_add_node(g, eg_op_var(), -1, -1, i + 1);
+        local mul1 = eg_add_node(vx[0], eg_op_mul(), vx[1], r1[1], 0);
+        local add0 = eg_add_node(mul1[0], eg_op_add(), mul1[1], r0[1], 0);
+        g' = add0[0];
+        last_cls' = add0[1];
+        i' = i + 1;
+    };
+    local sat = eg_saturate_bounded(built.g, 3);
+    match eg_extract_acyclic(sat, built.last_cls, [1, 1, 5, 10, 2]) {
+        #invalidClass -> -1,
+        p -> 1 + p.best_val + p.best_cost,
+    }
+};
+
+// 4. O(V + E) Bourdoncle WTO chaotic fixpoint solver over `n`-node CFG (`MustAllocate`).
+bench_fixpoint_wto_linear(n: int) -> int = {
+    local sz = if n < 4 { 4 } else { n };
+    local edges = loop {
+        initial i = 0;
+        initial s: [int] = [];
+        initial d: [int] = [];
+        while i + 1 < sz;
+        s' = s.push(i);
+        d' = d.push(i + 1);
+        i' = i + 1;
+    };
+    // Add one small back-edge `2 -> 1` so WTO exercises real loop-head widening cleanly.
+    local cfg = digraph_from_edges(sz, edges.s.push(2), edges.d.push(1));
+    match wto_solve_fixpoint(cfg, 0, 0, 1, fill_ints(sz, 1), 2, 16) {
+        #invalidCfg -> -1,
+        res -> 1 + res.iterations + res.node_lo.len,
+    }
+};
+
+// 5. O(V + E + |patch|) semantic diff + topological impact cone + atomic patch (`MustAllocate`).
+bench_diff_patch_linear(n: int) -> int = {
+    local sz = if n < 4 { 4 } else { n };
+    local prep = loop {
+        initial i = 0;
+        initial ids: [int] = [];
+        initial oh: [int] = [];
+        initial nh: [int] = [];
+        initial srcs: [int] = [];
+        initial dsts: [int] = [];
+        initial bytes: [int] = [];
+        while i < sz;
+        ids' = ids.push(i);
+        oh' = oh.push(i * 17 + 3);
+        nh' = nh.push(if (i mod 8) == 0 { i * 17 + 9 } else { i * 17 + 3 });
+        srcs' = if i + 1 < sz { srcs.push(i) } else { srcs };
+        dsts' = if i + 1 < sz { dsts.push(i + 1) } else { dsts };
+        bytes' = bytes.push(65 + (i mod 26));
+        i' = i + 1;
+    };
+    local sd = semantic_diff_snapshots(prep.ids, prep.oh, prep.ids, prep.nh);
+    local d_mod = match sd { #unsortedSnapshot -> -1, r -> r.modified };
+    local ic = compute_impact_cone(sz, prep.srcs, prep.dsts, [0]);
+    local i_cnt = match ic { #invalidGraph -> -1, #cyclic -> -1, r -> r.affected_count };
+    local bh = blake3_u8(prep.bytes);
+    local patched = apply_patch_atomic(prep.bytes, bh, [PatchHunk(start: 1, end: 3, replacement: [90, 90])]);
+    local p_len = match patched { #staleHash -> -1, #overlapConflict -> -1, #outOfBounds -> -1, out -> out.len };
+    if d_mod < 0 || i_cnt < 0 || p_len < 0 { -1 } else { 1 + d_mod + i_cnt + p_len }
+};
+
+// 6. O(N) Packrat PEG + Reverse-Mode AD VJP + JSON-RPC LSP framing + LRU/RC cache (`MustAllocate`).
+bench_peg_ad_rpc_linear(n: int) -> int = {
+    local sz = if n < 8 { 8 } else { n };
+    // Packrat `(a|a)*b` over `sz` bytes.
+    local g = peg_compile_rules(
+        [peg_op_lit(), peg_op_choice(), peg_op_star(), peg_op_lit(), peg_op_seq()],
+        [97, 0, 1, 98, 2],
+        [0, 0, 0, 0, 3],
+    );
+    local inp = loop {
+        initial i = 0;
+        initial bs: [int] = [];
+        while i < sz;
+        bs' = bs.push(if i + 1 == sz { 98 } else { 97 });
+        i' = i + 1;
+    }.bs;
+    local p_end = match g {
+        #invalidGrammar -> -1,
+        gr -> match peg_parse_packrat(gr, 4, inp) {
+            #invalidRule -> -1, #cycleDetected -> -1, r -> if r.matched { r.end_pos } else { -1 }
+        },
+    };
+    // Reverse-mode AD VJP over `sz`-op tape.
+    local ix = ad_tape_input(ad_tape_new(), 1.25);
+    local built_t = loop {
+        initial i = 0;
+        initial t = ix[0];
+        initial cur = ix[1];
+        while i < sz;
+        local sq = ad_tape_square(t, ix[1]);
+        local ad = ad_tape_add(sq[0], cur, sq[1]);
+        t' = ad[0];
+        cur' = ad[1];
+        i' = i + 1;
+    };
+    local vjp_n = match ad_tape_vjp_reverse(built_t.t, built_t.cur, 1.0) {
+        #invalidTape -> -1, #notDifferentiable -> -1, adj -> adj.len
+    };
+    // JSON-RPC LSP frame encode + decode of `sz`-elem array `[1,1,...,1]`.
+    local jbody = loop {
+        initial i = 0;
+        initial out: [int] = [91];
+        while i < sz;
+        local o1 = if i > 0 { out.push(44) } else { out };
+        out' = o1.push(49);
+        i' = i + 1;
+    }.out.push(93);
+    local framed = rpc_encode_frame(jbody);
+    local rpc_n = match rpc_decode_frame(framed, sz * 4 + 64, 16) {
+        #malformedHeader -> -1, #frameTooLarge -> -1, #truncatedFrame -> -1,
+        #invalidJson -> -1, #nestingTooDeep -> -1, fr -> fr.summary.token_count
+    };
+    // LRU + RC cache batch sweep.
+    local caches = loop {
+        initial i = 0;
+        initial lru = lru_cache_new(256);
+        initial rc = rc_cache_new();
+        while i < sz;
+        local lp = lru_cache_put(lru, i, i + 1, 32);
+        local rp = rc_cache_insert(rc, i + 1, 16);
+        local r2 = if (i mod 2) == 0 { rc_cache_release(rp[0], rp[1]) } else { rp[0] };
+        lru' = lp[0];
+        rc' = r2;
+        i' = i + 1;
+    };
+    local sw = rc_cache_sweep_zero(caches.rc);
+    if p_end < 0 || vjp_n < 0 || rpc_n < 0 { -1 } else { 1 + p_end + vjp_n + rpc_n + sw[1] + caches.lru.live_count }
+};
+
+// 7. Fixture builder (setup only!) + strictly O(1) zero-allocation `FlatCache` warm lookup (`ExpectZero`).
+bench_cache_build_fixture(n: int) -> FlatCache = {
+    local sz = if n < 16 { 16 } else { n };
+    loop {
+        initial i = 0;
+        initial c = flat_cache_new(sz);
+        while i < sz;
+        local k_lo = i * 2654435 + 17;
+        local k_hi = i * 40503 + 7;
+        c' = flat_cache_insert(c, k_lo, k_hi, i + 100);
+        i' = i + 1;
+    }.c
+};
+
+bench_cache_get_o1_expect_zero(c: FlatCache, probe_idx: int) -> int = {
+    local k_lo = probe_idx * 2654435 + 17;
+    local k_hi = probe_idx * 40503 + 7;
+    local v = flat_cache_get_o1(c, k_lo, k_hi);
+    if v < 0 { -1 } else { v + 1 }
+};
+
+// 8. Strictly O(1) zero-allocation scalar policies across pushdown packages (`ExpectZero`).
+bench_o1_policies_expect_zero(n: int) -> int = {
+    local base = if n < 0 { -n } else { n };
+    inc_o1_stratum_lookup(base mod 5, (base mod 4) + 1, false)
+        + scalar_contains_o1(0, 1000000, 0, 4, base * 4)
+        + swizzle_eval_o1(base)
+        + rpc_err_code_lookup_o1(-32602)
+};

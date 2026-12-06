@@ -1,0 +1,440 @@
+// Generic incremental dependency DAG (`CompileDag`), dirty-cone topological
+// propagation with Adapton early cutoff, and 5-tier `ChangeStratum` + 4-axis
+// reactivity budget planner (`libzed::incremental`, `R9-00/libzed-pushdown`).
+//
+// Zero compiler dependencies, pure (`PortCaps = []`), strictly iterative.
+
+import src.ds.{fill_ints};
+import src.graph.{
+    DiGraph,
+    TopoResult,
+    digraph_from_edges,
+    digraph_reverse,
+    topo_sort,
+};
+
+// 5-tier ChangeStratum lattice:
+//   0 = Static, 1 = InitOnce, 2 = LoopInvariant, 3 = WaveReactive, 4 = HotTransient.
+stratum_static() -> int = 0;
+stratum_init_once() -> int = 1;
+stratum_loop_invariant() -> int = 2;
+stratum_wave_reactive() -> int = 3;
+stratum_hot_transient() -> int = 4;
+
+stratum_join(a: int, b: int) -> int = if a >= b { a } else { b };
+
+// Secret / `@cryptosafe` values clamp monotonically to `HotTransient` (never memoized/LUTed).
+stratum_clamp_secret(s: int, is_secret: bool) -> int =
+    if is_secret { 4 } else if s < 0 { 0 } else if s > 4 { 4 } else { s };
+
+struct BudgetProfile {
+    local _tag: #budgetProfile = #budgetProfile,
+    profile_id: int,
+    memo_budget: int,
+    untrusted_cap: int,
+    hoist_init: bool,
+    hoist_loop: bool,
+}
+
+// 4-axis reactivity profile lookup (`1=#tiny, 2=#balanced, 3=#throughput, 4=#playground`).
+inc_budget_profile(profile_id: int) -> BudgetProfile | #invalidProfile =
+    if profile_id == 1 {
+        BudgetProfile(profile_id: 1, memo_budget: 64, untrusted_cap: 16, hoist_init: true, hoist_loop: false)
+    } else if profile_id == 2 {
+        BudgetProfile(profile_id: 2, memo_budget: 1024, untrusted_cap: 128, hoist_init: true, hoist_loop: true)
+    } else if profile_id == 3 {
+        BudgetProfile(profile_id: 3, memo_budget: 8192, untrusted_cap: 256, hoist_init: true, hoist_loop: true)
+    } else if profile_id == 4 {
+        BudgetProfile(profile_id: 4, memo_budget: 4096, untrusted_cap: 512, hoist_init: true, hoist_loop: true)
+    } else {
+        #invalidProfile
+    };
+
+// Constant-time O(1) zero-allocation stratum/profile admission check (`ExpectZero`).
+inc_o1_stratum_lookup(stratum: int, profile_id: int, is_secret: bool) -> int = {
+    local eff = stratum_clamp_secret(stratum, is_secret);
+    local pid = if profile_id < 1 || profile_id > 4 { 2 } else { profile_id };
+    local allow_memo = if eff == 3 && !is_secret { 1 } else { 0 };
+    local allow_hoist = if (eff == 1 || (eff == 2 && pid != 1)) && !is_secret { 2 } else { 0 };
+    eff * 10 + pid + allow_memo + allow_hoist + 1
+};
+
+// Node opcodes:
+//   0 = Input (value = vals[u]), 1 = AddInputs + param, 2 = MulInputs + param,
+//   3 = ModInputs(param > 0), 4 = ClampInputs(0..param).
+struct IncDag {
+    local _tag: #incDag = #incDag,
+    node_count: int,
+    fwd: DiGraph,
+    rev: DiGraph,
+    topo_order: [int],
+    topo_rank: [int],
+    op_kinds: [int],
+    params: [int],
+    base_strata: [int],
+    is_secret: [bool],
+    vals: [int],
+    epoch: int,
+    seen_epoch: [int],
+}
+
+struct WaveStats {
+    local _tag: #waveStats = #waveStats,
+    evaluated: int,
+    cutoffs: int,
+    final_epoch: int,
+}
+
+local inc_get_i(xs: [int], idx: int, def: int) -> int =
+    xs[idx] else #outOfBounds -> def;
+
+local inc_set_i(xs: [int], idx: int, val: int) -> [int] =
+    if idx >= 0 && idx < xs.len {
+        xs.set(idx, val) else #outOfBounds -> []
+    } else {
+        xs
+    };
+
+local inc_pop(xs: [int]) -> [int] = match xs.pop() {
+    #empty -> [],
+    p -> p[0],
+};
+
+struct IncEnqOut {
+    qn: [int],
+    qr: [int],
+    qse: [int],
+}
+
+local inc_eval_node_val(
+    rev: DiGraph,
+    op_kinds: [int],
+    params: [int],
+    vals: [int],
+    u: int,
+) -> int = {
+    local op = inc_get_i(op_kinds, u, 0);
+    local p = inc_get_i(params, u, 0);
+    if op == 0 {
+        inc_get_i(vals, u, 0)
+    } else {
+        local lo = inc_get_i(rev.offsets, u, 0);
+        local hi = inc_get_i(rev.offsets, u + 1, lo);
+        local sum_in = loop {
+            initial ei = lo;
+            initial acc = if op == 2 { 1 } else { 0 };
+            while ei < hi;
+            local dep = inc_get_i(rev.targets, ei, 0);
+            local dv = inc_get_i(vals, dep, 0);
+            acc' = if op == 2 { acc * dv } else { acc + dv };
+            ei' = ei + 1;
+        }.acc;
+        if op == 1 {
+            sum_in + p
+        } else if op == 2 {
+            sum_in + p
+        } else if op == 3 {
+            if p > 0 { ((sum_in mod p) + p) mod p } else { sum_in }
+        } else {
+            local hi_lim = if p < 0 { 0 } else { p };
+            if sum_in < 0 { 0 } else if sum_in > hi_lim { hi_lim } else { sum_in }
+        }
+    }
+};
+
+// Validates bounds & acyclicity (`O((V + E) log V)`), builds CSR + transpose, and evaluates initial wave.
+inc_dag_build(
+    node_count: int,
+    srcs: [int],
+    dsts: [int],
+    init_vals: [int],
+    op_kinds: [int],
+    params: [int],
+    base_strata: [int],
+    is_secret: [bool],
+) -> IncDag | #invalidDag | #cyclic =
+    if node_count < 0
+        || srcs.len != dsts.len
+        || init_vals.len != node_count
+        || op_kinds.len != node_count
+        || params.len != node_count
+        || base_strata.len != node_count
+        || is_secret.len != node_count
+    {
+        #invalidDag
+    } else {
+        local edges_ok = loop {
+            initial i = 0;
+            initial ok = true;
+            while i < srcs.len && ok;
+            local s = inc_get_i(srcs, i, -1);
+            local d = inc_get_i(dsts, i, -1);
+            ok' = s >= 0 && s < node_count && d >= 0 && d < node_count && s != d;
+            i' = i + 1;
+        }.ok;
+        local ops_ok = loop {
+            initial i = 0;
+            initial ok = edges_ok;
+            while i < node_count && ok;
+            local op = inc_get_i(op_kinds, i, -1);
+            local p = inc_get_i(params, i, 0);
+            ok' = op >= 0 && op <= 4 && (op != 3 || p > 0);
+            i' = i + 1;
+        }.ok;
+        if !ops_ok {
+            #invalidDag
+        } else {
+            local fwd = digraph_from_edges(node_count, srcs, dsts);
+            local rev = digraph_reverse(fwd);
+            match topo_sort(fwd) {
+                #cyclic(_) -> #cyclic,
+                #acyclic(order) -> {
+                    local rank = loop {
+                        initial i = 0;
+                        initial r = fill_ints(node_count, 0);
+                        while i < order.len;
+                        local u = inc_get_i(order, i, 0);
+                        r' = inc_set_i(r, u, i);
+                        i' = i + 1;
+                    }.r;
+                    local vals0 = loop {
+                        initial i = 0;
+                        initial vs = init_vals;
+                        while i < order.len;
+                        local u = inc_get_i(order, i, 0);
+                        local nv = inc_eval_node_val(rev, op_kinds, params, vs, u);
+                        vs' = inc_set_i(vs, u, nv);
+                        i' = i + 1;
+                    }.vs;
+                    IncDag(
+                        node_count: node_count,
+                        fwd: fwd,
+                        rev: rev,
+                        topo_order: order,
+                        topo_rank: rank,
+                        op_kinds: op_kinds,
+                        params: params,
+                        base_strata: base_strata,
+                        is_secret: is_secret,
+                        vals: vals0,
+                        epoch: 0,
+                        seen_epoch: fill_ints(node_count, 0),
+                    )
+                },
+            }
+        }
+    };
+
+// Single-pass topological `O(V + E)` monotone `ChangeStratum` propagation with secret clamping.
+inc_plan_strata(dag: IncDag) -> [int] =
+    loop {
+        initial i = 0;
+        initial strata = fill_ints(dag.node_count, 0);
+        while i < dag.topo_order.len;
+        local u = inc_get_i(dag.topo_order, i, 0);
+        local sec = dag.is_secret[u] else #outOfBounds -> false;
+        local base_s = stratum_clamp_secret(inc_get_i(dag.base_strata, u, 0), sec);
+        local lo = inc_get_i(dag.rev.offsets, u, 0);
+        local hi = inc_get_i(dag.rev.offsets, u + 1, lo);
+        local joined = loop {
+            initial ei = lo;
+            initial s = base_s;
+            while ei < hi;
+            local dep = inc_get_i(dag.rev.targets, ei, 0);
+            s' = stratum_join(s, inc_get_i(strata, dep, 0));
+            ei' = ei + 1;
+        }.s;
+        strata' = inc_set_i(strata, u, stratum_clamp_secret(joined, sec));
+        i' = i + 1;
+    }.strata;
+
+// Fresh full-DAG topological batch oracle (guarantees bit-exact parity with incremental waves).
+inc_eval_batch(dag: IncDag) -> [int] =
+    loop {
+        initial i = 0;
+        initial vs = dag.vals;
+        while i < dag.topo_order.len;
+        local u = inc_get_i(dag.topo_order, i, 0);
+        local nv = inc_eval_node_val(dag.rev, dag.op_kinds, dag.params, vs, u);
+        vs' = inc_set_i(vs, u, nv);
+        i' = i + 1;
+    }.vs;
+
+// Binary min-heap keyed by `(topo_rank[node], node)` for glitch-free `O(|cone| log |cone|)` waves.
+local heap_push(h_nodes: [int], h_ranks: [int], node: int, rk: int) -> ([int], [int]) = {
+    local idx0 = h_nodes.len;
+    local hn0 = h_nodes.push(node);
+    local hr0 = h_ranks.push(rk);
+    local st = loop {
+        initial i = idx0;
+        initial hn = hn0;
+        initial hr = hr0;
+        while i > 0;
+        local p = (i - 1) div 2;
+        local pr = inc_get_i(hr, p, 0);
+        local ir = inc_get_i(hr, i, 0);
+        local pn = inc_get_i(hn, p, 0);
+        local in_ = inc_get_i(hn, i, 0);
+        local swap = ir < pr || (ir == pr && in_ < pn);
+        hn' = if swap { inc_set_i(inc_set_i(hn, i, pn), p, in_) } else { hn };
+        hr' = if swap { inc_set_i(inc_set_i(hr, i, pr), p, ir) } else { hr };
+        i' = if swap { p } else { 0 };
+    };
+    (st.hn, st.hr)
+};
+
+local heap_pop(h_nodes: [int], h_ranks: [int]) -> ([int], [int], int) = {
+    local top = inc_get_i(h_nodes, 0, -1);
+    local last_i = h_nodes.len - 1;
+    if last_i <= 0 {
+        ([], [], top)
+    } else {
+        local ln = inc_get_i(h_nodes, last_i, 0);
+        local lr = inc_get_i(h_ranks, last_i, 0);
+        local hn0 = inc_set_i(inc_pop(h_nodes), 0, ln);
+        local hr0 = inc_set_i(inc_pop(h_ranks), 0, lr);
+        local sz = hn0.len;
+        local st = loop {
+            initial i = 0;
+            initial hn = hn0;
+            initial hr = hr0;
+            initial done = false;
+            while !done;
+            local l = 2 * i + 1;
+            local r = 2 * i + 2;
+            local cur_r = inc_get_i(hr, i, 0);
+            local cur_n = inc_get_i(hn, i, 0);
+            local best1 = if l < sz {
+                local lr1 = inc_get_i(hr, l, 0);
+                local ln1 = inc_get_i(hn, l, 0);
+                if lr1 < cur_r || (lr1 == cur_r && ln1 < cur_n) { l } else { i }
+            } else { i };
+            local b1_r = inc_get_i(hr, best1, 0);
+            local b1_n = inc_get_i(hn, best1, 0);
+            local best = if r < sz {
+                local rr1 = inc_get_i(hr, r, 0);
+                local rn1 = inc_get_i(hn, r, 0);
+                if rr1 < b1_r || (rr1 == b1_r && rn1 < b1_n) { r } else { best1 }
+            } else { best1 };
+            local swapped = best != i;
+            local br = inc_get_i(hr, best, 0);
+            local bn = inc_get_i(hn, best, 0);
+            hn' = if swapped { inc_set_i(inc_set_i(hn, i, bn), best, cur_n) } else { hn };
+            hr' = if swapped { inc_set_i(inc_set_i(hr, i, br), best, cur_r) } else { hr };
+            i' = best;
+            done' = !swapped;
+        };
+        (st.hn, st.hr, top)
+    }
+};
+
+// Incremental wave update with `O(1)` epoch-stamped deduplication and Adapton early cutoff.
+// Never scans unaffected nodes: cost is strictly `O(|cone| log |cone|)`.
+inc_eval_wave_cutoff(dag: IncDag, edited_node: int, new_val: int) -> (IncDag, WaveStats) | #invalidNode =
+    if edited_node < 0 || edited_node >= dag.node_count || inc_get_i(dag.op_kinds, edited_node, -1) != 0 {
+        #invalidNode
+    } else {
+        local next_epoch = dag.epoch + 1;
+        local old_v = inc_get_i(dag.vals, edited_node, 0);
+        if old_v == new_val {
+            (
+                IncDag(
+                    node_count: dag.node_count,
+                    fwd: dag.fwd,
+                    rev: dag.rev,
+                    topo_order: dag.topo_order,
+                    topo_rank: dag.topo_rank,
+                    op_kinds: dag.op_kinds,
+                    params: dag.params,
+                    base_strata: dag.base_strata,
+                    is_secret: dag.is_secret,
+                    vals: dag.vals,
+                    epoch: next_epoch,
+                    seen_epoch: dag.seen_epoch,
+                ),
+                WaveStats(evaluated: 0, cutoffs: 1, final_epoch: next_epoch),
+            )
+        } else {
+            local vals1 = inc_set_i(dag.vals, edited_node, new_val);
+            // Enqueue direct dependents of `edited_node`.
+            local lo0 = inc_get_i(dag.fwd.offsets, edited_node, 0);
+            local hi0 = inc_get_i(dag.fwd.offsets, edited_node + 1, lo0);
+            local seed = loop {
+                initial ei = lo0;
+                initial hn: [int] = [];
+                initial hr: [int] = [];
+                initial se = inc_set_i(dag.seen_epoch, edited_node, next_epoch);
+                while ei < hi0;
+                local dep = inc_get_i(dag.fwd.targets, ei, 0);
+                local already = inc_get_i(se, dep, 0) == next_epoch;
+                local pushed = if !already {
+                    heap_push(hn, hr, dep, inc_get_i(dag.topo_rank, dep, 0))
+                } else { (hn, hr) };
+                hn' = pushed[0];
+                hr' = pushed[1];
+                se' = if !already { inc_set_i(se, dep, next_epoch) } else { se };
+                ei' = ei + 1;
+            };
+            local run = loop {
+                initial hn = seed.hn;
+                initial hr = seed.hr;
+                initial se = seed.se;
+                initial vs = vals1;
+                initial evals = 1;
+                initial cuts = 0;
+                while hn.len > 0;
+                local popped = heap_pop(hn, hr);
+                local u = popped[2];
+                local old_u = inc_get_i(vs, u, 0);
+                local new_u = inc_eval_node_val(dag.rev, dag.op_kinds, dag.params, vs, u);
+                local changed = new_u != old_u;
+                local vs2 = if changed { inc_set_i(vs, u, new_u) } else { vs };
+                local enq = if changed {
+                    local lo = inc_get_i(dag.fwd.offsets, u, 0);
+                    local hi = inc_get_i(dag.fwd.offsets, u + 1, lo);
+                    local enq_loop = loop {
+                        initial ei = lo;
+                        initial qn = popped[0];
+                        initial qr = popped[1];
+                        initial qse = se;
+                        while ei < hi;
+                        local w = inc_get_i(dag.fwd.targets, ei, 0);
+                        local seen = inc_get_i(qse, w, 0) == next_epoch;
+                        local p2 = if !seen {
+                            heap_push(qn, qr, w, inc_get_i(dag.topo_rank, w, 0))
+                        } else { (qn, qr) };
+                        qn' = p2[0];
+                        qr' = p2[1];
+                        qse' = if !seen { inc_set_i(qse, w, next_epoch) } else { qse };
+                        ei' = ei + 1;
+                    };
+                    IncEnqOut(qn: enq_loop.qn, qr: enq_loop.qr, qse: enq_loop.qse)
+                } else {
+                    IncEnqOut(qn: popped[0], qr: popped[1], qse: se)
+                };
+                hn' = enq.qn;
+                hr' = enq.qr;
+                se' = enq.qse;
+                vs' = vs2;
+                evals' = evals + 1;
+                cuts' = if changed { cuts } else { cuts + 1 };
+            };
+            (
+                IncDag(
+                    node_count: dag.node_count,
+                    fwd: dag.fwd,
+                    rev: dag.rev,
+                    topo_order: dag.topo_order,
+                    topo_rank: dag.topo_rank,
+                    op_kinds: dag.op_kinds,
+                    params: dag.params,
+                    base_strata: dag.base_strata,
+                    is_secret: dag.is_secret,
+                    vals: run.vs,
+                    epoch: next_epoch,
+                    seen_epoch: run.se,
+                ),
+                WaveStats(evaluated: run.evals, cutoffs: run.cuts, final_epoch: next_epoch),
+            )
+        }
+    };

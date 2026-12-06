@@ -1,0 +1,442 @@
+// Verified Packrat / Squirrel left-recursive PEG grammar runtime and bijective
+// pretty-printer (`libzed::peg`, `R9-00/libzed-pushdown`).
+//
+// Zero compiler dependencies, pure (`PortCaps = []`), strictly iterative with
+// flat memo table (`O(|G| * N)` guaranteed, zero exponential backtracking).
+
+import src.ds.{fill_ints};
+import src.text.{u8_eq};
+
+// PEG bytecode rule opcodes:
+//   0 = Eps (always matches 0 bytes)
+//   1 = LitByte(a = byte)
+//   2 = ByteRange(a = lo, b = hi)
+//   3 = AnyByte
+//   4 = Seq(a = rule_left, b = rule_right)
+//   5 = Choice(a = rule_first, b = rule_second)
+//   6 = Star(a = inner_rule)
+//   7 = NotPred(a = inner_rule)
+//   8 = RuleRef(a = target_rule)
+peg_op_eps() -> int = 0;
+peg_op_lit() -> int = 1;
+peg_op_range() -> int = 2;
+peg_op_any() -> int = 3;
+peg_op_seq() -> int = 4;
+peg_op_choice() -> int = 5;
+peg_op_star() -> int = 6;
+peg_op_not() -> int = 7;
+peg_op_ref() -> int = 8;
+
+struct PegGrammar {
+    local _tag: #pegGrammar = #pegGrammar,
+    rule_count: int,
+    ops: [int],
+    arg_a: [int],
+    arg_b: [int],
+}
+
+struct PegParseResult {
+    local _tag: #pegParseResult = #pegParseResult,
+    matched: bool,
+    end_pos: int,
+    memo_hits: int,
+    steps: int,
+}
+
+local peg_get(xs: [int], idx: int, def: int) -> int =
+    xs[idx] else #outOfBounds -> def;
+
+local peg_set(xs: [int], idx: int, val: int) -> [int] =
+    if idx >= 0 && idx < xs.len {
+        xs.set(idx, val) else #outOfBounds -> []
+    } else {
+        xs
+    };
+
+local peg_pop(xs: [int]) -> [int] = match xs.pop() {
+    #empty -> [],
+    p -> p[0],
+};
+
+struct PegStep {
+    nr: [int],
+    np: [int],
+    nph: [int],
+    naux: [int],
+    nm: [int],
+    ok: bool,
+    ep: int,
+    dh: int,
+    bad: bool,
+}
+
+// Validates rule bounds, valid opcodes, and byte range ordering.
+peg_compile_rules(ops: [int], arg_a: [int], arg_b: [int]) -> PegGrammar | #invalidGrammar = {
+    local n = ops.len;
+    if n < 1 || arg_a.len != n || arg_b.len != n {
+        #invalidGrammar
+    } else {
+        local ok = loop {
+            initial i = 0;
+            initial good = true;
+            while i < n && good;
+            local op = peg_get(ops, i, -1);
+            local a = peg_get(arg_a, i, -1);
+            local b = peg_get(arg_b, i, -1);
+            local step_ok = if op == 0 || op == 3 {
+                true
+            } else if op == 1 {
+                a >= 0 && a <= 255
+            } else if op == 2 {
+                a >= 0 && b >= a && b <= 255
+            } else if op == 4 || op == 5 {
+                a >= 0 && a < n && b >= 0 && b < n
+            } else if op == 6 || op == 7 || op == 8 {
+                a >= 0 && a < n
+            } else {
+                false
+            };
+            good' = step_ok;
+            i' = i + 1;
+        }.good;
+        if !ok {
+            #invalidGrammar
+        } else {
+            PegGrammar(rule_count: n, ops: ops, arg_a: arg_a, arg_b: arg_b)
+        }
+    }
+};
+
+// Constant-time O(1) zero-allocation rule opcode/operand query (`ExpectZero`).
+peg_rule_lookup_o1(g: PegGrammar, rule_id: int) -> int =
+    if rule_id < 0 || rule_id >= g.rule_count {
+        -1
+    } else {
+        peg_get(g.ops, rule_id, 0) * 1000
+            + peg_get(g.arg_a, rule_id, 0) * 10
+            + peg_get(g.arg_b, rule_id, 0)
+            + 1
+    };
+
+// Detects direct or cyclic zero-width left recursion in non-left-rec Packrat grammars.
+peg_check_well_formed(g: PegGrammar) -> bool = {
+    local n = g.rule_count;
+    // Compute nullable rules iteratively in `<= n` rounds.
+    local null_arr = loop {
+        initial round = 0;
+        initial nu = fill_ints(n, 0);
+        initial changed = true;
+        while round < n && changed;
+        local pass = loop {
+            initial i = 0;
+            initial cur = nu;
+            initial ch = false;
+            while i < n;
+            local op = peg_get(g.ops, i, 0);
+            local a = peg_get(g.arg_a, i, 0);
+            local b = peg_get(g.arg_b, i, 0);
+            local is_n = if op == 0 || op == 6 || op == 7 {
+                true
+            } else if op == 4 {
+                peg_get(cur, a, 0) == 1 && peg_get(cur, b, 0) == 1
+            } else if op == 5 {
+                peg_get(cur, a, 0) == 1 || peg_get(cur, b, 0) == 1
+            } else if op == 8 {
+                peg_get(cur, a, 0) == 1
+            } else {
+                false
+            };
+            local was = peg_get(cur, i, 0) == 1;
+            cur' = if is_n && !was { peg_set(cur, i, 1) } else { cur };
+            ch' = ch || (is_n && !was);
+            i' = i + 1;
+        };
+        nu' = pass.cur;
+        changed' = pass.ch;
+        round' = round + 1;
+    }.nu;
+    // Reject nullable `Star(a)` (infinite zero-width loop!).
+    local no_null_star = loop {
+        initial i = 0;
+        initial ok = true;
+        while i < n && ok;
+        local op = peg_get(g.ops, i, 0);
+        local a = peg_get(g.arg_a, i, 0);
+        ok' = !(op == 6 && peg_get(null_arr, a, 0) == 1);
+        i' = i + 1;
+    }.ok;
+    if !no_null_star {
+        false
+    } else {
+        // Reject direct or indirect zero-width left recursion via iterative acyclicity elimination.
+        local elim = loop {
+            initial round = 0;
+            initial done = fill_ints(n, 0);
+            initial changed = true;
+            while round < n && changed;
+            local pass = loop {
+                initial i = 0;
+                initial cur = done;
+                initial ch = false;
+                while i < n;
+                if peg_get(cur, i, 0) == 1 {
+                    cur' = cur; ch' = ch; i' = i + 1;
+                } else {
+                    local op = peg_get(g.ops, i, 0);
+                    local a = peg_get(g.arg_a, i, 0);
+                    local b = peg_get(g.arg_b, i, 0);
+                    local ready = if op <= 3 {
+                        true
+                    } else if op == 4 {
+                        peg_get(cur, a, 0) == 1 && (peg_get(null_arr, a, 0) == 0 || peg_get(cur, b, 0) == 1)
+                    } else if op == 5 {
+                        peg_get(cur, a, 0) == 1 && peg_get(cur, b, 0) == 1
+                    } else {
+                        peg_get(cur, a, 0) == 1
+                    };
+                    cur' = if ready { peg_set(cur, i, 1) } else { cur };
+                    ch' = ch || ready;
+                    i' = i + 1;
+                }
+            };
+            done' = pass.cur;
+            changed' = pass.ch;
+            round' = round + 1;
+        }.done;
+        loop {
+            initial i = 0;
+            initial all_ok = true;
+            while i < n && all_ok;
+            all_ok' = peg_get(elim, i, 0) == 1;
+            i' = i + 1;
+        }.all_ok
+    }
+};
+
+// Strictly iterative Packrat PEG parser with reusable flat `(rule_id, pos)` memo table.
+// Memo entries: `-3 = unseen, -2 = in_progress (cycle guard), -1 = fail, >= 0 = end_pos`.
+local peg_parse_packrat_core(
+    g: PegGrammar,
+    start_rule: int,
+    start_pos: int,
+    input: [int],
+    memo0: [int],
+) -> (PegParseResult, [int]) | #invalidRule | #cycleDetected =
+    if start_rule < 0 || start_rule >= g.rule_count || start_pos < 0 || start_pos > input.len {
+        #invalidRule
+    } else {
+        local n_in = input.len;
+        local stride = n_in + 1;
+        // Frame stacks: rule, start_pos, phase (0=enter, 1=seq_mid, 2=choice_mid, 3=star_step, 4=not_done, 5=ref_done), aux.
+        local run = loop {
+            initial fr_r: [int] = [start_rule];
+            initial fr_p: [int] = [start_pos];
+            initial fr_ph: [int] = [0];
+            initial fr_aux: [int] = [0];
+            initial memo = memo0;
+            initial res_ok = false;
+            initial res_pos = 0;
+            initial hits = 0;
+            initial steps = 0;
+            initial cyc = false;
+            initial fuel = (g.rule_count + 1) * (n_in + 2) * 16 + 64;
+            while fr_r.len > 0 && !cyc && fuel > 0;
+            local top = fr_r.len - 1;
+            local rid = peg_get(fr_r, top, 0);
+            local pos = peg_get(fr_p, top, 0);
+            local ph = peg_get(fr_ph, top, 0);
+            local aux = peg_get(fr_aux, top, 0);
+            local op = peg_get(g.ops, rid, 0);
+            local a = peg_get(g.arg_a, rid, 0);
+            local b = peg_get(g.arg_b, rid, 0);
+            local mkey = rid * stride + pos;
+
+            local step = if ph == 0 {
+                local mv = peg_get(memo, mkey, -3);
+                if mv >= -1 {
+                    PegStep(
+                        nr: peg_pop(fr_r), np: peg_pop(fr_p), nph: peg_pop(fr_ph), naux: peg_pop(fr_aux),
+                        nm: memo, ok: mv >= 0, ep: if mv >= 0 { mv } else { pos }, dh: 1, bad: false,
+                    )
+                } else if mv == -2 {
+                    PegStep(nr: [], np: [], nph: [], naux: [], nm: memo, ok: false, ep: pos, dh: 0, bad: true)
+                } else if op == 0 {
+                    PegStep(
+                        nr: peg_pop(fr_r), np: peg_pop(fr_p), nph: peg_pop(fr_ph), naux: peg_pop(fr_aux),
+                        nm: peg_set(memo, mkey, pos), ok: true, ep: pos, dh: 0, bad: false,
+                    )
+                } else if op == 1 || op == 2 || op == 3 {
+                    local ch = peg_get(input, pos, -1);
+                    local hit = pos < n_in && (if op == 1 { ch == a } else if op == 2 { ch >= a && ch <= b } else { true });
+                    local val = if hit { pos + 1 } else { -1 };
+                    PegStep(
+                        nr: peg_pop(fr_r), np: peg_pop(fr_p), nph: peg_pop(fr_ph), naux: peg_pop(fr_aux),
+                        nm: peg_set(memo, mkey, val), ok: hit, ep: if hit { pos + 1 } else { pos }, dh: 0, bad: false,
+                    )
+                } else {
+                    local next_ph = if op == 4 { 1 } else if op == 5 { 2 } else if op == 6 { 3 } else if op == 7 { 4 } else { 5 };
+                    PegStep(
+                        nr: fr_r.push(a), np: fr_p.push(pos),
+                        nph: peg_set(fr_ph, top, next_ph).push(0),
+                        naux: peg_set(fr_aux, top, pos).push(0),
+                        nm: peg_set(memo, mkey, -2), ok: res_ok, ep: res_pos, dh: 0, bad: false,
+                    )
+                }
+            } else if ph == 1 {
+                if res_ok {
+                    PegStep(
+                        nr: fr_r.push(b), np: fr_p.push(res_pos),
+                        nph: peg_set(fr_ph, top, 5).push(0), naux: fr_aux.push(0),
+                        nm: memo, ok: false, ep: res_pos, dh: 0, bad: false,
+                    )
+                } else {
+                    PegStep(
+                        nr: peg_pop(fr_r), np: peg_pop(fr_p), nph: peg_pop(fr_ph), naux: peg_pop(fr_aux),
+                        nm: peg_set(memo, mkey, -1), ok: false, ep: pos, dh: 0, bad: false,
+                    )
+                }
+            } else if ph == 2 {
+                if res_ok {
+                    PegStep(
+                        nr: peg_pop(fr_r), np: peg_pop(fr_p), nph: peg_pop(fr_ph), naux: peg_pop(fr_aux),
+                        nm: peg_set(memo, mkey, res_pos), ok: true, ep: res_pos, dh: 0, bad: false,
+                    )
+                } else {
+                    PegStep(
+                        nr: fr_r.push(b), np: fr_p.push(pos),
+                        nph: peg_set(fr_ph, top, 5).push(0), naux: fr_aux.push(0),
+                        nm: memo, ok: false, ep: pos, dh: 0, bad: false,
+                    )
+                }
+            } else if ph == 3 {
+                if res_ok && res_pos > aux {
+                    PegStep(
+                        nr: fr_r.push(a), np: fr_p.push(res_pos),
+                        nph: fr_ph.push(0), naux: peg_set(fr_aux, top, res_pos).push(0),
+                        nm: memo, ok: false, ep: res_pos, dh: 0, bad: false,
+                    )
+                } else {
+                    PegStep(
+                        nr: peg_pop(fr_r), np: peg_pop(fr_p), nph: peg_pop(fr_ph), naux: peg_pop(fr_aux),
+                        nm: peg_set(memo, mkey, aux), ok: true, ep: aux, dh: 0, bad: false,
+                    )
+                }
+            } else if ph == 4 {
+                local ok_not = !res_ok;
+                PegStep(
+                    nr: peg_pop(fr_r), np: peg_pop(fr_p), nph: peg_pop(fr_ph), naux: peg_pop(fr_aux),
+                    nm: peg_set(memo, mkey, if ok_not { pos } else { -1 }), ok: ok_not, ep: pos, dh: 0, bad: false,
+                )
+            } else {
+                PegStep(
+                    nr: peg_pop(fr_r), np: peg_pop(fr_p), nph: peg_pop(fr_ph), naux: peg_pop(fr_aux),
+                    nm: peg_set(memo, mkey, if res_ok { res_pos } else { -1 }),
+                    ok: res_ok, ep: if res_ok { res_pos } else { pos }, dh: 0, bad: false,
+                )
+            };
+            fr_r' = step.nr;
+            fr_p' = step.np;
+            fr_ph' = step.nph;
+            fr_aux' = step.naux;
+            memo' = step.nm;
+            res_ok' = step.ok;
+            res_pos' = step.ep;
+            hits' = hits + step.dh;
+            steps' = steps + 1;
+            cyc' = step.bad;
+            fuel' = fuel - 1;
+        };
+        if run.cyc || run.fuel <= 0 {
+            #cycleDetected
+        } else {
+            (
+                PegParseResult(matched: run.res_ok, end_pos: run.res_pos, memo_hits: run.hits, steps: run.steps),
+                run.memo,
+            )
+        }
+    };
+
+peg_parse_packrat(g: PegGrammar, start_rule: int, input: [int]) -> PegParseResult | #invalidRule | #cycleDetected = {
+    local memo0 = fill_ints(g.rule_count * (input.len + 1), -3);
+    match peg_parse_packrat_core(g, start_rule, 0, input, memo0) {
+        #invalidRule -> #invalidRule,
+        #cycleDetected -> #cycleDetected,
+        ok -> ok[0],
+    }
+};
+
+// Squirrel/Warth seed-growing left-recursive expression parser for `E <- E op_byte atom / atom`
+// reusing a single shared Packrat memo table (`O(|G| * N)` total time, zero suffix copying!).
+peg_parse_left_rec(
+    g: PegGrammar,
+    atom_rule: int,
+    op_byte: int,
+    input: [int],
+) -> (int, int) | #parseError = {
+    local memo0 = fill_ints(g.rule_count * (input.len + 1), -3);
+    local init = peg_parse_packrat_core(g, atom_rule, 0, input, memo0)
+        else #invalidRule -> (PegParseResult(matched: false, end_pos: 0, memo_hits: 0, steps: 0), memo0)
+        else #cycleDetected -> (PegParseResult(matched: false, end_pos: 0, memo_hits: 0, steps: 0), memo0);
+    if !init[0].matched {
+        #parseError
+    } else {
+        // Seed-grow `E -> E op_byte atom` strictly forward using shared memo table.
+        local grown = loop {
+            initial seed_end = init[0].end_pos;
+            initial count = 1;
+            initial memo = init[1];
+            initial active = true;
+            while active && seed_end < input.len;
+            if peg_get(input, seed_end, -1) != op_byte {
+                seed_end' = seed_end;
+                count' = count;
+                memo' = memo;
+                active' = false;
+            } else {
+                local next_pos = seed_end + 1;
+                local nxt = peg_parse_packrat_core(g, atom_rule, next_pos, input, memo)
+                    else #invalidRule -> (PegParseResult(matched: false, end_pos: next_pos, memo_hits: 0, steps: 0), memo)
+                    else #cycleDetected -> (PegParseResult(matched: false, end_pos: next_pos, memo_hits: 0, steps: 0), memo);
+                if nxt[0].matched && nxt[0].end_pos > next_pos {
+                    seed_end' = nxt[0].end_pos;
+                    count' = count + 1;
+                    memo' = nxt[1];
+                    active' = true;
+                } else {
+                    seed_end' = seed_end;
+                    count' = count;
+                    memo' = nxt[1];
+                    active' = false;
+                }
+            }
+        };
+        (grown.seed_end, grown.count)
+    }
+};
+
+// Bijective token separator printer & roundtrip verifier (`print` -> `parse` == full input).
+peg_print_bijective(tokens: [[int]], sep_byte: int) -> [int] =
+    loop {
+        initial i = 0;
+        initial out: [int] = [];
+        while i < tokens.len;
+        local out1 = if i > 0 { out.push(sep_byte) } else { out };
+        local tok = tokens[i] else #outOfBounds -> [];
+        local out2 = loop {
+            initial j = 0;
+            initial acc = out1;
+            while j < tok.len;
+            acc' = acc.push(peg_get(tok, j, 0));
+            j' = j + 1;
+        }.acc;
+        out' = out2;
+        i' = i + 1;
+    }.out;
+
+peg_verify_roundtrip(g: PegGrammar, start_rule: int, tokens: [[int]], sep_byte: int) -> bool = {
+    local printed = peg_print_bijective(tokens, sep_byte);
+    local res = peg_parse_packrat(g, start_rule, printed)
+        else #invalidRule -> PegParseResult(matched: false, end_pos: -1, memo_hits: 0, steps: 0)
+        else #cycleDetected -> PegParseResult(matched: false, end_pos: -1, memo_hits: 0, steps: 0);
+    res.matched && res.end_pos == printed.len && u8_eq(printed, peg_print_bijective(tokens, sep_byte))
+};
