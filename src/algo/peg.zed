@@ -4,8 +4,8 @@
 // Zero compiler dependencies, pure (`PortCaps = []`), strictly iterative with
 // flat memo table (`O(|G| * N)` guaranteed, zero exponential backtracking).
 
-import src.ds.{fill_ints};
-import src.text.{u8_eq};
+import src.core.ds.{fill_ints};
+import src.text.text.{u8_eq};
 
 // PEG bytecode rule opcodes:
 //   0 = Eps (always matches 0 bytes)

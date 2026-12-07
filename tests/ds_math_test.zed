@@ -1,7 +1,7 @@
 // Comprehensive Phase 1 (`R8-00/libzed-ds-math`) verification suite covering
-// `src.brand`, `src.ds`, `src.graph`, `src.num`, and `src.hash`.
+// `src.core.brand`, `src.core.ds`, `src.algo.graph`, `src.math.num`, and `src.core.hash`.
 
-import src.brand.{
+import src.core.brand.{
     arena_idx,
     arena_is_valid,
     arena_raw,
@@ -17,7 +17,7 @@ import src.brand.{
     sym_idx,
     sym_raw,
 };
-import src.ds.{
+import src.core.ds.{
     bitset_clear,
     bitset_count,
     bitset_diff,
@@ -54,7 +54,7 @@ import src.ds.{
     undo_record,
     undo_rollback,
 };
-import src.graph.{
+import src.algo.graph.{
     bourdoncle_wto,
     compute_dominators,
     digraph_edge_count,
@@ -69,7 +69,7 @@ import src.graph.{
     tarjan_scc,
     topo_sort,
 };
-import src.hash.{
+import src.core.hash.{
     blake3_bytes,
     blake3_u8,
     digest_cmp,
@@ -91,7 +91,7 @@ import src.hash.{
     prng_range,
     prng_split,
 };
-import src.num.{
+import src.math.num.{
     broadcast_shapes,
     ceil_div,
     cong_contains,

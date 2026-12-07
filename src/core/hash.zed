@@ -4,7 +4,7 @@
 // Zero global state; full multi-block and multi-chunk Merkle-tree BLAKE3-256
 // matching the official specification test vectors bit-for-bit.
 
-import src.ds.{fill_ints};
+import src.core.ds.{fill_ints};
 
 // --- 32-bit and 64-bit Modular Bitwise Primitives ---
 

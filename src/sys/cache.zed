@@ -5,8 +5,8 @@
 //
 // Zero compiler dependencies, pure (`PortCaps = []`), strictly iterative.
 
-import src.ds.{fill_ints};
-import src.hash.{Digest256};
+import src.core.ds.{fill_ints};
+import src.core.hash.{Digest256};
 
 local c_get(xs: [int], idx: int, def: int) -> int =
     xs[idx] else #outOfBounds -> def;

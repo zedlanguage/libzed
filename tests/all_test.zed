@@ -3,20 +3,26 @@
 // warnings under `zedc check --deny-warnings`, and native Cranelift JIT
 // execution with zero heap leaks (`live_objects() == 0`).
 
-import src.brand.{arena_idx, arena_raw, file_idx, line_raw};
-import src.cli.{CommandSpec, FlagSpec, cli_has_flag, parse_cli};
-import src.codec.{bin_read_uleb128, bin_reader_new, bin_write_uleb128, bin_writer_finish, bin_writer_new};
-import src.diag.{DiagDoc, diag_bag_error_count, diag_bag_new, diag_bag_push, render_diag_plain};
-import src.ds.{BitSet, bitset_count, bitset_new, bitset_set, bitset_test, radix_sort_nonneg};
-import src.fs.{fs_cap_new, stage_commit, stage_new, stage_write, vfs_new, vfs_read};
-import src.graph.{digraph_from_edges, tarjan_scc};
-import src.hash.{blake3_u8, digest_to_hex};
-import src.intern.{interner_intern, interner_new, interner_resolve};
-import src.log.{LogField, log_emit, log_sink_len, log_sink_new};
-import src.num.{broadcast_shapes, rat_add, rat_from_int, rat_new, shape_new, shape_numel};
-import src.parallel.{reduce_tree_add, schedule_dag_waves};
-import src.proc.{env_filter_apply, env_filter_hermetic, env_lookup, exit_ok};
-import src.text.{
+import src.core.brand.{arena_idx, arena_raw, file_idx, line_raw};
+import src.sys.cli.{CommandSpec, FlagSpec, cli_has_flag, parse_cli};
+import src.codec.base.{
+    bin_read_uleb128,
+    bin_reader_new,
+    bin_write_uleb128,
+    bin_writer_finish,
+    bin_writer_new,
+};
+import src.text.diag.{DiagDoc, diag_bag_error_count, diag_bag_new, diag_bag_push, render_diag_plain};
+import src.core.ds.{BitSet, bitset_count, bitset_new, bitset_set, bitset_test, radix_sort_nonneg};
+import src.sys.fs.{fs_cap_new, stage_commit, stage_new, stage_write, vfs_new, vfs_read};
+import src.algo.graph.{digraph_from_edges, tarjan_scc};
+import src.core.hash.{blake3_u8, digest_to_hex};
+import src.core.intern.{interner_intern, interner_new, interner_resolve};
+import src.text.log.{LogField, log_emit, log_sink_len, log_sink_new};
+import src.math.num.{broadcast_shapes, rat_add, rat_from_int, rat_new, shape_new, shape_numel};
+import src.sys.parallel.{reduce_tree_add, schedule_dag_waves};
+import src.sys.proc.{env_filter_apply, env_filter_hermetic, env_lookup, exit_ok};
+import src.text.text.{
     LineIndex,
     line_index_build,
     line_index_line_at,

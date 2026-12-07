@@ -4,8 +4,8 @@
 // Zero global state; deterministic `SymIdx` assignment and lexicographic
 // tie-breaking across all typo suggestions.
 
-import src.brand.{SymIdx, sym_idx, sym_raw};
-import src.ds.{
+import src.core.brand.{SymIdx, sym_idx, sym_raw};
+import src.core.ds.{
     BitSet,
     DenseIntMap,
     bitset_clear,

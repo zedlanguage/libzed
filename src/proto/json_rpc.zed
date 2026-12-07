@@ -5,8 +5,8 @@
 // Zero compiler dependencies, pure (`PortCaps = []`), strictly iterative with
 // explicit nesting depth & frame-size anti-OOM caps.
 
-import src.codec.{json_escape_u8};
-import src.text.{ascii_hex_val, is_ascii_digit};
+import src.codec.base.{json_escape_u8};
+import src.text.text.{ascii_hex_val, is_ascii_digit};
 
 // Standard JSON-RPC 2.0 error codes:
 rpc_err_parse() -> int = -32700;

@@ -8,7 +8,7 @@ import src.codec.archive_base.{ArchiveEntry, archive_empty_entries};
 import src.codec.crc.{codec_empty, codec_get_u8};
 import src.codec.tar.{tar_pack};
 import src.codec.zip.{zip_pack};
-import src.vfs.{vfs_context_default, vfs_resolve_chain, vfs_walk_recursive};
+import src.vfs.core.{vfs_context_default, vfs_resolve_chain, vfs_walk_recursive};
 import src.vfs.cache.{VfsSliceCache, vfs_cache_get, vfs_cache_insert, vfs_cache_new};
 import src.vfs.policy.{VFS_HINT_SINGLE_SEQ, VfsTracker, vfs_tracker_new};
 import src.vfs.resource.{

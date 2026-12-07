@@ -5,7 +5,7 @@
 //
 // Zero compiler dependencies, pure (`PortCaps = []`), strictly iterative.
 
-import src.num.{
+import src.math.num.{
     contiguous_strides,
     f64_is_nan,
     revolve_max_steps,

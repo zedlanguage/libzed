@@ -6,8 +6,8 @@
 // prefix checks and staging commits validate every precondition before mutating
 // state (zero partial-commit failure modes).
 
-import src.hash.{Digest256, blake3_u8, digest_eq};
-import src.text.{u8_eq, u8_split_byte};
+import src.core.hash.{Digest256, blake3_u8, digest_eq};
+import src.text.text.{u8_eq, u8_split_byte};
 
 type FsError =
     #pathTraversal

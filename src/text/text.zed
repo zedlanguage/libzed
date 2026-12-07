@@ -4,7 +4,7 @@
 // Zero global state; every scan is strictly iterative `O(N)` and every
 // line/column lookup runs in `O(log L)` binary search over a flat offset table.
 
-import src.brand.{
+import src.core.brand.{
     ByteOff,
     FileIdx,
     LineIdx,

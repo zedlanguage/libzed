@@ -4,9 +4,9 @@
 //
 // Zero compiler dependencies, pure (`PortCaps = []`), strictly iterative.
 
-import src.ds.{fill_ints};
-import src.graph.{digraph_from_edges, topo_sort};
-import src.hash.{
+import src.core.ds.{fill_ints};
+import src.algo.graph.{digraph_from_edges, topo_sort};
+import src.core.hash.{
     Digest256,
     blake3_u8,
     digest_eq,

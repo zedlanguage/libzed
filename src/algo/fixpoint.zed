@@ -4,8 +4,8 @@
 //
 // Zero compiler dependencies, pure (`PortCaps = []`), strictly iterative.
 
-import src.ds.{fill_ints};
-import src.graph.{
+import src.core.ds.{fill_ints};
+import src.algo.graph.{
     DiGraph,
     WtoElem,
     bourdoncle_wto,
@@ -13,7 +13,7 @@ import src.graph.{
     digraph_node_count,
     digraph_reverse,
 };
-import src.num.{
+import src.math.num.{
     Bound,
     Congruence,
     IntInterval,

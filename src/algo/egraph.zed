@@ -4,7 +4,7 @@
 //
 // Zero compiler dependencies, pure (`PortCaps = []`), strictly iterative.
 
-import src.ds.{UnionFind, fill_ints, uf_find_root, uf_new, uf_union};
+import src.core.ds.{UnionFind, fill_ints, uf_find_root, uf_new, uf_union};
 
 // Generic e-node opcodes:
 //   0 = Const(val), 1 = Var(id), 2 = Add(c0, c1), 3 = Mul(c0, c1), 4 = Neg(c0).

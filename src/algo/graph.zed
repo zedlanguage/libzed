@@ -8,7 +8,7 @@
 // - `compute_dominators`: iterative immediate dominators (`idom`) & dominance frontiers
 // - `shortest_cycle`: canonical BFS shortest cycle extraction for diagnostics
 
-import src.ds.{fill_bools, fill_ints};
+import src.core.ds.{fill_bools, fill_ints};
 
 // --- Flat Compressed Sparse Row Directed Graph ---
 

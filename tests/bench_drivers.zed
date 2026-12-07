@@ -2,9 +2,9 @@
 // `graph`, `diag`, `hash`, `text`, `parallel`) directly at scale `n` for pinned
 // hardware-PMU `1x -> 8x` scaling verification.
 
-import src.brand.{file_idx, line_raw};
-import src.diag.{DiagBag, DiagDoc, RepairOption, TextEdit, build_fix_plan, diag_bag_new, diag_bag_push};
-import src.ds.{
+import src.core.brand.{file_idx, line_raw};
+import src.text.diag.{DiagBag, DiagDoc, RepairOption, TextEdit, build_fix_plan, diag_bag_new, diag_bag_push};
+import src.core.ds.{
     BitSet,
     bitset_count,
     bitset_new,
@@ -12,10 +12,10 @@ import src.ds.{
     bitset_test,
     radix_sort_nonneg,
 };
-import src.graph.{bourdoncle_wto, digraph_from_edges, tarjan_scc};
-import src.hash.{blake3_u8};
-import src.parallel.{schedule_dag_waves};
-import src.text.{
+import src.algo.graph.{bourdoncle_wto, digraph_from_edges, tarjan_scc};
+import src.core.hash.{blake3_u8};
+import src.sys.parallel.{schedule_dag_waves};
+import src.text.text.{
     LineIndex,
     line_index_build,
     line_index_line_at,

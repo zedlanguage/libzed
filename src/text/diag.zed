@@ -4,8 +4,8 @@
 //
 // Zero Unicode sentinel protocols; zero global state.
 
-import src.brand.{byte_off_raw, file_idx, file_raw};
-import src.codec.{
+import src.core.brand.{byte_off_raw, file_idx, file_raw};
+import src.codec.base.{
     JsonWriter,
     json_begin_arr,
     json_begin_obj,
@@ -18,7 +18,7 @@ import src.codec.{
     json_new,
     json_val_str,
 };
-import src.text.{
+import src.text.text.{
     LineCol,
     SourceMap,
     Span,

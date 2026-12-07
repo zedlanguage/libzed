@@ -1,7 +1,7 @@
 // Comprehensive Phase 3 (`R8-00/libzed-io-sys`) verification suite covering
-// `src.fs`, `src.proc`, `src.log`, and `src.parallel`.
+// `src.sys.fs`, `src.sys.proc`, `src.text.log`, and `src.sys.parallel`.
 
-import src.fs.{
+import src.sys.fs.{
     fs_cap_can_read,
     fs_cap_can_write,
     fs_cap_new,
@@ -23,9 +23,9 @@ import src.fs.{
     vfs_read,
     vfs_write,
 };
-import src.graph.{digraph_from_edges};
-import src.hash.{blake3_u8, digest_eq};
-import src.log.{
+import src.algo.graph.{digraph_from_edges};
+import src.core.hash.{blake3_u8, digest_eq};
+import src.text.log.{
     LogField,
     LogRecord,
     format_log_json,
@@ -38,7 +38,7 @@ import src.log.{
     log_sink_len,
     log_sink_new,
 };
-import src.parallel.{
+import src.sys.parallel.{
     ChunkSpan,
     budget_charge,
     budget_new,
@@ -56,7 +56,7 @@ import src.parallel.{
     wq_pop,
     wq_push,
 };
-import src.proc.{
+import src.sys.proc.{
     EnvVar,
     ProcOutput,
     env_filter_allow,
@@ -77,14 +77,16 @@ import src.proc.{
     proc_output_ok,
     proc_spec_new,
 };
-import src.text.{ascii_u8_to_str, u8_eq};
+import src.text.text.{ascii_u8_to_str, u8_eq};
 
 test_fs_paths_and_atomic_stage() -> bool = {
     // Path join & normalization, hidden dotfiles, traversal rejection.
-    local joined_ok = match path_join_u8([115, 114, 99], [46, 47, 100, 115, 46, 122, 101, 100]) {
+    local base_dir = [115, 114, 99, 47, 99, 111, 114, 101];
+    local rel_file = [46, 47, 100, 115, 46, 122, 101, 100];
+    local joined_ok = match path_join_u8(base_dir, rel_file) {
         #pathTraversal -> false,
-        p -> ascii_u8_to_str(p) == "src/ds.zed"
-            && ascii_u8_to_str(path_parent_u8(p)) == "src"
+        p -> ascii_u8_to_str(p) == "src/core/ds.zed"
+            && ascii_u8_to_str(path_parent_u8(p)) == "src/core"
             && ascii_u8_to_str(path_extension_u8(p)) == "zed",
     };
     local hidden_no_ext = path_extension_u8([115, 114, 99, 47, 46, 103, 105, 116, 105, 103, 110, 111, 114, 101]).len == 0;

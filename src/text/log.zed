@@ -5,7 +5,7 @@
 // every emitter threads an explicit `LogSink` value and rejects filtered-out
 // records in `O(1)`.
 
-import src.codec.{
+import src.codec.base.{
     JsonWriter,
     json_begin_obj,
     json_end_obj,
@@ -15,7 +15,7 @@ import src.codec.{
     json_finish,
     json_new,
 };
-import src.text.{int_to_dec, join_str};
+import src.text.text.{int_to_dec, join_str};
 
 // --- Log Levels & O(1) Threshold Filtering ---
 

@@ -4,8 +4,8 @@
 // resolves `--long`, `-s`, `--` end-of-flags, repeated flags, and produces
 // deterministic typo suggestions via `src.intern.SpellingIndex` over byte tokens.
 
-import src.brand.{sym_idx, sym_raw};
-import src.intern.{
+import src.core.brand.{sym_idx, sym_raw};
+import src.core.intern.{
     SpellingIndex,
     StringInterner,
     Suggestion,
@@ -16,7 +16,7 @@ import src.intern.{
     spelling_new,
     spelling_suggest,
 };
-import src.text.{
+import src.text.text.{
     ascii_u8_to_str,
     join_str,
     u8_index_of,

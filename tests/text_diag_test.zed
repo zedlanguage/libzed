@@ -1,8 +1,8 @@
 // Comprehensive Phase 2 (`R8-00/libzed-text-diag`) verification suite covering
-// `src.text`, `src.codec`, `src.intern`, `src.diag`, and `src.cli`.
+// `src.text.text`, `src.codec.base`, `src.core.intern`, `src.text.diag`, and `src.sys.cli`.
 
-import src.brand.{byte_off, byte_off_raw, file_idx, file_raw, sym_idx, sym_raw};
-import src.cli.{
+import src.core.brand.{byte_off, byte_off_raw, file_idx, file_raw, sym_idx, sym_raw};
+import src.sys.cli.{
     CommandSpec,
     FlagSpec,
     cli_get_multi,
@@ -13,7 +13,7 @@ import src.cli.{
     split_flag_eq_u8,
     suggest_flag_u8,
 };
-import src.codec.{
+import src.codec.base.{
     base64_decode_u8,
     base64_encode_u8,
     bin_read_frame,
@@ -45,7 +45,7 @@ import src.codec.{
     json_new,
     json_val_str,
 };
-import src.diag.{
+import src.text.diag.{
     DiagDoc,
     DiagLabel,
     RepairOption,
@@ -63,7 +63,7 @@ import src.diag.{
     render_diag_plain,
     sanitize_u8,
 };
-import src.intern.{
+import src.core.intern.{
     Suggestion,
     damerau_levenshtein,
     interner_intern,
@@ -89,7 +89,7 @@ import src.intern.{
     sym_set_new,
     sym_set_remove,
 };
-import src.text.{
+import src.text.text.{
     LineCol,
     ascii_to_lower,
     ascii_to_upper,

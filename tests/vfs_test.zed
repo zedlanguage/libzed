@@ -7,7 +7,7 @@ import src.codec.crc.{codec_bytes_eq, codec_empty, codec_get_u8, codec_set_i, co
 import src.codec.rar.{rar5_pack_stored};
 import src.codec.tar.{tar_pack};
 import src.codec.zip.{zip_pack};
-import src.vfs.{
+import src.vfs.core.{
     VfsContext,
     vfs_context_default,
     vfs_context_is_clean,

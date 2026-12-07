@@ -5,7 +5,7 @@
 // deep workloads incur zero stack blowup and scale linearly (`O(1)` point ops,
 // `O(alpha(N))` disjoint-set union, `O(N)` radix passes).
 
-import src.brand.{ArenaIdx, TxMark, arena_idx, arena_raw, tx_mark, tx_raw};
+import src.core.brand.{ArenaIdx, TxMark, arena_idx, arena_raw, tx_mark, tx_raw};
 
 // --- Shared O(N) array constructors ---
 

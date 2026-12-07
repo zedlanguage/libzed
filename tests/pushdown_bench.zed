@@ -5,7 +5,7 @@
 // Every driver returns strictly `> 0` on valid execution; O(1) and early-cutoff
 // fixtures are constructed strictly outside the timed closures.
 
-import src.cache.{
+import src.sys.cache.{
     FlatCache,
     flat_cache_get_o1,
     flat_cache_insert,
@@ -17,14 +17,14 @@ import src.cache.{
     rc_cache_release,
     rc_cache_sweep_zero,
 };
-import src.diff_patch.{
+import src.algo.diff_patch.{
     PatchHunk,
     apply_patch_atomic,
     compute_impact_cone,
     semantic_diff_snapshots,
 };
-import src.ds.{fill_bools, fill_ints};
-import src.egraph.{
+import src.core.ds.{fill_bools, fill_ints};
+import src.algo.egraph.{
     eg_add_node,
     eg_extract_acyclic,
     eg_new,
@@ -34,10 +34,10 @@ import src.egraph.{
     eg_op_var,
     eg_saturate_bounded,
 };
-import src.fixpoint.{scalar_contains_o1, wto_solve_fixpoint};
-import src.graph.{digraph_from_edges};
-import src.hash.{blake3_u8};
-import src.incremental.{
+import src.algo.fixpoint.{scalar_contains_o1, wto_solve_fixpoint};
+import src.algo.graph.{digraph_from_edges};
+import src.core.hash.{blake3_u8};
+import src.algo.incremental.{
     IncDag,
     inc_dag_build,
     inc_eval_batch,
@@ -45,8 +45,8 @@ import src.incremental.{
     inc_o1_stratum_lookup,
     inc_plan_strata,
 };
-import src.json_rpc.{rpc_decode_frame, rpc_encode_frame, rpc_err_code_lookup_o1};
-import src.peg.{
+import src.proto.json_rpc.{rpc_decode_frame, rpc_encode_frame, rpc_err_code_lookup_o1};
+import src.algo.peg.{
     peg_compile_rules,
     peg_op_choice,
     peg_op_lit,
@@ -54,7 +54,7 @@ import src.peg.{
     peg_op_star,
     peg_parse_packrat,
 };
-import src.tensor_ad.{
+import src.math.tensor_ad.{
     ad_tape_add,
     ad_tape_input,
     ad_tape_new,

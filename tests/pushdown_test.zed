@@ -1,7 +1,7 @@
 // Comprehensive unit & integration test suite importing all 8 `R9-00`
 // push-down `libzed` packages simultaneously (`libzed/tests/pushdown_test.zed`).
 
-import src.cache.{
+import src.sys.cache.{
     FlatCache,
     cache_digest_key_hi,
     cache_digest_key_lo,
@@ -19,7 +19,7 @@ import src.cache.{
     rc_cache_retain,
     rc_cache_sweep_zero,
 };
-import src.diff_patch.{
+import src.algo.diff_patch.{
     AlphaGraph,
     PatchHunk,
     alpha_graph_hash,
@@ -28,7 +28,7 @@ import src.diff_patch.{
     diff_digest_eq_o1,
     semantic_diff_snapshots,
 };
-import src.egraph.{
+import src.algo.egraph.{
     ProofForestCert,
     eg_add_node,
     eg_extract_acyclic,
@@ -43,7 +43,7 @@ import src.egraph.{
     eg_union,
     eg_verify_proof_cert,
 };
-import src.fixpoint.{
+import src.algo.fixpoint.{
     scalar_contains_o1,
     scalar_is_empty,
     scalar_join,
@@ -56,9 +56,9 @@ import src.fixpoint.{
     wto_solve_edges,
     wto_solve_fixpoint,
 };
-import src.graph.{digraph_from_edges};
-import src.hash.{blake3_u8, digest_eq};
-import src.incremental.{
+import src.algo.graph.{digraph_from_edges};
+import src.core.hash.{blake3_u8, digest_eq};
+import src.algo.incremental.{
     inc_budget_profile,
     inc_dag_build,
     inc_eval_batch,
@@ -70,7 +70,7 @@ import src.incremental.{
     stratum_static,
     stratum_wave_reactive,
 };
-import src.json_rpc.{
+import src.proto.json_rpc.{
     json_parse_strict,
     json_serialize_canon_str,
     rpc_decode_frame,
@@ -78,8 +78,8 @@ import src.json_rpc.{
     rpc_encode_frame,
     rpc_err_code_lookup_o1,
 };
-import src.num.{cong_mod, iv_range};
-import src.peg.{
+import src.math.num.{cong_mod, iv_range};
+import src.algo.peg.{
     peg_check_well_formed,
     peg_compile_rules,
     peg_op_choice,
@@ -94,7 +94,7 @@ import src.peg.{
     peg_rule_lookup_o1,
     peg_verify_roundtrip,
 };
-import src.tensor_ad.{
+import src.math.tensor_ad.{
     AdTape,
     HierLayout,
     SwizzleSpec,
@@ -119,7 +119,7 @@ import src.tensor_ad.{
     swizzle_eval_o1,
     swizzle_verify_bijective,
 };
-import src.text.{u8_eq};
+import src.text.text.{u8_eq};
 
 test_incremental() -> bool = {
     // Chain: 0(in=20) -> 1(clamp 0..10) -> 2(+5) -> 3(+7); plus secret node 3.

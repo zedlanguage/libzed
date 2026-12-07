@@ -5,8 +5,8 @@
 //
 // Zero ambient capabilities and zero thread-order nondeterminism.
 
-import src.ds.{fill_ints};
-import src.graph.{DiGraph, digraph_node_count, digraph_out_neighbors};
+import src.core.ds.{fill_ints};
+import src.algo.graph.{DiGraph, digraph_node_count, digraph_out_neighbors};
 
 // --- Cost-Guarded Fork Admission (`>= tau_fork` Work-Quantum Rule) ---
 
