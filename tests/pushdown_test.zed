@@ -1,5 +1,5 @@
-// Comprehensive unit & integration test suite importing all 8 `R9-00`
-// push-down `libzed` packages simultaneously (`libzed/tests/pushdown_test.zed`).
+// Integrated unit test suite covering all 8 pure push-down `libzed` packages (`PortCaps = []`:
+// `incremental`, `peg`, `fixpoint`, `egraph`, `tensor_ad`, `cache`, `diff_patch`, `json_rpc`).
 
 import src.sys.cache.{
     FlatCache,
@@ -203,7 +203,7 @@ test_peg() -> bool = {
         #invalidGrammar -> false,
         g -> !peg_check_well_formed(g),
     };
-    // Direct & indirect unguarded left recursion rejected by both `peg_check_well_formed` & parser; right-rec accepted.
+    // Direct & indirect unguarded left recursion rejected; right-recursive grammar accepted.
     local cyc_ok = match peg_compile_rules([peg_op_ref()], [0], [0]) {
         #invalidGrammar -> false,
         g -> !peg_check_well_formed(g) && match peg_parse_packrat(g, 0, [97]) { #cycleDetected -> true, _ -> false },
@@ -374,7 +374,7 @@ test_cache() -> bool = {
     local lru_ok = match t1 {
         #miss -> false,
         pr -> {
-            // Touching entry 1 made entry 2 LRU -> inserting 50 B evicts entry 2 (`used == 110 -> 100`? 60+50=110>100 -> evicts 2 & 1 -> 50!).
+            // Touching entry 1 made entry 2 LRU; inserting 40 B evicts entry 2 (`used = 60 + 40 = 100`).
             local p3 = lru_cache_put(pr[0], 3, 33, 40);
             p3[0].used_bytes == 100 && p3[0].live_count == 2
         },
@@ -450,7 +450,7 @@ test_json_rpc() -> bool = {
     local nd_ok = match rpc_decode_ndjson_line(ok_body, 1024, 16) {
         #frameTooLarge -> false, #invalidJson -> false, #nestingTooDeep -> false, s -> s.root_kind == 6
     };
-    // Multi-header order (`X: 1\r\nContent-Length: 2\r\n\r\n{}`), duplicate header reject, NDJSON newline reject.
+    // Multi-header order (`X: 1\r\nContent-Length: 2\r\n\r\n{}`), duplicate CL reject, NDJSON LF reject.
     local mh = [88, 58, 32, 49, 13, 10, 67, 111, 110, 116, 101, 110, 116, 45, 76, 101, 110, 103, 116, 104, 58, 32, 50, 13, 10, 13, 10, 123, 125];
     local mh_ok = match rpc_decode_frame(mh, 64, 8) {
         #malformedHeader -> false, #frameTooLarge -> false, #truncatedFrame -> false,
@@ -464,6 +464,7 @@ test_json_rpc() -> bool = {
     f_ok && mh_ok && dup_rej && nd_nl_rej && sur_ok && lone_rej && lz_rej && nd_ok && big_rej && esc_s.len >= 4 && rpc_err_code_lookup_o1(-32602) == 4
 };
 
+/// Runs all 8 push-down test groups and returns bitmask `255` (`0xff`) when all pass.
 test_all_8_pushdown_integrated() -> int =
     (if test_incremental() { 1 } else { 0 })
         + (if test_peg() { 2 } else { 0 })

@@ -1,6 +1,5 @@
-// Authentic RAR5 UnRAR v5 block-header (`0x5A` checksum), canonical Huffman,
-// and LZSS back-reference decoder & encoder (`libzed::codec::rar_lzss`).
-// PortCaps = [] — zero ambient capabilities.
+// RAR5 UnRAR v5 block-header (`0x5A` XOR checksum), canonical Huffman, and LZSS
+// back-reference decoder & encoder (`libzed::codec::rar_lzss`, `PortCaps = []`). Pure.
 
 import src.codec.crc.{
     codec_append,
@@ -10,6 +9,7 @@ import src.codec.crc.{
     codec_zeros,
 };
 
+/// MSB-first bit reader bounded by `end_pos` for RAR5 Huffman/LZSS block decoding.
 struct RarBitR {
     data: [int],
     pos: int,
@@ -114,8 +114,8 @@ local rar_dec_sym(br: RarBitR, h: RarHuff) -> (RarBitR, int) | #badRar = {
     if st.err || st.found < 0 { #badRar } else { (st.cur, st.found) }
 };
 
-// Decode RAR5 block header (`flags`, `checksum = 0x5A ^ flags ^ size_bytes`, `block_size`)
-// and canonical 258-symbol Huffman + LZSS payload (`0..255` lit, `256` LZSS match, `257` EOB).
+/// Decodes a RAR5 block header (`0x5A ^ flags ^ size_bytes`) and 258-symbol Huffman + LZSS
+/// payload (`0..255` literal, `256` LZSS match, `257` EOB) up to `max_out`.
 rar5_unpack_huff_lzss(
     comp: [int],
     unp_size: int,
@@ -232,6 +232,7 @@ local rar5_decode_lzss_syms(
     if st.err == 1 { #badRar } else if st.err == 2 { #limitExceeded } else if st.out.len != unp_size { #badRar } else { st.out }
 };
 
+/// Wraps a 129-byte code-length table + payload with a 2- or 3-byte RAR5 `0x5A` block header.
 rar5_frame_lzss_block(tbl: [int], payload: [int], rem_bits: int) -> [int] | #limitExceeded = {
     local body_sz = tbl.len + payload.len;
     if body_sz >= 16777216 {
@@ -278,8 +279,7 @@ local rar5_encode_step(data: [int], i: int, buf: int, cnt: int) -> (int, int, in
     }
 };
 
-// Emit a canonical RAR5 LZSS/Huffman compressed block (valid 0x5A block header checksum
-// + fixed 9-bit canonical table over 0..257 + LZSS back-ref compression) for Method 1..5.
+/// Emits a canonical RAR5 LZSS/Huffman block (`0x5A` checksum, 254x8 + 4x9 Kraft table) for Method 1..5.
 rar5_encode_huff_lzss_block(data: [int]) -> [int] | #limitExceeded = {
     // Canonical Kraft table for 258 syms: 254 syms len 8 (`0..253`), 4 syms len 9 (`508..511`).
     local bw_st = loop {

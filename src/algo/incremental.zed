@@ -1,8 +1,6 @@
-// Generic incremental dependency DAG (`CompileDag`), dirty-cone topological
-// propagation with Adapton early cutoff, and 5-tier `ChangeStratum` + 4-axis
-// reactivity budget planner (`libzed::incremental`, `R9-00/libzed-pushdown`).
-//
-// Zero compiler dependencies, pure (`PortCaps = []`), strictly iterative.
+// Incremental dependency DAG, glitch-free dirty-cone propagation with Adapton early cutoff,
+// and 5-tier `ChangeStratum` + 4-axis reactivity budget planning (`libzed::algo::incremental`,
+// `PortCaps = []`). Pure, zero compiler dependencies, strictly iterative.
 
 import src.core.ds.{fill_ints};
 import src.algo.graph.{
@@ -27,6 +25,7 @@ stratum_join(a: int, b: int) -> int = if a >= b { a } else { b };
 stratum_clamp_secret(s: int, is_secret: bool) -> int =
     if is_secret { 4 } else if s < 0 { 0 } else if s > 4 { 4 } else { s };
 
+/// Reactivity memoization and hoisting caps for one of the 4 profile tiers (`1..=4`).
 struct BudgetProfile {
     local _tag: #budgetProfile = #budgetProfile,
     profile_id: int,
@@ -59,9 +58,8 @@ inc_o1_stratum_lookup(stratum: int, profile_id: int, is_secret: bool) -> int = {
     eff * 10 + pid + allow_memo + allow_hoist + 1
 };
 
-// Node opcodes:
-//   0 = Input (value = vals[u]), 1 = AddInputs + param, 2 = MulInputs + param,
-//   3 = ModInputs(param > 0), 4 = ClampInputs(0..param).
+/// Acyclic incremental dependency graph with CSR forward/reverse adjacency, topological
+/// ranks, node opcodes (`0=Input, 1=Add, 2=Mul, 3=Mod, 4=Clamp`), and epoch dedup stamps.
 struct IncDag {
     local _tag: #incDag = #incDag,
     node_count: int,
@@ -78,6 +76,7 @@ struct IncDag {
     seen_epoch: [int],
 }
 
+/// Execution counters emitted by `inc_eval_wave_cutoff` (`evaluated`, `cutoffs`, `final_epoch`).
 struct WaveStats {
     local _tag: #waveStats = #waveStats,
     evaluated: int,
@@ -142,7 +141,7 @@ local inc_eval_node_val(
     }
 };
 
-// Validates bounds & acyclicity (`O((V + E) log V)`), builds CSR + transpose, and evaluates initial wave.
+/// Validates bounds/acyclicity (`#invalidDag`/`#cyclic`), builds CSR+transpose, and runs initial wave.
 inc_dag_build(
     node_count: int,
     srcs: [int],
@@ -328,8 +327,8 @@ local heap_pop(h_nodes: [int], h_ranks: [int]) -> ([int], [int], int) = {
     }
 };
 
-// Incremental wave update with `O(1)` epoch-stamped deduplication and Adapton early cutoff.
-// Never scans unaffected nodes: cost is strictly `O(|cone| log |cone|)`.
+/// Incremental wave update with `O(1)` epoch deduplication and Adapton early cutoff
+/// (`O(|cone| log |cone|)`; returns `#invalidNode` if `edited_node` is not an input node).
 inc_eval_wave_cutoff(dag: IncDag, edited_node: int, new_val: int) -> (IncDag, WaveStats) | #invalidNode =
     if edited_node < 0 || edited_node >= dag.node_count || inc_get_i(dag.op_kinds, edited_node, -1) != 0 {
         #invalidNode

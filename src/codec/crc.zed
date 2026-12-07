@@ -1,14 +1,8 @@
-// Pure-Zed checksum primitives and binary byte helpers (`libzed::codec::crc`).
-// PortCaps = [] — zero ambient capabilities, zero compiler dependencies.
-//
-// Provides:
-// - Exact CRC-32 IEEE 802.3 (LSB-first, poly 0xEDB88320: gzip, zip, xz, rar)
-// - Exact CRC-32 MSB-first (poly 0x04C11DB7: bzip2 block & combined CRC)
-// - Exact CRC-64-ECMA-182 (LSB-first, poly 0xC96C5795D7870F42: xz default check)
-//   using unboxed (hi32, lo32) pairs for zero-BigInt O(N) performance
-// - Exact Adler-32 (RFC 1950)
-// - Shared LE/BE byte readers, writers, and slice utilities
+// Checksum primitives and LE/BE binary byte helpers (`libzed::codec::crc`, `PortCaps = []`):
+// CRC-32 IEEE 802.3 (`0xEDB88320`), CRC-32 MSB-first (`0x04C11DB7`), unboxed-pair
+// CRC-64-ECMA-182 (`0xC96C5795D7870F42`), and RFC 1950 Adler-32. Pure, zero compiler deps.
 
+/// Unboxed `(hi32, lo32)` representation of a 64-bit CRC-64-ECMA-182 digest.
 struct Crc64 {
     hi: int,
     lo: int,
@@ -132,6 +126,7 @@ crc32_ieee_table() -> [int] = loop {
     i' = i + 1;
 }.tbl;
 
+/// Updates a running CRC-32 IEEE digest over `data[start..start+len]` using a prebuilt 256-entry table.
 crc32_ieee_update(tbl: [int], init_crc: int, data: [int], start: int, len: int) -> int = {
     local raw = loop {
         initial i = 0;
@@ -174,6 +169,7 @@ crc32_msb_table() -> [int] = loop {
     i' = i + 1;
 }.tbl;
 
+/// Computes bzip2 MSB-first CRC-32 (`0x04C11DB7`) over `data[start..start+len]`.
 crc32_msb_slice(data: [int], start: int, len: int) -> int = {
     local tbl = crc32_msb_table();
     local raw = loop {
@@ -217,6 +213,7 @@ local crc64_step_entry(i: int) -> Crc64 = {
     Crc64(hi: st.hi, lo: st.lo)
 };
 
+/// Computes XZ CRC-64-ECMA-182 over `data[start..start+len]` using unboxed 32-bit halves.
 crc64_ecma_slice(data: [int], start: int, len: int) -> Crc64 = {
     local tbls = loop {
         initial i = 0;

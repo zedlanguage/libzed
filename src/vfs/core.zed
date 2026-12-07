@@ -1,7 +1,6 @@
-// Unified pure-Zed Container-Agnostic VFS & Universal `PerceusResource` Facade
-// (`libzed::vfs`): nested `!/` chain resolution, strictly iterative recursive
-// archive walking, deterministic cache/spill/FD teardown, and conservation audit.
-// PortCaps = [] — zero ambient capabilities.
+// Unified Container-Agnostic VFS & Universal `PerceusResource` facade (`libzed::vfs::core`,
+// `PortCaps = []`): nested `!/` chain resolution, iterative recursive archive walk, and
+// deterministic cache/spill/FD teardown with conservation audit. Pure, zero I/O.
 
 import src.codec.crc.{codec_append, codec_empty, codec_get_u8};
 import src.vfs.cache.{VfsSliceCache, vfs_cache_clear, vfs_cache_new};
@@ -40,6 +39,7 @@ import src.vfs.zip_view.{
     vfs_empty_entry_rec,
 };
 
+/// Combined VFS session state and `PerceusResource` pool checked together by `vfs_context_is_clean`.
 struct VfsContext {
     state: VfsState,
     resources: ResPool,
@@ -72,8 +72,8 @@ vfs_teardown_context(ctx: VfsContext) -> VfsContext =
 vfs_context_is_clean(ctx: VfsContext) -> bool =
     vfs_tracker_is_clean(ctx.state.tracker) && res_is_conserved(ctx.resources);
 
-// Resolve an arbitrarily nested `!/` chain (`inner.zip!/nested.tar!/hello.txt`)
-// directly over `root_slice` with zero-copy slicing for stored chains.
+/// Resolves a nested `!/` chain (`inner.zip!/nested.tar!/hello.txt`) over `root_slice`,
+/// staying zero-copy across stored chains and enforcing nesting/inflation budgets.
 vfs_resolve_chain(
     root_slice: VfsSlice,
     chain: [int],
@@ -168,6 +168,7 @@ local vfs_map_chain_err(
     else if code == 16 { #missingTempDirCap } else if code == 17 { #entryNotFound }
     else if code == 18 { #notAFile } else { #outOfBounds };
 
+/// Single flattened entry yielded by `vfs_walk_recursive` with its `!/`-joined `virtual_path`.
 struct VfsWalkItem {
     virtual_path: [int],
     depth: int,
@@ -251,7 +252,7 @@ local vfs_walk_frame(
     (inner.acc_o, inner.acc_s, inner.acc_st, inner.e)
 };
 
-// Strictly iterative recursive archive walk across nested containers up to `max_depth`.
+/// Strictly iterative DFS walk across nested containers up to `min(max_depth, budget_depth)`.
 vfs_walk_recursive(
     root_slice: VfsSlice,
     max_depth: int,

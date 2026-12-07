@@ -1,8 +1,6 @@
-// Verified Packrat / Squirrel left-recursive PEG grammar runtime and bijective
-// pretty-printer (`libzed::peg`, `R9-00/libzed-pushdown`).
-//
-// Zero compiler dependencies, pure (`PortCaps = []`), strictly iterative with
-// flat memo table (`O(|G| * N)` guaranteed, zero exponential backtracking).
+// Iterative Packrat / Squirrel left-recursive PEG grammar runtime and bijective printer
+// (`libzed::algo::peg`, `PortCaps = []`). Pure, zero compiler dependencies, flat `(rule, pos)`
+// memo table guaranteeing `O(|G| * N)` parse time without exponential backtracking.
 
 import src.core.ds.{fill_ints};
 import src.text.text.{u8_eq};
@@ -27,6 +25,7 @@ peg_op_star() -> int = 6;
 peg_op_not() -> int = 7;
 peg_op_ref() -> int = 8;
 
+/// Validated bytecode PEG rule table (`ops`, `arg_a`, `arg_b` of equal length `rule_count`).
 struct PegGrammar {
     local _tag: #pegGrammar = #pegGrammar,
     rule_count: int,
@@ -35,6 +34,7 @@ struct PegGrammar {
     arg_b: [int],
 }
 
+/// Outcome of a Packrat parse including match end offset, memo hits, and step count.
 struct PegParseResult {
     local _tag: #pegParseResult = #pegParseResult,
     matched: bool,
@@ -70,7 +70,7 @@ struct PegStep {
     bad: bool,
 }
 
-// Validates rule bounds, valid opcodes, and byte range ordering.
+/// Validates opcodes, byte ranges, and target rule indices (`#invalidGrammar` on violation).
 peg_compile_rules(ops: [int], arg_a: [int], arg_b: [int]) -> PegGrammar | #invalidGrammar = {
     local n = ops.len;
     if n < 1 || arg_a.len != n || arg_b.len != n {
@@ -118,7 +118,7 @@ peg_rule_lookup_o1(g: PegGrammar, rule_id: int) -> int =
             + 1
     };
 
-// Detects direct or cyclic zero-width left recursion in non-left-rec Packrat grammars.
+/// Checks nullable-`Star` absence and zero-width left-recursion freedom for Packrat safety.
 peg_check_well_formed(g: PegGrammar) -> bool = {
     local n = g.rule_count;
     // Compute nullable rules iteratively in `<= n` rounds.
@@ -227,7 +227,7 @@ local peg_parse_packrat_core(
     } else {
         local n_in = input.len;
         local stride = n_in + 1;
-        // Frame stacks: rule, start_pos, phase (0=enter, 1=seq_mid, 2=choice_mid, 3=star_step, 4=not_done, 5=ref_done), aux.
+        // Frame stacks: rule, pos, phase (`0=enter,1=seq,2=choice,3=star,4=not,5=ref`), aux.
         local run = loop {
             initial fr_r: [int] = [start_rule];
             initial fr_p: [int] = [start_pos];
@@ -356,6 +356,7 @@ local peg_parse_packrat_core(
         }
     };
 
+/// Parses `input` from offset `0` via iterative Packrat memoization (`#invalidRule` / `#cycleDetected`).
 peg_parse_packrat(g: PegGrammar, start_rule: int, input: [int]) -> PegParseResult | #invalidRule | #cycleDetected = {
     local memo0 = fill_ints(g.rule_count * (input.len + 1), -3);
     match peg_parse_packrat_core(g, start_rule, 0, input, memo0) {
@@ -365,8 +366,8 @@ peg_parse_packrat(g: PegGrammar, start_rule: int, input: [int]) -> PegParseResul
     }
 };
 
-// Squirrel/Warth seed-growing left-recursive expression parser for `E <- E op_byte atom / atom`
-// reusing a single shared Packrat memo table (`O(|G| * N)` total time, zero suffix copying!).
+/// Squirrel/Warth seed-growing left-recursive parser for `E <- E op_byte atom / atom`
+/// sharing one Packrat memo table (`O(|G| * N)`, returns `(end_pos, atom_count)` or `#parseError`).
 peg_parse_left_rec(
     g: PegGrammar,
     atom_rule: int,
@@ -433,6 +434,7 @@ peg_print_bijective(tokens: [[int]], sep_byte: int) -> [int] =
         i' = i + 1;
     }.out;
 
+/// Verifies bijective roundtrip: printing `tokens` parses back consuming all bytes identically.
 peg_verify_roundtrip(g: PegGrammar, start_rule: int, tokens: [[int]], sep_byte: int) -> bool = {
     local printed = peg_print_bijective(tokens, sep_byte);
     local res = peg_parse_packrat(g, start_rule, printed)

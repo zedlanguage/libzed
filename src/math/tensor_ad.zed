@@ -1,9 +1,6 @@
-// Hierarchical `(Shape, Stride)` layout combinators, GF(2) bank-conflict-free
-// XOR swizzle algebra, Deterministic Autograd Contract (DAC) forward JVP &
-// reverse VJP tape engine, and Griewank-Walther binomial Revolve checkpointing
-// (`libzed::tensor_ad`, `R9-00/libzed-pushdown`, aligned with FrankenTorch).
-//
-// Zero compiler dependencies, pure (`PortCaps = []`), strictly iterative.
+// Hierarchical `(Shape, Stride)` layout combinators, GF(2) bank-conflict-free XOR swizzle
+// algebra, forward JVP & reverse VJP autograd tape, and binomial Revolve checkpointing
+// (`libzed::math::tensor_ad`, `PortCaps = []`). Pure, zero compiler dependencies, strictly iterative.
 
 import src.math.num.{
     contiguous_strides,
@@ -14,6 +11,7 @@ import src.math.num.{
 
 // --- 1. Hierarchical `(Shape, Stride)` Layouts & GF(2) XOR Swizzle Algebra ---
 
+/// GF(2) XOR swizzle parameters: XORs `bits` at `base + shift` into bit range `[base, base + bits)`.
 struct SwizzleSpec {
     local _tag: #swizzleSpec = #swizzleSpec,
     bits: int,
@@ -21,6 +19,7 @@ struct SwizzleSpec {
     shift: int,
 }
 
+/// Row-major or strided tensor layout with optional GF(2) XOR bank-conflict swizzle.
 struct HierLayout {
     local _tag: #hierLayout = #hierLayout,
     shape: [int],
@@ -92,6 +91,7 @@ swizzle_verify_bijective(s: SwizzleSpec, domain_size: int) -> bool =
         }.ok
     };
 
+/// Constructs a contiguous row-major layout; returns `#invalidLayout` if `dims` is empty or `<= 0`.
 layout_contiguous(dims: [int]) -> HierLayout | #invalidLayout = {
     local ok = loop {
         initial i = 0;
@@ -177,6 +177,7 @@ layout_offset(l: HierLayout, coords: [int]) -> int | #invalidLayout =
 
 // --- 2. Forward-Mode JVP Dual Algebra (`DualF64`) with Kink Rejection ---
 
+/// Forward-mode dual number `(primal, tangent)` for exact JVP differentiation.
 struct DualF64 {
     local _tag: #dualF64 = #dualF64,
     val: f64,
@@ -217,6 +218,7 @@ dual_checked_abs(a: DualF64) -> DualF64 | #notDifferentiable =
 //   0 = Input, 1 = Const, 2 = Add(a, b), 3 = Sub(a, b), 4 = Mul(a, b),
 //   5 = Scale(a, scale_val), 6 = Square(a), 7 = Abs(a) (kink at 0.0 -> #notDifferentiable).
 
+/// Structure-of-arrays reverse-mode AD tape (`parent < node_id` topological invariant).
 struct AdTape {
     local _tag: #adTape = #adTape,
     ops: [int],
@@ -322,7 +324,8 @@ struct AdVjpStep {
     k: bool,
 }
 
-// Reverse-mode VJP backward sweep in strictly `O(|tape|)` linear time.
+/// Reverse-mode VJP backward sweep in `O(|tape|)` time; validates topological parent indices
+/// fail-closed (`#invalidTape`) and rejects `abs(0.0)` / NaN kinks (`#notDifferentiable`).
 ad_tape_vjp_reverse(t: AdTape, out_id: int, seed_cotangent: f64) -> [f64] | #invalidTape | #notDifferentiable = {
     local n = t.ops.len;
     if n < 1
@@ -413,6 +416,7 @@ ad_tape_vjp_reverse(t: AdTape, out_id: int, seed_cotangent: f64) -> [f64] | #inv
 
 // --- 4. Griewank-Walther Binomial Revolve Checkpoint Schedule Planner ---
 
+/// Minimal-recomputation binomial Revolve checkpoint schedule (`peak_snaps_used <= snaps`).
 struct RevolvePlan {
     local _tag: #revolvePlan = #revolvePlan,
     total_steps: int,

@@ -1,8 +1,6 @@
-// Generic flat-arena congruence-closure e-graph, bounded equality saturation,
-// Knuth-Dijkstra acyclic minimum-cost extraction, and independent proof-forest
-// certificate verification (`libzed::egraph`, `R9-00/libzed-pushdown`).
-//
-// Zero compiler dependencies, pure (`PortCaps = []`), strictly iterative.
+// Flat-arena congruence-closure e-graph, bounded equality saturation, Knuth-Dijkstra
+// acyclic minimum-cost extraction, and independent proof-forest verification
+// (`libzed::algo::egraph`, `PortCaps = []`). Pure, zero compiler dependencies, strictly iterative.
 
 import src.core.ds.{UnionFind, fill_ints, uf_find_root, uf_new, uf_union};
 
@@ -14,6 +12,7 @@ eg_op_add() -> int = 2;
 eg_op_mul() -> int = 3;
 eg_op_neg() -> int = 4;
 
+/// Flat-arena e-graph combining Union-Find classes, open-addressed hash-consing, and a union proof log.
 struct EGraph {
     local _tag: #eGraph = #eGraph,
     uf: UnionFind,
@@ -31,6 +30,7 @@ struct EGraph {
     pf_rule: [int],
 }
 
+/// Lowest-cost acyclic e-node selected for a target e-class by `eg_extract_acyclic`.
 struct ExtractPlan {
     local _tag: #extractPlan = #extractPlan,
     best_node: int,
@@ -39,6 +39,7 @@ struct ExtractPlan {
     best_val: int,
 }
 
+/// Self-contained equality proof checked independently by `eg_verify_proof_cert`.
 struct ProofForestCert {
     local _tag: #proofForestCert = #proofForestCert,
     step_kinds: [int],
@@ -124,7 +125,7 @@ local eg_probe_hashcons(eg: EGraph, op: int, c0: int, c1: int, val: int) -> (int
     (res.found_node, res.free_slot)
 };
 
-// Hash-consing e-node insertion (validates opcodes & live child bounds, canonicalizes via UnionFind).
+/// Hash-consing e-node insertion; validates opcodes/child bounds and returns `(eg, -1)` if invalid/full.
 eg_add_node(eg: EGraph, op: int, raw_c0: int, raw_c1: int, val: int) -> (EGraph, int) = {
     local live = eg.node_op.len;
     local bad_child = op < 0
@@ -164,7 +165,7 @@ eg_add_node(eg: EGraph, op: int, raw_c0: int, raw_c1: int, val: int) -> (EGraph,
     }
 };
 
-// Merges two e-classes and records a proof-forest edge tagged by `rule_id`.
+/// Merges two e-classes and appends a proof-forest edge tagged by `rule_id` (`99` = congruence).
 eg_union(eg: EGraph, a: int, b: int, rule_id: int) -> (EGraph, bool) =
     if a < 0 || a >= eg.node_op.len || b < 0 || b >= eg.node_op.len {
         (eg, false)
@@ -209,8 +210,8 @@ struct EgProofStep {
     r: int,
 }
 
-// Congruence-closure rebuild: re-canonicalizes all e-node children, rebuilds hash-cons table,
-// and merges congruent e-classes until fixpoint.
+/// Congruence-closure rebuild: re-canonicalizes children, rebuilds hash-cons slots, and merges
+/// congruent e-classes (logging `rule_id = 99`) until fixpoint or 16 passes.
 eg_rebuild(eg: EGraph) -> EGraph =
     loop {
         initial cur = eg;
@@ -368,7 +369,7 @@ eg_saturate_bounded(eg: EGraph, max_iters: int) -> EGraph =
         iter' = iter + 1;
     }.cur;
 
-// Knuth-Dijkstra bottom-up acyclic minimum-cost extractor.
+/// Knuth-Dijkstra bottom-up acyclic minimum-cost extractor (`#invalidClass` if unextractable).
 eg_extract_acyclic(eg: EGraph, target_cls: int, op_costs: [int]) -> ExtractPlan | #invalidClass = {
     local n = eg.node_op.len;
     if target_cls < 0 || target_cls >= n {
@@ -423,9 +424,8 @@ eg_extract_acyclic(eg: EGraph, target_cls: int, op_costs: [int]) -> ExtractPlan 
     }
 };
 
-// Independent `O(|cert|)` proof-forest certificate verifier (zero trust in e-graph internals!).
-// Step kinds: `0 = Refl(a == b)`, `1 = RuleStep(a, b, rule_id in 1..=99)`,
-//             `2 = Sym(ref_step)`, `3 = Trans(step1, step2)` checking `rhs(step1) == lhs(step2)`.
+/// Independent `O(|cert|)` proof-forest verifier (zero trust in e-graph internals).
+/// Steps: `0=Refl(a==b)`, `1=Rule(a,b,id 1..=99)`, `2=Sym(ref)`, `3=Trans(s1,s2)`.
 eg_verify_proof_cert(cert: ProofForestCert) -> bool = {
     local m = cert.step_kinds.len;
     if m < 1 || cert.step_a.len != m || cert.step_b.len != m || cert.step_aux.len != m {

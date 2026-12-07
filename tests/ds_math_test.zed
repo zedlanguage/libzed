@@ -1,5 +1,5 @@
-// Comprehensive Phase 1 (`R8-00/libzed-ds-math`) verification suite covering
-// `src.core.brand`, `src.core.ds`, `src.algo.graph`, `src.math.num`, and `src.core.hash`.
+// Verification suite covering `src.core.{brand,ds,hash}`, `src.algo.graph`, and
+// `src.math.num` (`PortCaps = []`): facets, bitsets, UF, radix sort, graph, num, BLAKE3.
 
 import src.core.brand.{
     arena_idx,
@@ -436,7 +436,7 @@ test_hash_blake3_and_prng() -> bool = {
         )
     );
 
-    // Exact unbounded `int` hashing (zero 64-bit truncation collision) + exact Steele SplitMix64 & FNV-1a vectors.
+    // Exact unbounded `int` hashing (zero 64-bit truncation) + Steele SplitMix64 & FNV-1a vectors.
     local h_int0 = hasher_finalize(hasher_write_int(hasher_new(#value), 0));
     local h_int2_64 = hasher_finalize(hasher_write_int(hasher_new(#value), shl(1, 64)));
     local sm42 = prng_next(prng_new(42));

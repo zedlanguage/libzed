@@ -1,7 +1,5 @@
-// Zero-copy `VfsSlice` RAR5 container parser with fail-closed magic, EOA,
-// header CRC-32, encryption, split/solid, and size-consistency checks
-// (`libzed::vfs::rar_view`).
-// PortCaps = [] — zero ambient capabilities.
+// Zero-copy `VfsSlice` RAR5 container parser with fail-closed magic, EOA, header CRC-32,
+// encryption, split/solid, and size checks (`libzed::vfs::rar_view`, `PortCaps = []`). Pure.
 
 import src.codec.crc.{
     codec_get_u8,
@@ -22,6 +20,7 @@ import src.vfs.zip_view.{
     vfs_build_mount,
 };
 
+/// Returns `true` iff `s` begins with the 8-byte RAR5 signature (`Rar!\x1a\x07\x01\x00`).
 vfs_rar5_has_magic(s: VfsSlice) -> bool =
     s.len >= 8
         && codec_u32_le(s.data, s.offset) == 561144146
@@ -195,6 +194,8 @@ local vr_skip_block(
         }
     };
 
+/// Mounts a RAR5 `VfsSlice` into an indexed `VfsMount` (`#badRar`/`#encryptedArchive`/
+/// `#unsupportedRarMethod`/`#unsafeArchivePath`/`#corruptChecksum`/`#limitExceeded`); requires EOA.
 vfs_mount_rar5(
     s: VfsSlice, max_entries: int,
 ) -> VfsMount | #badRar | #encryptedArchive | #unsupportedRarMethod | #unsafeArchivePath | #corruptChecksum | #limitExceeded =

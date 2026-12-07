@@ -1,6 +1,6 @@
-// Zero-copy `VfsSlice` `.tar` container parser (ustar / GNU `'L'` / PAX
-// `'x'`/`'g'` / base-256) with zero payload copying (`libzed::vfs::tar_view`).
-// PortCaps = [] — zero ambient capabilities.
+// Zero-copy `VfsSlice` `.tar` container parser (ustar / GNU `'L'` / PAX `'x'`/`'g'` /
+// positive base-256) recording exact slice offsets with zero payload copying
+// (`libzed::vfs::tar_view`, `PortCaps = []`). Pure, zero ambient capabilities.
 
 import src.codec.archive_base.{archive_trim_nul};
 import src.codec.crc.{codec_append, codec_empty, codec_get_u8, codec_slice_bytes};
@@ -60,7 +60,7 @@ local vt_verify_csum(data: [int], abs: int) -> bool =
         },
     };
 
-// Strictly O(1), zero-allocation TAR header sniff (`len >= 512` + valid 512-byte checksum).
+/// Strictly `O(1)` zero-alloc TAR header sniff (`len >= 512`, non-zero block, valid checksum).
 vfs_tar_header_valid(s: VfsSlice) -> bool =
     s.len >= 512 && !vt_block_zero(s.data, s.offset) && vt_verify_csum(s.data, s.offset);
 
@@ -211,6 +211,8 @@ local vt_step(cur: VtScan, s: VfsSlice, max_entries: int) -> VtScan =
         }
     };
 
+/// Mounts a `.tar` `VfsSlice` into an indexed zero-copy `VfsMount` (`#badTar`/`#corruptChecksum`/
+/// `#unsafeArchivePath`/`#limitExceeded`); rejects dangling PAX/GNU metadata and duplicate paths.
 vfs_mount_tar(
     s: VfsSlice, max_entries: int,
 ) -> VfsMount | #badTar | #corruptChecksum | #unsafeArchivePath | #limitExceeded =

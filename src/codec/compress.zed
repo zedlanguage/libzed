@@ -1,5 +1,5 @@
-// Pure-Zed compression codec facade and composable `.then(...)` pipelines
-// (`libzed::codec::compress`). PortCaps = [] — zero ambient capabilities.
+// Pure-Zed compression facade (`gzip`, `bzip2`, `xz`, raw `deflate`) and composable
+// two-stage `CodecPipeline` (`libzed::codec::compress`, `PortCaps = []`). Zero I/O.
 
 import src.codec.archive_base.{archive_ratio_ok};
 import src.codec.bzip2.{bz2_decode, bz2_encode};
@@ -15,12 +15,13 @@ COMP_BZIP2() -> int = 2;
 COMP_XZ() -> int = 3;
 COMP_DEFLATE() -> int = 4;
 
+/// Two-stage codec pipeline: encode runs `inner` then `outer`; decode unwraps `outer` then `inner`.
 struct CodecPipeline {
     outer: int,
     inner: int,
 }
 
-// Strictly O(1), zero-allocation magic-byte compression sniffer.
+/// Strictly `O(1)`, zero-alloc magic-byte sniffer (`1f 8b` gzip, `BZh1..9` bzip2, `fd 37 7a 58 5a 00` xz).
 detect_compression(data: [int]) -> int =
     if data.len >= 2 && codec_get_u8(data, 0) == 31 && codec_get_u8(data, 1) == 139 {
         COMP_GZIP()
@@ -60,6 +61,7 @@ comp_encode(kind: int, data: [int]) -> [int] | #unsupportedCompression =
         #unsupportedCompression
     };
 
+/// Decodes `data` as `kind` while enforcing fail-closed `max_out` and `max_ratio` caps.
 comp_decode_limited(
     kind: int,
     data: [int],
@@ -96,6 +98,7 @@ comp_decode_limited(
         #unsupportedCompression
     };
 
+/// Auto-detects compression magic and decodes under `max_out` and `max_ratio` limits.
 comp_decode_auto(
     data: [int],
     max_out: int,

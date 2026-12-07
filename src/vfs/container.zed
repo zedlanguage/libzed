@@ -1,6 +1,5 @@
-// Pure-Zed container-agnostic VFS mount, format sniffer, cost-driven entry
-// materialization, and spill-budget enforcement (`libzed::vfs::container`).
-// PortCaps = [] — zero ambient capabilities.
+// Container-agnostic VFS mount, `O(1)` format sniffer, cost-driven entry materialization,
+// and spill-budget enforcement (`libzed::vfs::container`, `PortCaps = []`). Pure, zero I/O.
 
 import src.codec.compress.{COMP_BZIP2, COMP_GZIP, COMP_XZ, comp_decode_limited};
 import src.codec.crc.{
@@ -58,6 +57,7 @@ import src.vfs.zip_view.{
     vfs_mount_zip,
 };
 
+/// Mutable VFS session state threading inflation allowance, cache policy, telemetry, and LRU cache.
 struct VfsState {
     allowance: VfsAllowance,
     policy: VfsCachePolicy,
@@ -73,8 +73,7 @@ local vfs_eff_max_spill(st: VfsState) -> int =
         st.cache.spill.cap_bytes
     };
 
-// Strictly O(1), zero-allocation magic sniffer over a `VfsSlice`.
-// TAR detection requires `len >= 512` and a valid 512-byte header checksum.
+/// Strictly `O(1)`, zero-alloc magic sniffer over `s` (TAR requires `len >= 512` + valid checksum).
 vfs_sniff_slice(s: VfsSlice) -> int =
     if s.len >= 4 && (codec_u32_le(s.data, s.offset) == 67324752 || codec_u32_le(s.data, s.offset) == 101010256) {
         VFS_FMT_ZIP()
@@ -154,6 +153,7 @@ local vfs_open_compressed_tar(
     }
 };
 
+/// Sniffs container magic and mounts ZIP, TAR, RAR5, or compressed `.tar.{gz,bz2,xz}` (`#notAContainer`).
 vfs_open_slice(
     s: VfsSlice, st: VfsState,
 ) -> (VfsMount, VfsState)
@@ -227,8 +227,8 @@ local vfs_decompress_entry(
     }
 };
 
-// Open an entry from `m`: O(1) zero-copy `VfsSlice` for stored entries; cost-driven
-// StreamDirect / MemoryCache / TempFileSpill for compressed entries.
+/// Opens `raw_path` from `m`: `O(1)` zero-copy `VfsSlice` when stored, else cost-driven
+/// StreamDirect / MemoryCache / TempFileSpill with CRC-32 and anti-bomb ratio checks.
 vfs_open_entry(
     m: VfsMount, raw_path: [int], hint: int, expected_reads: int, st: VfsState,
 ) -> (VfsSlice, VfsState)

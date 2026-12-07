@@ -1,8 +1,6 @@
-// Pure-Zed LZMA2 + LZMA1 range-coded chunk decoder and canonical LZMA2 encoder
-// (`libzed::codec::lzma2`). PortCaps = [] — zero ambient capabilities.
-//
-// Decodes BOTH uncompressed LZMA2 chunks (`0x01`/`0x02`) AND full LZMA1 range-coded
-// chunks (`0x80..=0xFF`, matching `/usr/bin/xz` output bit-identically).
+// Pure-Zed LZMA2 + LZMA1 range-coded chunk decoder and canonical LZMA2 chunk encoder
+// (`libzed::codec::lzma2`, `PortCaps = []`). Decodes both uncompressed (`0x01`/`0x02`) and
+// full LZMA1 range-coded (`0x80..=0xFF`) chunks matching standard `xz` streams bit-for-bit.
 
 import src.codec.crc.{
     codec_append_slice,
@@ -15,6 +13,8 @@ import src.codec.crc.{
     codec_u32_be,
 };
 
+/// 11-bit adaptive range decoder state; flat `probs` layout:
+/// `0..191 isMatch`, `192..239 isRep`, `240..431 rep0Long`, `432..818 dist`, `819..1846 len`, `1847+ lit`.
 struct LzmaRc {
     data: [int],
     pos: int,
@@ -24,6 +24,7 @@ struct LzmaRc {
     probs: [int],
 }
 
+/// Decoded LZMA2 stream payload and byte offset immediately past the `0x00` EOP marker.
 struct Lzma2Out {
     bytes: [int],
     next_pos: int,
@@ -299,6 +300,7 @@ local lz_finish_rep(
         },
     };
 
+// Decodes one LZMA1 range-coded chunk (validates leading `0x00` byte and exact `code == 0` end).
 local lz_decode_chunk(
     data: [int], c_pos: int, c_len: int, uncomp_len: int,
     lc: int, lp: int, pb: int, probs_in: [int], out_in: [int], dict_start: int,
@@ -374,6 +376,7 @@ struct Lzma2Loop {
     err: int,
 }
 
+// Parses LZMA2 control byte `0x80..=0xFF` (`mode 0..3`: continue, reset state, +props, +dict).
 local lz2_step_lzma(cur: Lzma2Loop, data: [int], ctrl: int, max_out: int) -> Lzma2Loop = {
     local mode = bitAnd(shr(ctrl, 5), 3);
     local need_props = mode >= 2;
@@ -418,7 +421,7 @@ local lz2_step_lzma(cur: Lzma2Loop, data: [int], ctrl: int, max_out: int) -> Lzm
     }
 };
 
-// Public LZMA2 stream decoder supporting uncompressed (`0x01`/`0x02`) and LZMA chunks (`0x80..=0xFF`).
+/// Decodes an LZMA2 stream (`0x01`/`0x02` stored and `0x80..=0xFF` LZMA1 chunks) up to `max_out`.
 lzma2_decode(data: [int], start_pos: int, max_out: int) -> Lzma2Out | #badXz | #limitExceeded = {
     local init_st = Lzma2Loop(
         pos: start_pos, out: codec_empty(), dict_start: 0, need_dict_reset: true, lc: 3, lp: 0, pb: 2,
@@ -463,7 +466,7 @@ lzma2_decode(data: [int], start_pos: int, max_out: int) -> Lzma2Out | #badXz | #
     if fin.err == 1 { #badXz } else if fin.err == 2 { #limitExceeded } else { Lzma2Out(bytes: fin.out, next_pos: fin.pos) }
 };
 
-// Canonical O(N) LZMA2 chunk encoder (`0x01`/`0x02` chunks + `0x00` EOP; valid for `/usr/bin/unxz`).
+/// Canonical `O(N)` LZMA2 encoder emitting 64 KiB uncompressed chunks (`0x01`/`0x02`) + `0x00` EOP.
 lzma2_encode_chunks(data: [int]) -> [int] =
     loop {
         initial p = 0; initial out = codec_empty();

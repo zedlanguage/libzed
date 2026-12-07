@@ -1,8 +1,6 @@
-// Pinned hardware-PMU `1x -> 8x` scaling benchmark drivers for the pure-Zed
-// `src.codec.*` compression and container archive suite (`PortCaps = []`).
-//
-// Every driver returns strictly `> 0` on valid execution; ALL payload, entry,
-// archive, and lookup fixtures are constructed strictly outside measured closures.
+// Hardware-PMU `1x -> 8x` scaling benchmark drivers for `src.codec.*` compression and
+// container archive modules (`PortCaps = []`). Every driver returns `> 0` on success;
+// all payload, entry, archive, and lookup fixtures are built outside measured closures.
 
 import src.codec.archive.{ARCH_ZIP, detect_archive};
 import src.codec.archive_base.{

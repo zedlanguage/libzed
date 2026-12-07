@@ -1,14 +1,16 @@
-// Shared container archive limits, entry types, anti-path-traversal validator,
-// and O(1) path hashing (`libzed::codec::archive_base`). PortCaps = [].
+// Shared container archive limits, entry types, anti-path-traversal validator, and
+// `O(1)` path hashing (`libzed::codec::archive_base`, `PortCaps = []`). Pure, zero I/O.
 
 import src.codec.crc.{codec_empty, codec_get_u8};
 
+/// Anti-zip-bomb caps enforced across all archive unpackers (bytes, ratio, entry count).
 struct ArchiveLimits {
     max_uncompressed_bytes: int,
     max_compression_ratio: int,
     max_entry_count: int,
 }
 
+/// Single normalized archive member (`is_dir == true` carries empty `data`).
 struct ArchiveEntry {
     path: [int],
     data: [int],
@@ -24,9 +26,8 @@ archive_limits_default() -> ArchiveLimits =
 
 archive_empty_entries() -> [ArchiveEntry] = [];
 
-// Fail-closed anti-path-traversal validator:
-// Rejects empty paths, leading `/` or `\`, NUL bytes, drive colons `:`,
-// backslashes `\`, and any `..` path component (`#unsafeArchivePath`).
+/// Fail-closed anti-path-traversal validator: rejects empty paths, leading `/` or `\`,
+/// NUL, drive colons `:`, backslashes `\`, and any `..` segment (`#unsafeArchivePath`).
 archive_validate_path(path: [int]) -> bool =
     if path.len == 0 {
         false
@@ -59,7 +60,7 @@ archive_validate_path(path: [int]) -> bool =
         }
     };
 
-// Anti-zip-bomb ratio guard (`out_len <= comp_len * max_ratio` when `max_ratio > 0`).
+/// Anti-zip-bomb ratio guard (`out_len <= comp_len * max_ratio` when `max_ratio > 0` and `out_len > 256`).
 archive_ratio_ok(comp_len: int, out_len: int, max_ratio: int) -> bool =
     if max_ratio <= 0 || out_len <= 256 {
         true

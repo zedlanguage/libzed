@@ -1,10 +1,6 @@
-// Pure-Zed `.xz` v1.0.4 stream encoder and decoder (`libzed::codec::xz`).
-// PortCaps = [] — zero ambient capabilities, zero compiler dependencies.
-//
-// Decodes real `/usr/bin/xz` streams (LZMA2 uncompressed & LZMA1 range-coded
-// blocks, CRC32 & CRC64-ECMA check verification, index & footer verification,
-// multi-stream concatenation and 4-byte zero padding).
-// Encodes canonical `.xz` v1.0.4 streams (CRC64-ECMA) decompressible by `/usr/bin/unxz`.
+// Pure-Zed `.xz` v1.0.4 stream encoder and decoder (`libzed::codec::xz`, `PortCaps = []`).
+// Decodes multi-stream `.xz` with LZMA2/LZMA1 blocks, CRC32/CRC64-ECMA checks, index &
+// footer verification; encodes canonical CRC64-ECMA `.xz` streams compatible with `unxz`.
 
 import src.codec.crc.{
     Crc64,
@@ -55,6 +51,7 @@ local xz_read_vli(data: [int], pos: int, limit: int) -> (int, int) | #badXz = {
     if st.err { #badXz } else { (st.p, st.acc) }
 };
 
+// Supported `.xz` check byte sizes: `0=None (0 B)`, `1=CRC32 (4 B)`, `4=CRC64-ECMA (8 B)`.
 local xz_check_size(check_type: int) -> int =
     if check_type == 0 {
         0
@@ -238,7 +235,7 @@ local xz_verify_index_and_footer(
         },
     };
 
-// Decode one or more concatenated `.xz` v1.0.4 streams with anti-zip-bomb bounds.
+/// Decodes one or more concatenated `.xz` v1.0.4 streams enforcing `max_out`, `max_ratio`, and CRCs.
 xz_decode_limited(
     data: [int],
     max_out: int,
@@ -313,10 +310,11 @@ xz_decode_limited(
         if st.err == 1 { #badXz } else if st.err == 2 { #corruptChecksum } else if st.err == 3 { #limitExceeded } else { st.out }
     };
 
+/// Default-budget `.xz` decode (64 MiB max output, 100x max compression ratio).
 xz_decode(data: [int]) -> [int] | #badXz | #corruptChecksum | #limitExceeded =
     xz_decode_limited(data, 67108864, 100);
 
-// Strict canonical `.xz` v1.0.4 encoder (CRC64-ECMA + LZMA2; valid for `/usr/bin/unxz`).
+/// Encodes `data` into a canonical `.xz` v1.0.4 stream (CRC64-ECMA + LZMA2 chunks + index/footer).
 xz_encode(data: [int]) -> [int] = {
     local flags = [0, 4];
     local shdr = codec_push_u32_le([253, 55, 122, 88, 90, 0, 0, 4], crc32_ieee(flags));

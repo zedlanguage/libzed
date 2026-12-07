@@ -1,9 +1,6 @@
-// Strict RFC-8259 iterative JSON validator/parser/serializer and deterministic
-// Content-Length / NDJSON JSON-RPC 2.0 frame codec (`libzed::json_rpc`,
-// `R9-00/libzed-pushdown`).
-//
-// Zero compiler dependencies, pure (`PortCaps = []`), strictly iterative with
-// explicit nesting depth & frame-size anti-OOM caps.
+// Strict RFC 8259 iterative JSON validator/serializer and Content-Length / NDJSON JSON-RPC
+// 2.0 frame codec (`libzed::proto::json_rpc`, `PortCaps = []`). Pure, zero compiler dependencies,
+// strictly iterative with explicit nesting-depth and frame-size anti-OOM caps.
 
 import src.codec.base.{json_escape_u8};
 import src.text.text.{ascii_hex_val, is_ascii_digit};
@@ -25,6 +22,7 @@ rpc_err_code_lookup_o1(code: int) -> int =
     else if code <= -32000 && code >= -32099 { 6 }
     else { 7 };
 
+/// Structural summary of a validated RFC 8259 document (`root_kind`: `1=null..6=object`).
 struct JsonParseSummary {
     local _tag: #jsonParseSummary = #jsonParseSummary,
     root_kind: int,
@@ -32,6 +30,7 @@ struct JsonParseSummary {
     max_depth_seen: int,
 }
 
+/// Validated `Content-Length` JSON-RPC frame body span `[body_start, body_end)` and JSON summary.
 struct RpcFrame {
     local _tag: #rpcFrame = #rpcFrame,
     content_length: int,
@@ -96,7 +95,7 @@ local jr_scan_string(bs: [int], start: int) -> int =
                     if cp < 0 {
                         p' = p; err' = true; closed' = false;
                     } else if cp >= 55296 && cp <= 56319 {
-                        // High surrogate: MUST be immediately followed by `\u` + low surrogate `0xDC00..=0xDFFF`.
+                        // High surrogate MUST be followed by `\u` + low surrogate `0xDC00..=0xDFFF`.
                         if jr_get(bs, p + 6, -1) == 92 && jr_get(bs, p + 7, -1) == 117 {
                             local lo = jr_hex4(bs, p + 8);
                             if lo >= 56320 && lo <= 57343 {
@@ -191,10 +190,8 @@ local jr_match_lit(bs: [int], pos: int, lit: [int]) -> bool =
         }.ok
     };
 
-// Strictly iterative RFC-8259 JSON parser over UTF-8 byte array `bs` with `max_depth` anti-OOM cap.
-// Stack frames: `1 = Array`, `2 = Object`.
-// Expect modes: `0 = Value`, `1 = AfterValue`, `2 = ObjKeyOrEnd`, `3 = ObjKeyOnly`, `4 = Colon`.
-// Root kinds: `1=null, 2=bool, 3=number, 4=string, 5=array, 6=object`.
+/// Iterative RFC 8259 JSON parser with `max_depth` cap (`#invalidJson` / `#nestingTooDeep`).
+/// Stack: `1=Array,2=Obj`; expect: `0=Val,1=After,2=KeyOrEnd,3=Key,4=Colon`; root `1..6`.
 json_parse_strict(bs: [int], max_depth: int) -> JsonParseSummary | #invalidJson | #nestingTooDeep =
     if max_depth < 1 {
         #nestingTooDeep
@@ -323,7 +320,7 @@ json_parse_strict(bs: [int], max_depth: int) -> JsonParseSummary | #invalidJson 
         }
     };
 
-// Strict RFC-8259 escaped JSON string serializer delegating to `libzed::codec::json_escape_u8`.
+/// Strict RFC 8259 escaped JSON string serializer delegating to `src.codec.base.json_escape_u8`.
 json_serialize_canon_str(bs: [int]) -> Utf8String = json_escape_u8(bs);
 
 // --- JSON-RPC 2.0 Content-Length (LSP) & NDJSON (MCP stdio) Framing ---
@@ -341,8 +338,8 @@ local jr_is_cl_header(raw: [int], ls: int, le: int) -> bool = {
     }.ok
 };
 
-// Parses `Content-Length: <n>` anywhere in header block before `\r\n\r\n`, rejecting
-// duplicate `Content-Length`, malformed headers, overflow/oversized frames, and bad JSON.
+/// Parses a `Content-Length: <n>\r\n\r\n` JSON-RPC frame; rejects duplicate/malformed headers
+/// (`#malformedHeader`), oversized (`#frameTooLarge`), truncated (`#truncatedFrame`), or bad JSON.
 rpc_decode_frame(
     raw: [int],
     max_frame_bytes: int,
@@ -464,7 +461,7 @@ rpc_encode_frame(body: [int]) -> [int] = {
     }.acc
 };
 
-// Strict NDJSON (newline-delimited JSON-RPC 2.0 / MCP stdio) line validator (forbids embedded `\r`/`\n`).
+/// Validates a single NDJSON line (forbids embedded `\r`/`\n`, enforces `max_frame_bytes`/`max_depth`).
 rpc_decode_ndjson_line(
     line: [int],
     max_frame_bytes: int,

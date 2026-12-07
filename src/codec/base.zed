@@ -1,14 +1,6 @@
-// Binary and text codecs (`libzed::codec`) built atop embedded prelude
-// `codec.zed`, `codec_bin.zed`, and `codec_text.zed`.
-//
-// Provides:
-// - `BinWriter` / `BinReader`: u8/u16/u32/u64 (`Endian`), ULEB128/SLEB128
-//   (via prelude `bin_zigzag_encode`/`bin_zigzag_decode`), length-prefixed bytes,
-//   and magic+version framed envelopes returning prelude `BadEncoding` with
-//   exact base-byte offsets on decode failure
-// - Strict RFC 4648 Hex and Base64 encoders/decoders
-// - Streaming `JsonWriter` with RFC 8259 string escaping
-// - RFC 4180 CSV row encoder reusing prelude `text_csv_needs_quote`
+// Binary and text codecs (`libzed::codec::base`, `PortCaps = []`) built atop prelude
+// `codec{,_bin,_text}.zed`: `BinWriter`/`BinReader` (fixed-width, ULEB/SLEB128, framed
+// envelopes), strict RFC 4648 Hex/Base64, streaming `JsonWriter`, and RFC 4180 CSV encoder.
 
 import src.text.text.{
     ascii_byte_str,
@@ -20,6 +12,7 @@ import src.text.text.{
 
 // --- Binary Stream Writer (`O(N)` flat byte accumulator) ---
 
+/// Flat byte accumulator emitting fixed-width integers, varints, and magic/version frames.
 struct BinWriter {
     local _tag: #binWriter = #binWriter,
     buf: [int],
@@ -106,6 +99,7 @@ bin_write_frame(w: BinWriter, magic: [int], version: int, payload: [int]) -> Bin
 
 // --- Binary Stream Reader (Exact Base-Byte `BadEncoding` Errors) ---
 
+/// Cursor over `[int]` bytes tracking `base_offset` for exact `BadEncoding` error positions.
 struct BinReader {
     local _tag: #binReader = #binReader,
     data: [int],
@@ -181,6 +175,7 @@ bin_read_u64(r: BinReader, endian: Endian) -> (BinReader, int) | BadEncoding =
         }
     };
 
+/// Decodes unsigned LEB128 up to 70 bits (10 bytes), reporting EOF or overflow via `BadEncoding`.
 bin_read_uleb128(r: BinReader) -> (BinReader, int) | BadEncoding = {
     local start_pos = r.pos;
     local st = loop {
@@ -333,6 +328,7 @@ base64_encode_u8(data: [int]) -> Utf8String = loop {
     i' = i + 3;
 }.out;
 
+/// Decodes strict RFC 4648 Base64 (multiple-of-4 length, valid alphabet and terminal `=` padding).
 base64_decode_u8(enc: [int]) -> [int] | BadEncoding =
     if (enc.len mod 4) != 0 {
         codec_bad_encoding(enc.len, "base64", "length not a multiple of 4")
@@ -405,6 +401,7 @@ json_escape_u8(bs: [int]) -> Utf8String = loop {
     i' = i + 1;
 }.out;
 
+/// Streaming deterministic JSON serializer tracking per-container comma state on `need_comma`.
 struct JsonWriter {
     local _tag: #jsonWriter = #jsonWriter,
     out: Utf8String,

@@ -1,5 +1,5 @@
-// Pure-Zed verification suite covering all 15 `src.codec.*` compression and
-// container archive modules (`PortCaps = []`, zero compiler/I/O dependencies).
+// Verification suite covering all 15 `src.codec.*` compression & container archive
+// modules (`PortCaps = []`) plus byte-level JIT oracle entrypoints for host parity.
 
 import src.codec.archive.{
     ARCH_RAR5,
@@ -361,6 +361,7 @@ test_codec_archive_facade() -> bool = {
         && check_arch_roundtrip(ARCH_RAR5(), es, e1)
 };
 
+/// Runs all 9 codec/archive test groups and returns bitmask `511` (`0x1ff`) when all pass.
 test_all_codec_archives_integrated() -> int =
     (if test_codec_checksums() { 1 } else { 0 })
         + (if test_codec_deflate_gzip() { 2 } else { 0 })

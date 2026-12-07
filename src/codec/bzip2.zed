@@ -1,9 +1,6 @@
-// Pure-Zed canonical bzip2 (`BZh9`) encoder and facade (`libzed::codec::bzip2`).
-// PortCaps = [] — zero ambient capabilities, zero compiler dependencies.
-//
-// Emits spec-exact canonical `BZh9` streams (RLE1 + O(N log N) cyclic radix BWT
-// on bounded blocks + MTF + RLE2 + canonical Kraft-balanced Huffman tables +
-// MSB CRC-32) that `/usr/bin/bunzip2` decompresses bit-identically.
+// Pure-Zed canonical bzip2 (`BZh9`) encoder and facade (`libzed::codec::bzip2`, `PortCaps = []`).
+// Emits spec-exact `BZh9` streams (RLE1 + `O(N log N)` prefix-doubling cyclic BWT + MTF +
+// bijective base-2 RLE2 + Kraft-balanced canonical Huffman + MSB CRC-32).
 
 import src.codec.bzip2_dec.{bz2_decode_limited};
 import src.codec.crc.{
@@ -165,6 +162,7 @@ local bz_bwt_forward(s: [int]) -> (int, [int]) = {
     }
 };
 
+// Encodes a zero-run length in bzip2 bijective base-2 (`RUNA = 0`, `RUNB = 1`).
 local bz_push_run(syms: [int], run_len: int) -> [int] =
     if run_len <= 0 {
         syms
@@ -324,7 +322,7 @@ local bz_emit_block(bw: BzBitW, chunk: [int]) -> (BzBitW, int) = {
     (b6, bcrc)
 };
 
-// Strict canonical `BZh9` bzip2 encoder (compatible with `/usr/bin/bunzip2`).
+/// Encodes `data` into a canonical `BZh9` stream (512-byte blocks, rolling combined MSB CRC-32).
 bz2_encode(data: [int]) -> [int] = {
     local bw0 = BzBitW(out: [66, 90, 104, 57], buf: 0, cnt: 0);
     local st = loop {
@@ -343,6 +341,6 @@ bz2_encode(data: [int]) -> [int] = {
     bz_bw_flush(eos)
 };
 
-// Default-budget bzip2 decode (64 MiB max output, 100x max ratio).
+/// Decodes bzip2 with default anti-bomb caps (64 MiB max output, 100x max compression ratio).
 bz2_decode(data: [int]) -> [int] | #badBzip2 | #corruptChecksum | #limitExceeded =
     bz2_decode_limited(data, 67108864, 100);

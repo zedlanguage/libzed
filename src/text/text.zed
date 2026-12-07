@@ -1,8 +1,6 @@
-// UTF-8 byte boundary validation, source spans, O(log L) line/column indices,
-// immutable source maps, and pure integer/ASCII text utilities (`libzed::text`).
-//
-// Zero global state; every scan is strictly iterative `O(N)` and every
-// line/column lookup runs in `O(log L)` binary search over a flat offset table.
+// UTF-8 byte boundary validation, source spans, `O(log L)` line/column indices, immutable
+// source maps, and pure integer/ASCII text utilities (`libzed::text::text`, `PortCaps = []`).
+// Pure, zero global state; strictly iterative `O(N)` scans and zero-alloc binary search.
 
 import src.core.brand.{
     ByteOff,
@@ -406,8 +404,8 @@ utf8_lead_len(b: int) -> int =
         0
     };
 
-// Validates strict RFC 3629 UTF-8 (rejects overlongs, UTF-16 surrogates, >U+10FFFF).
-// Returns `#ok` or `#badUtf8(at: byte_offset)`.
+/// Validates strict RFC 3629 UTF-8 (rejects overlongs, UTF-16 surrogates, `> U+10FFFF`).
+/// Returns `#ok` or `#badUtf8(at: byte_offset)`.
 utf8_validate_u8(bs: [int]) -> #ok | #badUtf8(at: int) = {
     local st = loop {
         initial i = 0;
@@ -482,6 +480,7 @@ utf8_scalar_count_range(bs: [int], lo: int, hi: int) -> int = {
 
 // --- Spans, O(log L) LineIndex, and SourceMap ---
 
+/// Half-open byte span `[start, end)` within `file` (`start <= end`, clamped non-negative).
 struct Span {
     file: FileIdx,
     start: ByteOff,
@@ -532,6 +531,7 @@ struct LineCol {
     col: int,
 }
 
+/// Flat table of 0-based byte offsets for each line start (`O(log L)` line lookup).
 struct LineIndex {
     local _tag: #lineIndex = #lineIndex,
     line_starts: [int],

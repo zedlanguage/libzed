@@ -1,11 +1,6 @@
-// Pure-Zed RFC 1952 gzip encoder and decoder (`libzed::codec::gzip`).
-// PortCaps = [] — zero ambient capabilities, zero compiler dependencies.
-//
-// Robustness principle:
-// - Decode liberally accepts concatenated multi-member gzip streams and all
-//   optional header fields (`FEXTRA`, `FNAME`, `FCOMMENT`, `FHCRC`), while
-//   enforcing fail-closed CRC-32, ISIZE, and anti-zip-bomb size/ratio bounds.
-// - Encode strictly emits canonical RFC 1952 streams (`mtime=0`, `XFL=0`, `OS=255`).
+// Pure-Zed RFC 1952 gzip encoder and decoder (`libzed::codec::gzip`, `PortCaps = []`).
+// Decodes concatenated multi-member streams and optional headers (`FEXTRA`/`FNAME`/`FCOMMENT`/
+// `FHCRC`) with CRC-32/ISIZE/bomb checks; encodes canonical `mtime=0, XFL=0, OS=255` streams.
 
 import src.codec.crc.{
     codec_append,
@@ -99,7 +94,7 @@ local gz_ratio_ok(comp_len: int, out_len: int, max_ratio: int) -> bool =
         out_len <= base * max_ratio
     };
 
-// Decode one or more concatenated RFC 1952 gzip members with anti-zip-bomb limits.
+/// Decodes one or more concatenated RFC 1952 gzip members under `max_out` and `max_ratio` caps.
 gz_decode_limited(
     data: [int],
     max_out: int,
@@ -160,11 +155,11 @@ gz_decode_limited(
         }
     };
 
-// Default-budget RFC 1952 gzip decode (64 MiB max output, 100x max expansion ratio).
+/// Default-budget RFC 1952 gzip decode (64 MiB max output, 100x max expansion ratio).
 gz_decode(data: [int]) -> [int] | #badGzip | #corruptChecksum | #limitExceeded =
     gz_decode_limited(data, 67108864, 100);
 
-// Strict canonical RFC 1952 gzip encoder (`mtime=0`, `XFL=0`, `OS=255`).
+/// Canonical RFC 1952 gzip encoder (`mtime=0`, `XFL=0`, `OS=255`, IEEE CRC-32 + ISIZE trailer).
 gz_encode(data: [int]) -> [int] = {
     local hdr = [31, 139, 8, 0, 0, 0, 0, 0, 0, 255];
     local body = def_compress(data);

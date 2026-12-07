@@ -1,11 +1,8 @@
-// Zero-byte `#semantic brand(#tag)` nominal facet module (`libzed::brand`).
-//
-// Attaches explicit nominal brand facets (`int with brand(#tag)`) that are
-// erased completely before codegen (zero runtime wrapper bytes) while preventing
-// accidental mixing of distinct index spaces (arena indices, graph nodes,
-// interned symbols, source files, byte offsets, diagnostics, transaction marks,
-// and PRNG seed keys).
+// Zero-byte `#semantic brand(#tag)` nominal index facets (`libzed::core::brand`, `PortCaps = []`).
+// Erased before codegen (0 runtime bytes) while preventing cross-domain mixing of arena,
+// graph, symbol, file, offset, diagnostic, work, transaction, seed, and frame indices.
 
+/// Distinct nominal index domains enforced by `#semantic` brand facets.
 type BrandKind =
     #arenaIdx
     | #nodeIdx
@@ -33,7 +30,7 @@ type TxMark = int with brand(#txMark);
 type SeedKey = int with brand(#seedKey);
 type FrameTag = int with brand(#frameTag);
 
-// Metadata descriptor summarizing the `#semantic` facet laws of a nominal brand.
+/// Metadata descriptor summarizing the `#semantic` facet laws of a nominal brand.
 struct BrandMeta {
     tag: BrandKind,
     local facet_kind: #semantic = #semantic,
@@ -81,6 +78,7 @@ test {
 
 // Nominal wrap / unwrap / sentinel / comparison operations (`O(1)`, 0 bytes).
 
+/// Unassigned/invalid index sentinel (`-1`), rejected by every `*_is_valid` predicate.
 invalid_idx() -> int = -1;
 
 arena_idx(raw: int) -> ArenaIdx = raw;

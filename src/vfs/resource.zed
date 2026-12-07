@@ -1,7 +1,6 @@
-// Pure-Zed universal extensible `PerceusResource` protocol, constant-stack
-// iterative dependency-DAG drop queue, conservation tracker, and `idempotentWrite`
-// `retry` / `hedge` port policies (`libzed::vfs::resource`).
-// PortCaps = [] — zero ambient capabilities.
+// Universal extensible `PerceusResource` protocol, constant-stack iterative dependency-DAG
+// drop queue, conservation tracker, and `idempotentWrite` `retry`/`hedge` port policies
+// (`libzed::vfs::resource`, `PortCaps = []`). Pure, zero ambient capabilities.
 
 import src.codec.crc.{codec_empty, codec_set_i};
 
@@ -49,6 +48,7 @@ res_spec_spill_file(type_id: int, spill_bytes: int) -> ResSpec =
         spill_bytes: spill_bytes,
     );
 
+/// Flat SoA resource pool tracking refcounts, active borrows, dependency edges, and FD/spill counts.
 struct ResPool {
     type_ids: [int],
     on_err_closes: [int],
@@ -85,6 +85,7 @@ res_pool_new(record_order: bool) -> ResPool =
         close_order: [], record_order: record_order,
     );
 
+/// Returns `true` iff every acquired resource, FD, and spill file has been physically closed.
 res_is_conserved(p: ResPool) -> bool =
     p.open_resources == 0
         && p.physical_close_count == p.init_count
@@ -221,7 +222,7 @@ res_notify_error(p: ResPool, id: int, err_code: int) -> (ResPool, bool) =
         }
     };
 
-// Constant-stack iterative Perceus dependency-DAG release (`O(V + E)`, in-place `rc == 1` arrays).
+/// Constant-stack iterative Perceus dependency-DAG release (`O(V + E)`, reverse-dependency close).
 res_release(p: ResPool, id: int) -> ResPool =
     if id < 0 || id >= p.rc.len {
         p
@@ -307,6 +308,7 @@ res_idemp_close_noop_o1(p: ResPool, id: int) -> int =
 
 // --- `WriteIdempotencyPolicy` + `RetryPolicy` + `HedgePolicy` (exact mirror of `port_policy_retry.rs`) ---
 
+/// Write-idempotency policy governing whether automatic `retry` or `hedge` is permitted.
 struct WriteIdempPolicy {
     writes_external: bool,
     idempotent_write: bool,
@@ -347,9 +349,8 @@ struct RetryOut {
     elapsed_ns: int,
 }
 
-// Deterministic `RetryPolicy::execute_checked`: fails closed on non-idempotent external writes
-// before attempt 0, enforces `deadline_ns` (>= 0) before/after every attempt and backoff.
-// `attempt_status[i]`: `0 = Ok`, `1 = RetryableErr`, `2 = NonRetryableErr`.
+/// Deterministic `RetryPolicy` check: rejects non-idempotent external writes before attempt 0
+/// and enforces `deadline_ns` around every attempt/backoff (`status`: `0=Ok, 1=Retryable, 2=Fatal`).
 res_retry_checked(
     pol: WriteIdempPolicy,
     max_retries: int,
@@ -452,7 +453,7 @@ local res_hedge_resolve_two(
         }
     };
 
-// Exact mirror of `HedgePolicy::execute_raced_checked` enforcing `deadline_ns` on ALL 4 branches.
+/// Deterministic hedged-request race enforcing idempotency and `deadline_ns` on all 4 branches.
 res_hedge_checked(
     pol: WriteIdempPolicy,
     hedge_after_ns: int,

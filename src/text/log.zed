@@ -1,9 +1,6 @@
-// Capability-safe structured logging with explicit logical clock, monotonic
-// sequence numbers, level filtering, and plain / JSON formatting (`libzed::log`).
-//
-// Manifest grant: `src.log: stdio, clock`. Zero hidden global logger state;
-// every emitter threads an explicit `LogSink` value and rejects filtered-out
-// records in `O(1)`.
+// Capability-safe structured logging with explicit logical clock, monotonic sequence IDs,
+// `O(1)` level filtering, and plain / JSON formatters (`libzed::text::log`, `PortCaps = [stdio, clock]`).
+// Manifest grant: `src.text.log: stdio, clock`. Zero global logger state.
 
 import src.codec.base.{
     JsonWriter,
@@ -61,6 +58,7 @@ struct LogRecord {
     fields: [LogField],
 }
 
+/// Bounded deterministic log ring buffer threading an explicit logical nanosecond clock.
 struct LogSink {
     local _tag: #logSink = #logSink,
     min_level: LogLevel,
@@ -86,8 +84,8 @@ log_sink_new(min_level: LogLevel, start_ns: int, step_ns: int, max_records: int)
 log_sink_len(s: LogSink) -> int = s.records.len;
 log_sink_dropped(s: LogSink) -> int = s.dropped;
 
-// Emits a structured log record into `sink` (advancing `next_seq` and `clock_ns`
-// deterministically) or returns `sink` untouched in `O(1)` when filtered out.
+/// Emits a structured record into `sink` (advancing `next_seq`/`clock_ns`, dropping oldest at
+/// `max_records`) or returns `sink` untouched in `O(1)` when `level` is below `min_level`.
 log_emit(
     sink: LogSink,
     level: LogLevel,

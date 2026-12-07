@@ -1,6 +1,5 @@
-// Pure-Zed cost-driven 4-plan VFS materialization policy, shared
-// `NestedInflationAllowance`, and Perceus FD/spill telemetry tracker
-// (`libzed::vfs::policy`). PortCaps = [] — zero ambient capabilities.
+// Cost-driven 4-plan VFS materialization policy, shared `VfsAllowance` anti-bomb budget,
+// and Perceus FD/spill telemetry tracker (`libzed::vfs::policy`, `PortCaps = []`). Pure.
 
 VFS_RATIO_CHECK_MIN_UNCOMPRESSED() -> int = 4096;
 
@@ -14,6 +13,7 @@ VFS_HINT_REPEATED() -> int = 1;
 VFS_HINT_RANDOM() -> int = 2;
 VFS_HINT_NESTED() -> int = 3;
 
+/// Thresholds and temp-dir capability flag governing `vfs_decide_materialization`.
 struct VfsCachePolicy {
     mem_cache_threshold: int,
     max_mem_cache_bytes: int,
@@ -29,7 +29,8 @@ vfs_cache_policy_default() -> VfsCachePolicy =
         has_temp_dir_cap: false,
     );
 
-// Exact 4-plan decision logic matching `zed-rt::vfs::VfsCachePolicy::decide_materialization`.
+/// 4-plan materialization decision: Stored -> ZeroCopy; single-pass -> StreamDirect;
+/// repeated/random/nested -> MemCache (`<= threshold`) or TempSpill (requires `has_temp_dir_cap`).
 vfs_decide_materialization(
     policy: VfsCachePolicy,
     is_stored: bool,
@@ -56,6 +57,7 @@ vfs_decide_materialization(
         }
     };
 
+/// Shared anti-zip-bomb caps (total inflated bytes, ratio, nesting depth, open FDs, entry count).
 struct VfsBudgetConfig {
     max_total_inflated_bytes: int,
     max_compression_ratio: int,
@@ -73,6 +75,7 @@ vfs_budget_default() -> VfsBudgetConfig =
         max_entries_per_container: 100000,
     );
 
+/// Cumulative nesting depth and inflated-byte counter enforced across nested archive chains.
 struct VfsAllowance {
     cfg: VfsBudgetConfig,
     depth: int,
@@ -89,6 +92,7 @@ vfs_allowance_enter_nested(a: VfsAllowance) -> VfsAllowance | #limitExceeded =
         a with { depth = a.depth + 1 }
     };
 
+/// Checks compression ratio (`uncompressed <= max(1, compressed) * max_ratio`) above 4096 B.
 vfs_allowance_check_ratio(a: VfsAllowance, uncompressed: int, compressed: int) -> bool | #limitExceeded =
     if uncompressed <= VFS_RATIO_CHECK_MIN_UNCOMPRESSED() {
         true
@@ -120,6 +124,7 @@ vfs_allowance_reserve(
         }
     };
 
+/// Live and cumulative FD, spill-file, zero-copy, and cache telemetry counters.
 struct VfsTracker {
     open_fds: int,
     peak_open_fds: int,
@@ -147,6 +152,7 @@ vfs_tracker_new() -> VfsTracker =
         cache_misses: 0, cache_evictions: 0,
     );
 
+/// Returns `true` iff every opened FD and spill file has been deterministically closed/unlinked.
 vfs_tracker_is_clean(t: VfsTracker) -> bool =
     t.open_fds == 0
         && t.live_spill_files == 0

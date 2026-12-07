@@ -1,6 +1,6 @@
-// Zero-copy `VfsSlice` `.zip` container parser (ZIP64 + Stored + Deflate)
-// and shared `VfsMount` O(1) hash index (`libzed::vfs::zip_view`).
-// PortCaps = [] — zero ambient capabilities.
+// Zero-copy `VfsSlice` `.zip` container parser (ZIP64 + Stored + Deflate) and shared
+// `VfsMount` `O(1)` open-addressed path index (`libzed::vfs::zip_view`, `PortCaps = []`).
+// Pure, zero ambient capabilities; validates both Central Directory and Local File Headers.
 
 import src.codec.crc.{
     codec_bytes_eq,
@@ -27,6 +27,7 @@ VFS_FMT_GZIP() -> int = 4;
 VFS_FMT_BZIP2() -> int = 5;
 VFS_FMT_XZ() -> int = 6;
 
+/// Normalized entry descriptor shared across ZIP, TAR, and RAR5 `VfsMount` tables.
 struct VfsEntryRec {
     path: [int],
     path_hash: int,
@@ -41,6 +42,7 @@ struct VfsEntryRec {
     uncomp_size: int,
 }
 
+/// Mounted container index pairing backing `VfsSlice`, flat entries, and `O(1)` hash buckets.
 struct VfsMount {
     format: int,
     backing: VfsSlice,
@@ -76,7 +78,7 @@ local vfs_probe_mount_rec(
         }
     };
 
-// Build O(1) open-addressed index over `entries`, rejecting duplicate paths.
+/// Builds an `O(1)` open-addressed path index over `entries`, rejecting duplicate normalized paths.
 vfs_build_mount(format: int, backing: VfsSlice, entries: [VfsEntryRec]) -> VfsMount | #duplicatePath = {
     local cap = loop {
         initial c = 16;
@@ -104,6 +106,7 @@ vfs_build_mount(format: int, backing: VfsSlice, entries: [VfsEntryRec]) -> VfsMo
     if st.dup { #duplicatePath } else { VfsMount(format: format, backing: backing, entries: entries, buckets: st.b, mask: mask) }
 };
 
+/// Strictly `O(1)` zero-alloc path lookup on `m`; returns entry index or `-1` if absent.
 vfs_mount_lookup(m: VfsMount, norm_path: [int]) -> int = {
     local h = vfs_path_hash(norm_path);
     vfs_probe_mount_rec(m.buckets, m.mask, m.entries, bitAnd(h, m.mask), h, norm_path, 0)
@@ -291,6 +294,7 @@ local vz_parse_entry(
         }
     };
 
+/// Mounts a PKZIP `VfsSlice` (ZIP64, Stored 0, DEFLATE 8), cross-checking LFH vs CD headers.
 vfs_mount_zip(
     s: VfsSlice, max_entries: int,
 ) -> VfsMount | #badZip | #encryptedArchive | #unsupportedMethod | #unsafeArchivePath | #corruptChecksum | #limitExceeded = {

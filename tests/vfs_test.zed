@@ -1,5 +1,5 @@
-// Pure-Zed verification suite covering all 8 `src.vfs*` modules
-// (`PortCaps = []`, zero compiler/I/O dependencies) + JIT parity bridges.
+// Verification suite covering all 9 `src.vfs.*` modules (`PortCaps = []`, zero compiler/I/O
+// deps) plus JIT parity bridge entrypoints for Rust differential checks.
 
 import src.codec.archive.{ARCH_TAR_BZ2, ARCH_TAR_GZ, ARCH_TAR_XZ, archive_pack};
 import src.codec.archive_base.{ArchiveEntry};
@@ -325,7 +325,7 @@ test_vfs_perceus_resource() -> bool = {
     // Duplicate `close_once` is idempotent no-op.
     local dup = res_close_once(b2, a2[1]);
     local idemp_ok = !dup[1] && dup[0].noop_close_count == 1 && res_idemp_close_noop_o1(dup[0], a2[1]) == 1;
-    // Release parent handles (`a0`, `a1`), then release leaf `a2` -> iterative reverse DAG teardown `[2, 1, 0]`.
+    // Release parent handles (`a0`, `a1`), then leaf `a2` -> iterative reverse DAG close `[2, 1, 0]`.
     local r0 = res_release(res_release(dup[0], a0[1]), a1[1]);
     local r1 = res_release(r0, a2[1]);
     local ord_ok = r1.close_order.len == 3
@@ -370,6 +370,7 @@ test_vfs_idemp_policies() -> bool = {
     ref_r && ok_r && exp_r && ref_h && dl_h && sec_h && pri_h && res_policy_allows_retry_o1(with_k) == 1
 };
 
+/// Runs all 8 VFS & `PerceusResource` test groups and returns bitmask `255` (`0xff`) when all pass.
 test_all_vfs_integrated() -> int =
     (if test_vfs_slice_and_paths() { 1 } else { 0 })
         + (if test_vfs_policy_and_allowance() { 2 } else { 0 })

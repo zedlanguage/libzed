@@ -1,10 +1,6 @@
-// Pure-Zed RFC 1951 DEFLATE encoder and decoder (`libzed::codec::deflate`).
-// PortCaps = [] — zero ambient capabilities, zero compiler dependencies.
-//
-// Decoder supports all 3 RFC 1951 block types (stored, fixed Huffman, dynamic
-// Huffman + LZ77) with fail-closed output size bounds.
-// Encoder performs O(N) hash-chain LZ77 + fixed Huffman compression (selecting
-// stored blocks whenever shorter for incompressible payloads).
+// Pure-Zed RFC 1951 DEFLATE encoder and decoder (`libzed::codec::deflate`, `PortCaps = []`).
+// Decodes all 3 block types (stored, fixed/dynamic Huffman + LZ77) with output caps;
+// encodes via `O(N)` 3-byte hash-chain LZ77 + fixed Huffman (falling back to stored if shorter).
 
 import src.codec.crc.{
     codec_append_slice,
@@ -35,6 +31,7 @@ import src.codec.deflate_huff.{
     def_read_dynamic_huffs,
 };
 
+/// Decompressed payload plus byte-aligned stream offset immediately after the final block.
 struct DeflateOut {
     bytes: [int],
     next_pos: int,
@@ -131,7 +128,7 @@ local def_inflate_stored(
     }
 };
 
-// Public RFC 1951 DEFLATE decompressor with fail-closed output size bound.
+/// Inflates an RFC 1951 DEFLATE stream from `start_pos` up to `max_out` (`#badDeflate` / `#limitExceeded`).
 def_inflate(
     data: [int],
     start_pos: int,
@@ -221,7 +218,7 @@ local def_compress_stored(data: [int]) -> [int] =
         }.out
     };
 
-// O(N) hash-chain LZ77 + fixed Huffman DEFLATE encoder (selects stored when shorter).
+/// `O(N)` hash-chain LZ77 + fixed-Huffman DEFLATE encoder (emits stored blocks when shorter).
 def_compress(data: [int]) -> [int] =
     if data.len == 0 {
         [3, 0]

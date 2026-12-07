@@ -1,6 +1,6 @@
 // Pure-Zed RAR4 (`Rar!\x1a\x07\x00`) & RAR5 (`Rar!\x1a\x07\x01\x00`) container parser,
-// Stored + LZSS/Huffman extractor, and canonical RAR5 stored builder (`libzed::codec::rar`).
-// PortCaps = [] — zero ambient capabilities.
+// Stored + Method 1..5 LZSS/Huffman extractor, and canonical RAR5 builders
+// (`libzed::codec::rar`, `PortCaps = []`). Pure, zero ambient capabilities.
 
 import src.codec.archive_base.{
     ArchiveEntry,
@@ -66,7 +66,7 @@ local rar_push_vint(buf: [int], v: int) -> [int] =
         }.out
     };
 
-// Canonical RAR5 LZSS/Huffman compressed archive builder (Method 1) for differential verification.
+/// Builds a canonical RAR5 archive using Method 1 LZSS/Huffman (`#unsafeArchivePath` / `#limitExceeded`).
 rar5_pack_lzss(entries: [ArchiveEntry]) -> [int] | #unsafeArchivePath | #limitExceeded = {
     local sig = [82, 97, 114, 33, 26, 7, 1, 0];
     local main_blk = rar5_frame_block([1, 0, 0]);
@@ -431,7 +431,7 @@ local rar5_unpack(
     else { st.entries }
 };
 
-// Public RAR4 / RAR5 container unpacker.
+/// Auto-detects RAR4/RAR5 magic and unpacks under `limits`; rejects encrypted/solid/split volumes.
 rar_unpack(
     data: [int],
     limits: ArchiveLimits,
@@ -449,7 +449,7 @@ local rar5_frame_block(body: [int]) -> [int] = {
     codec_append(codec_push_u32_le(codec_empty(), crc32_ieee(sized)), sized)
 };
 
-// Canonical RAR5 Stored (method 0) container builder with exact CRC-32 headers & payloads.
+/// Canonical RAR5 Stored (method 0) container builder with IEEE CRC-32 headers & payloads.
 rar5_pack_stored(entries: [ArchiveEntry]) -> [int] | #unsafeArchivePath = {
     local sig = [82, 97, 114, 33, 26, 7, 1, 0];
     // Main header: type=1, flags=0, archive_flags=0.
@@ -463,7 +463,7 @@ rar5_pack_stored(entries: [ArchiveEntry]) -> [int] | #unsafeArchivePath = {
         } else {
             local body = if e.is_dir { codec_empty() } else { e.data };
             local fflags = if e.is_dir { 1 } else { 4 };
-            // type=2, hflags=2 (data area present), data_size, fflags, unp_size, attr=0, crc32, comp_info=0, host_os=1, name_len, name.
+            // RAR5 file block: type=2, hflags=2, data_sz, fflags, unp_sz, attr=0, crc32, comp=0, os=1, name.
             local h0 = rar_push_vint(rar_push_vint(rar_push_vint([2, 2], body.len), fflags), body.len);
             local h1 = if e.is_dir { h0.push(0) } else { codec_push_u32_le(h0.push(0), crc32_ieee(body)) };
             local h2 = codec_append(rar_push_vint(h1.push(0).push(1), e.path.len), e.path);

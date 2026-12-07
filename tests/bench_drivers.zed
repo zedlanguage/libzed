@@ -1,6 +1,6 @@
-// Benchmark drivers exercising core `libzed` bootstrap modules (`brand`, `ds`,
-// `graph`, `diag`, `hash`, `text`, `parallel`) directly at scale `n` for pinned
-// hardware-PMU `1x -> 8x` scaling verification.
+// Hardware-PMU `1x -> 8x` scaling benchmark drivers for core `libzed` modules (`brand`,
+// `ds`, `graph`, `diag`, `hash`, `text`, `parallel`; `PortCaps = []`). All `O(1)` and
+// `O(log N)` fixtures are constructed strictly outside timed measurement closures.
 
 import src.core.brand.{file_idx, line_raw};
 import src.text.diag.{DiagBag, DiagDoc, RepairOption, TextEdit, build_fix_plan, diag_bag_new, diag_bag_push};
@@ -162,7 +162,7 @@ bench_build_lines_fixture(n: int) -> LineIndex = {
     line_index_build(buf)
 };
 
-// O(log N) zero-allocation tail-recursive binary-search line lookup via `libzed::text::line_index_line_at`.
+// O(log N) zero-alloc tail-recursive binary-search lookup via `src.text.text.line_index_line_at`.
 local bench_query_line_step(idx: LineIndex, n: int, rep: int, acc: int) -> int =
     if rep >= 512 {
         acc

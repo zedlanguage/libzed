@@ -1,5 +1,5 @@
-// Comprehensive Phase 2 (`R8-00/libzed-text-diag`) verification suite covering
-// `src.text.text`, `src.codec.base`, `src.core.intern`, `src.text.diag`, and `src.sys.cli`.
+// Verification suite covering `src.text.{text,diag}`, `src.codec.base`, `src.core.intern`,
+// and `src.sys.cli` (`PortCaps = []`): UTF-8, spans, SymSpell, codecs, fix plans, CLI parsing.
 
 import src.core.brand.{byte_off, byte_off_raw, file_idx, file_raw, sym_idx, sym_raw};
 import src.sys.cli.{
@@ -299,7 +299,7 @@ test_codec_roundtrips_and_errors() -> bool = {
         )
     );
 
-    // Lossless RFC 8259 Unicode scalar escaping (BMP non-ASCII, astral surrogate pair, lone surrogates & invalid).
+    // Lossless RFC 8259 scalar escaping (BMP non-ASCII, astral surrogate pair, invalid -> `\ufffd`).
     local j_unicode_ok = json_escape_u8([233, 128512, 55296, 57343, -1]) == "\\u00e9\\ud83d\\ude00\\ufffd\\ufffd\\ufffd";
 
     round_ok

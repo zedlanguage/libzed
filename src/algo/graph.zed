@@ -1,17 +1,12 @@
-// Flat CSR directed graphs and strictly iterative graph algorithms (`libzed::graph`).
-//
-// Provides:
-// - `DiGraph`: flat Compressed Sparse Row (`O(V + E)` build & transpose)
-// - `topo_sort`: deterministic Kahn topological sort via binary min-heap (`O((V + E) log V)`)
-// - `tarjan_scc`: strictly iterative `O(V + E)` Tarjan SCC (reverse topological order)
-// - `bourdoncle_wto`: iterative Bourdoncle Weak Topological Ordering (WTO)
-// - `compute_dominators`: iterative immediate dominators (`idom`) & dominance frontiers
-// - `shortest_cycle`: canonical BFS shortest cycle extraction for diagnostics
+// Flat CSR directed graphs and strictly iterative graph algorithms (`libzed::algo::graph`,
+// `PortCaps = []`): `DiGraph` build/transpose (`O(V + E)`), Kahn min-heap `topo_sort`,
+// iterative Tarjan SCC, Bourdoncle WTO, Cooper-Harvey-Kennedy dominators, and BFS cycle finder.
 
 import src.core.ds.{fill_bools, fill_ints};
 
 // --- Flat Compressed Sparse Row Directed Graph ---
 
+/// Compressed Sparse Row directed graph (`offsets[u]..offsets[u+1]` slices `targets`).
 struct DiGraph {
     local _tag: #diGraph = #diGraph,
     node_count: int,
@@ -678,6 +673,7 @@ bourdoncle_wto(g: DiGraph, entry: int) -> [WtoElem] = {
 
 // --- Iterative Immediate Dominators & Dominance Frontiers ---
 
+/// Immediate dominators (`idom[u] = -1` if unreachable) and CSR dominance frontiers from `entry`.
 struct DomResult {
     entry: int,
     idom: [int],
@@ -863,6 +859,7 @@ dom_frontier(dom: DomResult, v: int) -> [int] =
 
 // --- Canonical Shortest Directed Cycle Extraction (`O(V + E)` BFS) ---
 
+/// Returns `[]` if acyclic, else the shortest directed cycle starting at the smallest cyclic vertex.
 shortest_cycle(g: DiGraph) -> [int] = {
     local scc = tarjan_scc(g);
     local n = g.node_count;

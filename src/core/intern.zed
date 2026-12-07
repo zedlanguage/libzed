@@ -1,8 +1,6 @@
-// Contiguous arena string interner, dense symbol collections, O(L) Mersenne-prime
-// rolling prefix hashes, and SymSpell single-edit spelling index (`libzed::intern`).
-//
-// Zero global state; deterministic `SymIdx` assignment and lexicographic
-// tie-breaking across all typo suggestions.
+// Contiguous arena string interner, dense symbol maps/sets, `O(L)` Mersenne-prime
+// rolling prefix hashes, and SymSpell single-edit spelling index (`libzed::core::intern`,
+// `PortCaps = []`). Pure, deterministic `SymIdx` assignment and lexicographic tie-breaking.
 
 import src.core.brand.{SymIdx, sym_idx, sym_raw};
 import src.core.ds.{
@@ -24,6 +22,7 @@ import src.core.ds.{
 
 // --- Contiguous Arena String Interner (`O(1)` amortized intern/resolve) ---
 
+/// Bijective string-to-`SymIdx` arena backed by contiguous storage and a hash map.
 struct StringInterner {
     local _tag: #stringInterner = #stringInterner,
     strings: [Utf8String],
@@ -39,6 +38,7 @@ interner_lookup(it: StringInterner, s: Utf8String) -> SymIdx | #notFound =
         raw -> sym_idx(raw),
     };
 
+/// Interns `s`, returning its existing `SymIdx` or appending a fresh sequential ID.
 interner_intern(it: StringInterner, s: Utf8String) -> (StringInterner, SymIdx) =
     match it.lookup.get(s) {
         #notFound -> {
@@ -117,6 +117,7 @@ local m61_sub(a: int, b: int) -> int = {
     if d < 0 { d + mod61() } else { d }
 };
 
+/// Polynomial prefix hashes mod `2^61 - 1` (each byte biased `+1` to avoid leading-zero collisions).
 struct RollingHash {
     local _tag: #rollingHash = #rollingHash,
     prefix: [int],
@@ -165,9 +166,8 @@ rolling_delete_hash(rh: RollingHash, del_idx: int) -> int =
 
 // --- Bounded Optimal String Alignment (Damerau-Levenshtein) Distance ---
 
-// Computes exact Damerau-Levenshtein edit distance (insert, delete, substitute,
-// adjacent transposition) bounded by `max_dist` (returns `max_dist + 1` when
-// strictly greater).
+/// Computes bounded Optimal String Alignment (Damerau-Levenshtein) edit distance
+/// (insert, delete, substitute, adjacent transposition); returns `max_dist + 1` if exceeded.
 damerau_levenshtein(a: [int], b: [int], max_dist: int) -> int = {
     local la = a.len;
     local lb = b.len;
@@ -232,6 +232,7 @@ struct Suggestion {
     dist: int,
 }
 
+/// SymSpell single-delete inverted index mapping rolling hashes to candidate `SpellingEntry` IDs.
 struct SpellingIndex {
     local _tag: #spellingIndex = #spellingIndex,
     entries: [SpellingEntry],
@@ -298,10 +299,9 @@ local collect_bucket_candidates(
     },
 };
 
-// Probes exact + single-delete rolling hashes for `query_bytes` (exact single-edit
-// recall for insertions, deletions, substitutions, and adjacent transpositions via
-// delete-intersect), verifies bounded Damerau-Levenshtein distance `<= max_dist`,
-// and returns up to `limit` suggestions sorted by `(dist, sym)`.
+/// Probes exact and single-delete rolling hashes for `query_bytes` (full single-edit
+/// recall via delete-intersection), verifies Damerau-Levenshtein `<= max_dist`, and
+/// returns up to `limit` suggestions sorted by `(dist, sym)`.
 spelling_suggest(
     idx: SpellingIndex,
     query_bytes: [int],

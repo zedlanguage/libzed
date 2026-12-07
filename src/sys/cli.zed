@@ -1,8 +1,6 @@
-// Pure deterministic CLI argument, flag, option, and subcommand parser (`libzed::cli`).
-//
-// Zero ambient `env::args` reads; takes an explicit `argv` array and `CommandSpec`,
-// resolves `--long`, `-s`, `--` end-of-flags, repeated flags, and produces
-// deterministic typo suggestions via `src.intern.SpellingIndex` over byte tokens.
+// Pure deterministic CLI argument, flag, and subcommand parser (`libzed::sys::cli`, `PortCaps = []`).
+// Zero ambient `env::args` reads: parses an explicit `argv` against `CommandSpec` (`--long`,
+// `-s`, `--` terminator, repeated flags) with SymSpell typo hints via `src.core.intern`.
 
 import src.core.brand.{sym_idx, sym_raw};
 import src.core.intern.{
@@ -34,6 +32,7 @@ struct FlagSpec {
     help: Utf8String,
 }
 
+/// Declarative specification for one CLI command, its flags, and optional subcommands.
 struct CommandSpec {
     name: Utf8String,
     summary: Utf8String,
@@ -41,6 +40,7 @@ struct CommandSpec {
     subcommands: [Utf8String],
 }
 
+/// Structured parse result containing selected command, flags by kind, and positional args.
 struct ParsedCli {
     command: Utf8String,
     bool_flags: Utf8String ->? bool,
@@ -91,7 +91,7 @@ local build_subcmd_set(subs: [Utf8String]) -> Set(Utf8String) = loop {
     i' = i + 1;
 }.s;
 
-// Parses `argv` against `spec` in `O(len(argv) + len(flags))` time.
+/// Parses `argv` against `spec` in `O(|argv| + |flags|)` time, returning `ParsedCli` or `CliError`.
 parse_cli(spec: CommandSpec, argv: [Utf8String]) -> ParsedCli | CliError = {
     local flag_idx = build_flag_index(spec.flags);
     local sub_set = build_subcmd_set(spec.subcommands);
@@ -202,8 +202,7 @@ split_flag_eq_u8(tok: [int]) -> (Utf8String, Utf8String) | #noEq =
         }
     };
 
-// Expands byte-level `argv` tokens (supporting `--flag=value`) into normalized
-// `Utf8String` arguments ready for `parse_cli`, and suggests typos via SymSpell.
+/// Returns the closest known flag/command within edit distance 2 via `SpellingIndex`, or `""`.
 suggest_flag_u8(known_u8: [[int]], unknown_u8: [int]) -> Utf8String = {
     local built = loop {
         initial i = 0;

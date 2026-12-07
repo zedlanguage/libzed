@@ -1,8 +1,6 @@
-// Structured immutable diagnostics, verified closed repair menus, non-overlapping
-// fix plans, control-character sanitization, and deterministic plain / ANSI / JSON
-// renderers (`libzed::diag`).
-//
-// Zero Unicode sentinel protocols; zero global state.
+// Structured immutable diagnostics, closed repair menus, non-overlapping fix plans,
+// control/bidi sanitization, and deterministic plain / ANSI / JSON renderers
+// (`libzed::text::diag`, `PortCaps = []`). Pure, zero global state, zero Unicode sentinels.
 
 import src.core.brand.{byte_off_raw, file_idx, file_raw};
 import src.codec.base.{
@@ -33,6 +31,7 @@ import src.text.text.{
 
 // --- Core Diagnostic & Closed Repair-Menu Data Model ---
 
+/// Diagnostic severity; `#remark` never triggers `--deny-warnings` in `diag_bag_has_fatal`.
 type Severity = #error | #warning | #note | #remark;
 type RepairSafety = #machineSafe | #behaviorChanging | #apiChanging;
 
@@ -144,6 +143,7 @@ diag_bag_has_fatal(b: DiagBag, deny_warnings: bool) -> bool =
 
 // --- Control-Character & Bidi Sanitizer (Reuses Prelude `text_escape_needed`) ---
 
+/// Replaces invalid surrogates with `\u{fffd}` and escapes control/bidi scalars via `text_escape_needed`.
 sanitize_u8(bs: [int]) -> Utf8String = loop {
     initial i = 0;
     initial out = "";
@@ -265,9 +265,8 @@ local diag_radix_sort_order(keys: [int], order: [int]) -> [int] = {
     }
 };
 
-// Admits every unambiguous single-option repair whose safety tier is `<= max_safety`
-// using an exact `O(K + E)` stably radix-sorted per-file edit conflict sweep
-// (catches cross-repair, multi-file, self-overlapping, nested, and point-insertion conflicts).
+/// Admits unambiguous single-option repairs with `safety <= max_safety` via an `O(K + E)`
+/// radix-sorted per-file sweep rejecting cross-repair, self-overlapping, and point-edit clashes.
 build_fix_plan(bag: DiagBag, max_safety: RepairSafety) -> FixPlan = {
     local cap = repair_safety_rank(max_safety);
     // 1. Collect eligible single-option candidate repairs and flatten all their edits.

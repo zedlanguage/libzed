@@ -1,8 +1,6 @@
-// Domain-separated framed BLAKE3-256 cryptographic hashing, 256-bit digests,
-// exact 64-bit FNV-1a, and reproducible keyed SplitMix64 PRNG (`libzed::hash`).
-//
-// Zero global state; full multi-block and multi-chunk Merkle-tree BLAKE3-256
-// matching the official specification test vectors bit-for-bit.
+// Domain-separated framed BLAKE3-256 hashing, 256-bit digests, 64-bit FNV-1a, and
+// reproducible keyed SplitMix64 PRNG (`libzed::core::hash`, `PortCaps = []`). Pure, zero global
+// state; full multi-chunk Merkle BLAKE3 matching official specification test vectors.
 
 import src.core.ds.{fill_ints};
 
@@ -97,6 +95,7 @@ local b3_permute_msg(m: [int]) -> [int] = {
     }.out
 };
 
+// 7-round BLAKE3 compression; flags: `1=CHUNK_START`, `2=CHUNK_END`, `4=PARENT`, `8=ROOT`.
 local b3_compress(cv: [int], block_words: [int], counter: int, block_len: int, flags: int) -> [int] = {
     local iv = b3_iv();
     local st0 = [
@@ -352,6 +351,7 @@ hash_domain_context(d: HashDomain) -> Utf8String = match d {
     #tensor -> "libzed.domain.tensor.v1",
 };
 
+/// Length-framed BLAKE3 builder (`"ZEDH" v1` + domain + tags `1=bool,2=int,3=bytes,4=len,6=digest`).
 struct FramedHasher {
     local _tag: #framedHasher = #framedHasher,
     domain: HashDomain,

@@ -1,9 +1,6 @@
-// Core flat data structures, bitsets, union-find, undo logs, and stable LSD
-// radix sort (`libzed::ds`).
-//
-// All structures use contiguous flat arrays and strictly iterative loops so
-// deep workloads incur zero stack blowup and scale linearly (`O(1)` point ops,
-// `O(alpha(N))` disjoint-set union, `O(N)` radix passes).
+// Core flat data structures: arenas, dense maps, 60-bit bitsets, union-find, undo logs,
+// and stable 8-bit LSD radix sort (`libzed::core::ds`, `PortCaps = []`). Strictly iterative
+// over contiguous arrays (`O(1)` point ops, `O(alpha(N))` union-find, `O(N)` radix passes).
 
 import src.core.brand.{ArenaIdx, TxMark, arena_idx, arena_raw, tx_mark, tx_raw};
 
@@ -168,6 +165,7 @@ dense_map_remove(m: DenseIntMap, key: int) -> DenseIntMap =
 // Uses 60 bits per word so every bit mask (`1 << 0..59`) and full-word mask
 // (`2^60 - 1`) stays strictly within unboxed `i64` with zero `BigInt` allocation.
 
+// Full 60-bit word mask (`2^60 - 1`); Brian Kernighan `x & (x - 1)` loop below counts bits.
 local bs_word_mask() -> int = 1152921504606846975;
 
 local bs_word_bit(offset: int) -> int = {
@@ -435,7 +433,7 @@ undo_mark(log: UndoLog) -> TxMark = tx_mark(log.entries.len);
 undo_record(log: UndoLog, slot: int, prev_val: int) -> UndoLog =
     log with { entries = log.entries.push(UndoEntry(slot: slot, prev_val: prev_val)) };
 
-// Rolls `table` and `log` back to `mark` in strict `O(edits)` LIFO order via `O(1)` `.pop()`.
+/// Rolls `table` and `log` back to `mark` in `O(edits)` LIFO order via `O(1)` `.pop()`.
 undo_rollback(log: UndoLog, table: [int], mark: TxMark) -> (UndoLog, [int]) = {
     local target = clamp(tx_raw(mark), 0, log.entries.len);
     local st = loop {
@@ -459,6 +457,7 @@ undo_rollback(log: UndoLog, table: [int], mark: TxMark) -> (UndoLog, [int]) = {
 
 // --- Stable 8-Bit LSD Radix Sort (`O(N * passes)`, zero comparison blowup) ---
 
+// Single 8-bit radix pass at `shift_bits`: 256-bucket histogram -> prefix offsets -> stable scatter.
 local radix_pass_u8(keys: [int], vals: [int], shift_bits: int[0..]) -> ([int], [int]) = {
     local n = keys.len;
     local counts = loop {

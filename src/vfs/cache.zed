@@ -1,6 +1,5 @@
-// Pure-Zed genuine `O(log K)` binary min-heap + backward-shift hash indexed
-// LRU transient decompression cache (`libzed::vfs::cache`).
-// PortCaps = [] — zero ambient capabilities.
+// Genuine `O(log K)` binary min-heap + backward-shift open-addressed hash-indexed LRU
+// transient decompression cache (`libzed::vfs::cache`, `PortCaps = []`). Pure, zero I/O.
 
 import src.codec.crc.{
     codec_bytes_eq,
@@ -17,6 +16,8 @@ import src.vfs.slice.{
     vfs_slice_from_bytes,
 };
 
+/// Single LRU tier backed by a parallel-array min-heap (keyed by logical `ticks`) and a
+/// linear-probing hash table (`ht` stores `slot_id + 1`, `0 = empty`) with free-slot reuse.
 struct VfsLruTier {
     cap_bytes: int,
     used_bytes: int,
@@ -95,6 +96,7 @@ local vfs_ht_rehash(kh: [int], heap: [int], heap_len: int, new_cap: int) -> [int
         i' = i + 1;
     }.nh;
 
+// Backward-shift deletion from linear-probing `ht` so subsequent probes never need tombstones.
 local vfs_ht_delete(ht: [int], kh: [int], sid: int, h: int) -> [int] = {
     local mask = ht.len - 1;
     local found = loop {
@@ -226,6 +228,7 @@ vfs_lru_pop_oldest(tier: VfsLruTier) -> (VfsLruTier, VfsSlice, bool) =
         (rem[0], rem[1], true)
     };
 
+/// Looks up `(parent_id, path)` in `O(1)` and refreshes its LRU timestamp in `O(log K)`.
 vfs_lru_get_and_touch(tier: VfsLruTier, parent_id: int, path: [int], tick: int) -> (VfsLruTier, VfsSlice, bool) = {
     local cap = tier.cap_bytes; local used = tier.used_bytes; local live = tier.live_count;
     local kp = tier.key_parent; local kpa = tier.key_path; local kh = tier.key_hash;
@@ -296,7 +299,7 @@ local vfs_lru_put_slot(tier: VfsLruTier, parent_id: int, path: [int], h: int, s:
     )
 };
 
-// O(log K) LRU insert with bounded eviction; returns `(new_tier, evicted_cnt, evicted_spill_b, repl_spill_cnt, repl_spill_b)`.
+/// `O(log K)` LRU insert with bounded eviction; returns `(tier, ev_cnt, ev_spill_b, repl_cnt, repl_b)`.
 vfs_lru_insert(tier: VfsLruTier, parent_id: int, path: [int], s: VfsSlice, tick: int) -> (VfsLruTier, int, int, int, int) =
     if s.len > tier.cap_bytes {
         (tier, 0, 0, 0, 0)
@@ -325,6 +328,7 @@ vfs_lru_insert(tier: VfsLruTier, parent_id: int, path: [int], s: VfsSlice, tick:
         (vfs_lru_put_slot(ev_cur, parent_id, path, h, s, tick), ev_cnt, ev_sp, r_sp_cnt, r_sp_b)
     };
 
+/// Two-tier transient slice cache separating in-memory bytes (`mem`) from temp spill files (`spill`).
 struct VfsSliceCache {
     clock: int,
     mem: VfsLruTier,
@@ -387,7 +391,7 @@ vfs_cache_insert(
     }
 };
 
-// Evict oldest spill entries in O(log K) until incoming spill fits within `max_spill_bytes` & `max_open_fds`.
+/// Evicts oldest spill entries in `O(log K)` until `incoming_bytes` fits `max_spill_bytes`/`max_open_fds`.
 vfs_cache_evict_spill_for(
     c: VfsSliceCache, t: VfsTracker, incoming_bytes: int, max_spill_bytes: int, max_open_fds: int,
 ) -> (VfsSliceCache, VfsTracker) = {
@@ -402,7 +406,7 @@ vfs_cache_evict_spill_for(
     (VfsSliceCache(clock: ck, mem: m, spill: st.sp), st.tr)
 };
 
-// Clear both tiers deterministically, unlinking all cached spill handles cleanly.
+/// Clears both LRU tiers deterministically and accounts for every unlinked spill handle in `t`.
 vfs_cache_clear(c: VfsSliceCache, t: VfsTracker) -> (VfsSliceCache, VfsTracker) = {
     local sp_cnt = c.spill.live_count;
     local sp_bytes = c.spill.used_bytes;

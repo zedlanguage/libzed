@@ -1,14 +1,11 @@
-// Capability-safe filesystem, lexical path normalization with traversal guard,
-// deterministic in-memory `VirtualFs`, and atomic multi-file workspace staging
-// with BLAKE3 digest verification (`libzed::fs`).
-//
-// Manifest grant: `src.fs: fs`. All paths are normalized before capability
-// prefix checks and staging commits validate every precondition before mutating
-// state (zero partial-commit failure modes).
+// Capability-safe filesystem, lexical path normalization with traversal guard, in-memory
+// `VirtualFs`, and atomic BLAKE3-checked staging (`libzed::sys::fs`, `PortCaps = [fs]`).
+// Manifest grant: `src.sys.fs: fs`. Normalizes all paths prior to allowlist checks.
 
 import src.core.hash.{Digest256, blake3_u8, digest_eq};
 import src.text.text.{u8_eq, u8_split_byte};
 
+/// Failure atoms returned by normalized path checks, `VirtualFs` I/O, and atomic staging.
 type FsError =
     #pathTraversal
     | #permissionDenied
@@ -71,8 +68,8 @@ local join_u8_segments(segs: [[int]], absolute: bool) -> [int] = {
     }.out
 };
 
-// Lexically normalizes POSIX-style byte path (`/` = 47, `.` = 46), collapsing
-// duplicate slashes and `.`, popping `..`, and rejecting root escape with `#pathTraversal`.
+/// Lexically normalizes a POSIX byte path (`/`=47, `.`=46), collapsing duplicate slashes
+/// and `.`, popping `..`, and failing closed with `#pathTraversal` on root escape.
 normalize_path_u8(raw: [int]) -> [int] | #pathTraversal = {
     local absolute = raw.len > 0 && (raw[0] else #outOfBounds -> 0) == 47;
     local parts = u8_split_byte(raw, 47);
@@ -179,6 +176,7 @@ path_is_under_u8(norm_path: [int], norm_prefix: [int]) -> bool =
 
 // --- Explicit Least-Privilege Filesystem Capability Allowlist ---
 
+/// Least-privilege path prefix allowlist and read-only policy for `VirtualFs` operations.
 struct FsCap {
     local _tag: #fsCap = #fsCap,
     allowed_prefixes: [[int]],
@@ -218,6 +216,7 @@ fs_cap_can_write(cap: FsCap, norm_path: [int]) -> bool =
 
 // --- Deterministic Virtual Filesystem (Zero Ambient OS State) ---
 
+/// Deterministic in-memory filesystem keyed by normalized hex-encoded paths under `FsCap`.
 struct VirtualFs {
     local _tag: #virtualFs = #virtualFs,
     cap: FsCap,
@@ -329,8 +328,8 @@ local apply_single_stage_op(vfs: VirtualFs, op: StageOp) -> VirtualFs | FsError 
     },
 };
 
-// Applies every staged operation against a shadow copy of `vfs`; if ANY op
-// fails, returns the exact `FsError` and callers retain the untouched prior `vfs`.
+/// Applies every staged op against a shadow copy of `vfs`; returns `FsError` on any failure
+/// without mutating the caller's original `vfs`.
 stage_commit(stage: AtomicStage, vfs: VirtualFs) -> VirtualFs | FsError = {
     local st = loop {
         initial i = 0;

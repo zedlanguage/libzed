@@ -1,9 +1,6 @@
-// Pure deterministic parallel worklists, cost-guarded fork admission, balanced
-// chunk partitioning, Kahn level-synchronized DAG wave scheduling, canonical
-// balanced-tree reductions (1-core == N-core bit-identical), and explicit
-// work/memory staging budgets (`libzed::parallel`).
-//
-// Zero ambient capabilities and zero thread-order nondeterminism.
+// Pure deterministic parallel worklists, cost-guarded fork admission, chunk partitioning,
+// Kahn DAG wave scheduling, balanced-tree reductions (1-core == N-core bit-identical), and
+// work/memory budgets (`libzed::sys::parallel`, `PortCaps = []`). Zero thread nondeterminism.
 
 import src.core.ds.{fill_ints};
 import src.algo.graph.{DiGraph, digraph_node_count, digraph_out_neighbors};
@@ -56,6 +53,7 @@ partition_chunks(total_items: int, workers: int) -> [ChunkSpan] =
 
 // --- Explicit Staging Resource Budget (`W` work units & `M` memory bytes) ---
 
+/// Explicit staging work-unit and memory-byte budget enforced fail-closed by `budget_charge`.
 struct WorkBudget {
     local _tag: #workBudget = #workBudget,
     work_used: int,
@@ -92,6 +90,7 @@ budget_remaining_mem(b: WorkBudget) -> int = sat_sub(b.mem_limit, b.mem_used);
 
 // --- Deterministic Amortized-O(1) FIFO Worklist ---
 
+/// Amortized `O(1)` FIFO worklist; compacts backing slice once `head >= 64` and `2*head >= len`.
 struct WorkQueue {
     local _tag: #workQueue = #workQueue,
     items: [int],
@@ -135,9 +134,8 @@ local par_set_int(xs: [int], idx: int, val: int) -> [int] =
         xs
     };
 
-// Groups an acyclic `DiGraph` into level-synchronized waves where every task
-// in wave `k` depends exclusively on waves `< k` and each wave is canonically
-// ordered. Rejects cycles cleanly with `#cyclic`.
+/// Groups an acyclic `DiGraph` into level-synchronized waves where wave `k` depends solely
+/// on waves `< k`; rejects cycles with `#cyclic`.
 schedule_dag_waves(g: DiGraph) -> DagWaves | #cyclic = {
     local n = digraph_node_count(g);
     local indeg0 = loop {
@@ -260,8 +258,7 @@ reduce_tree_max(xs: [int]) -> int | #empty =
         fin[0] else #outOfBounds -> #empty
     };
 
-// Canonical pairwise tree sum over `[f64]`: guarantees 1-core == N-core
-// bit-identical floating-point results independent of worker scheduling.
+/// Canonical pairwise tree sum over `[f64]`, guaranteeing 1-core == N-core bit-exact sums.
 reduce_tree_f64_add(xs: [f64]) -> f64 =
     if xs.len == 0 {
         0.0

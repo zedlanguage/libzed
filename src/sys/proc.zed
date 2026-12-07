@@ -1,10 +1,6 @@
-// Capability-safe process execution specifications, hermetic environment
-// filtering (`PATH=/nonexistent` invariance), executable allowlists, exit codes,
-// and deterministic mock execution harness (`libzed::proc`).
-//
-// Manifest grant: `src.proc: proc, env`. Zero ambient `PATH` or environment
-// leakage; every spawned command carries an explicit `ProcSpec` validated
-// against a least-privilege `ProcCap`.
+// Capability-safe process execution specs, hermetic environment filtering, executable
+// allowlists, and deterministic mock runner (`libzed::sys::proc`, `PortCaps = [proc, env]`).
+// Manifest grant: `src.sys.proc: proc, env`. Zero ambient `PATH` or environment leakage.
 
 // --- Standard Process Exit Codes ---
 
@@ -19,6 +15,7 @@ struct EnvVar {
     val: Utf8String,
 }
 
+/// Allowlist + canonical override policy controlling which host env vars reach a child process.
 struct EnvFilter {
     local _tag: #envFilter = #envFilter,
     allowed_keys: Set(Utf8String),
@@ -104,6 +101,7 @@ proc_spec_new(program: Utf8String, args: [Utf8String], cwd: Utf8String) -> ProcS
         need_network: false,
     );
 
+/// Explicit least-privilege process capability (program allowlist, network flag, timeout cap).
 struct ProcCap {
     local _tag: #procCap = #procCap,
     allowed_programs: Set(Utf8String),
@@ -130,6 +128,7 @@ type ProcError =
     | #timeoutExceeded(requested_ms: int, limit_ms: int)
     | #notStubbed(program: Utf8String);
 
+/// Validates `spec` against `cap`, failing closed on disallowed program, network, or timeout.
 proc_cap_validate(cap: ProcCap, spec: ProcSpec) -> #ok | ProcError =
     if !cap.allowed_programs.contains(spec.program) {
         #programNotAllowed(program: spec.program)
@@ -151,6 +150,7 @@ struct ProcOutput {
 
 proc_output_ok(output: ProcOutput) -> bool = output.exit_code == exit_ok();
 
+/// Deterministic in-memory mock process runner enforcing `proc_cap_validate` before stub lookup.
 struct MockProcRunner {
     local _tag: #mockProcRunner = #mockProcRunner,
     stubs: Utf8String ->? ProcOutput,

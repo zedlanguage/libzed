@@ -1,6 +1,5 @@
-// Pure-Zed zero-copy `VfsSlice` byte windows, fail-closed path normalization,
-// and `!/` nested container chain splitting (`libzed::vfs::slice`).
-// PortCaps = [] — zero ambient capabilities.
+// Zero-copy `VfsSlice` byte windows, fail-closed relative path normalization, and `!/`
+// nested container chain splitting (`libzed::vfs::slice`, `PortCaps = []`). Pure, zero I/O.
 
 import src.codec.archive_base.{archive_hash_path};
 import src.codec.crc.{
@@ -15,6 +14,7 @@ SLICE_BACKING_BYTES() -> int = 0;
 SLICE_BACKING_FILE() -> int = 1;
 SLICE_BACKING_SPILL() -> int = 2;
 
+/// Zero-copy `[offset, offset + len)` byte view over a backing buffer (`0=Bytes, 1=File, 2=Spill`).
 struct VfsSlice {
     data: [int],
     offset: int,
@@ -66,7 +66,7 @@ vfs_slice_identity(s: VfsSlice) -> int =
         s.backing_kind * 131 + s.backing_id,
     );
 
-// Strictly O(1) zero-copy bounds-checked child window sharing `s.data` (0 bytes copied).
+/// Strictly `O(1)` zero-copy bounds-checked child window sharing `s.data` (`#outOfBounds` if invalid).
 vfs_slice_subslice(s: VfsSlice, rel_off: int, sub_len: int) -> VfsSlice | #outOfBounds =
     if rel_off < 0 || sub_len < 0 || rel_off > s.len || sub_len > s.len - rel_off {
         #outOfBounds
@@ -142,8 +142,8 @@ local vfs_append_seg(out: [int], raw: [int], start: int, end: int) -> [int] = {
     }.acc
 };
 
-// Fail-closed relative VFS path normalization rejecting NUL, absolute (`/` or `\`),
-// UNC (`\\`), `..`, and drive-prefix (`:`) segments; empty or `.`-only returns `[]`.
+/// Fail-closed relative VFS path normalizer rejecting NUL, leading `/` or `\`, `..`, and `:`
+/// drive prefixes; empty or `.`-only paths return `[]`.
 vfs_normalize_vfs_path(raw: [int]) -> [int] | #unsafeArchivePath =
     if raw.len == 0 {
         codec_empty()
@@ -203,8 +203,7 @@ vfs_normalize_entry_path(raw: [int]) -> [int] | #unsafeArchivePath =
         norm -> if norm.len == 0 { #unsafeArchivePath } else { norm },
     };
 
-// Split a nested `!/` container path chain (`outer.zip!/inner.tar!/hello.txt`),
-// rejecting empty chains, NUL bytes, and any empty segment.
+/// Splits a nested `!/` chain (`outer.zip!/inner.tar!/file.txt`), rejecting empty segments or NUL.
 vfs_split_chain(spec: [int]) -> [[int]] | #unsafeArchivePath =
     if spec.len == 0 {
         #unsafeArchivePath

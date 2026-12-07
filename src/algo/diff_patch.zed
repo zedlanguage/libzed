@@ -1,8 +1,6 @@
-// Alpha-invariant structural graph hashing, sorted semantic snapshot diffing,
-// topological CSR `--impact` cone computation, and hash-verified atomic
-// multi-hunk patch application (`libzed::diff_patch`, `R9-00/libzed-pushdown`).
-//
-// Zero compiler dependencies, pure (`PortCaps = []`), strictly iterative.
+// Alpha-invariant structural graph hashing, sorted semantic snapshot diffing, topological
+// CSR `--impact` cones, and hash-verified atomic multi-hunk patching (`libzed::algo::diff_patch`,
+// `PortCaps = []`). Pure, zero compiler dependencies, strictly iterative.
 
 import src.core.ds.{fill_ints};
 import src.algo.graph.{digraph_from_edges, topo_sort};
@@ -29,6 +27,7 @@ local dp_set(xs: [int], idx: int, val: int) -> [int] =
 // --- 1. Alpha-Invariant Structural Graph Digest (`O(V + E)`) ---
 // Hashes graph opcodes + positional edge topology while erasing binder name IDs.
 
+/// Positional directed graph whose structural digest ignores binder names (`op_tags`, `const_vals`).
 struct AlphaGraph {
     local _tag: #alphaGraph = #alphaGraph,
     node_count: int,
@@ -38,6 +37,7 @@ struct AlphaGraph {
     edge_dst: [int],
 }
 
+/// Hashes opcodes/constants and edge topology into a BLAKE3 `#zir` digest (`#invalidGraph` on bad bounds).
 alpha_graph_hash(g: AlphaGraph) -> Digest256 | #invalidGraph =
     if g.node_count < 0
         || g.op_tags.len != g.node_count
@@ -85,6 +85,7 @@ diff_digest_eq_o1(a: Digest256, b: Digest256) -> int =
 
 // --- 2. Sorted O(N) Semantic Snapshot Diff ---
 
+/// Summary counts and sorted IDs of added, removed, and modified entries across two snapshots.
 struct SemanticDiff {
     local _tag: #semanticDiff = #semanticDiff,
     added: int,
@@ -103,7 +104,7 @@ local is_strictly_ascending(xs: [int]) -> bool =
         i' = i + 1;
     }.ok;
 
-// Two-pointer `O(N + M)` merge over strictly sorted `(id, hash)` snapshot pairs.
+/// Two-pointer `O(N + M)` merge over ascending `(id, hash)` snapshots (`#unsortedSnapshot` if unordered).
 semantic_diff_snapshots(
     old_ids: [int],
     old_hashes: [int],
@@ -168,13 +169,14 @@ semantic_diff_snapshots(
 
 // --- 3. Topological CSR `--impact` Worklist (`O(V + E)`) ---
 
+/// Topologically ordered downstream dependency cone reachable from a set of changed nodes.
 struct ImpactReport {
     local _tag: #impactReport = #impactReport,
     affected_order: [int],
     affected_count: int,
 }
 
-// Validates acyclicity via `topo_sort` and returns minimal topologically ordered downstream cone.
+/// Validates DAG acyclicity via `topo_sort` (`#cyclic`) and returns the downstream cone in topological order.
 compute_impact_cone(
     node_count: int,
     edge_src: [int],
@@ -260,6 +262,7 @@ compute_impact_cone(
 
 // --- 4. Fail-Closed Hash-Verified Atomic Multi-Hunk Patch Apply (`O(|base| + |patch|)`) ---
 
+/// Half-open byte span `[start, end)` to replace with `replacement` bytes.
 struct PatchHunk {
     local _tag: #patchHunk = #patchHunk,
     start: int,
@@ -272,8 +275,8 @@ patch_hash_bytes(base_bytes: [int]) -> Digest256 = blake3_u8(base_bytes);
 verify_patch_base_hash(base_bytes: [int], expected_hash: Digest256) -> bool =
     digest_eq(blake3_u8(base_bytes), expected_hash);
 
-// Validates `blake3_u8(base_bytes) == expected_hash` (`#staleHash`), verifies sorted non-overlapping
-// half-open `[start, end)` hunks (`#overlapConflict` / `#outOfBounds`), and emits patched bytes atomically.
+/// Verifies `blake3_u8(base_bytes) == expected_hash` (`#staleHash`) and sorted non-overlapping
+/// `[start, end)` hunks (`#overlapConflict` / `#outOfBounds`), emitting patched bytes atomically.
 apply_patch_atomic(
     base_bytes: [int],
     expected_hash: Digest256,

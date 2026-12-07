@@ -1,7 +1,6 @@
-// Unified pure-Zed container archive facade with transparent compression wrapping
-// (`.tar`, `.tar.gz`, `.tar.bz2`, `.tar.xz`, `.zip`, `.rar` v4/v5) and fail-closed
-// anti-zip-bomb / anti-path-traversal enforcement (`libzed::codec::archive`).
-// PortCaps = [] — zero ambient capabilities.
+// Unified container archive facade with transparent compression wrapping (`.tar`, `.tar.gz`,
+// `.tar.bz2`, `.tar.xz`, `.zip`, `.rar` v4/v5) and fail-closed anti-zip-bomb / traversal
+// guards (`libzed::codec::archive`, `PortCaps = []`). Pure, zero ambient capabilities.
 
 import src.codec.archive_base.{
     ArchiveEntry,
@@ -32,7 +31,7 @@ ARCH_TAR_GZ() -> int = 5;
 ARCH_TAR_BZ2() -> int = 6;
 ARCH_TAR_XZ() -> int = 7;
 
-// Strictly O(1), zero-allocation container & compressed-tar magic sniffer.
+/// Strictly `O(1)`, zero-alloc magic-byte sniffer distinguishing ZIP, RAR4/5, compressed tar, and ustar.
 detect_archive(data: [int]) -> int =
     if data.len >= 4 && (codec_u32_le(data, 0) == 67324752 || codec_u32_le(data, 0) == 101010256) {
         ARCH_ZIP()
@@ -69,7 +68,7 @@ detect_archive(data: [int]) -> int =
         }
     };
 
-// Transparent `.tar` + compression wrapping (`gzip().then(tar())`, `bzip2().then(tar())`, `xz().then(tar())`).
+/// Wraps `.tar` in `comp_kind` (`gzip`, `bzip2`, or `xz`) for `.tar.{gz,bz2,xz}` output.
 arch_tar_wrapped_pack(
     comp_kind: int,
     entries: [ArchiveEntry],
@@ -79,6 +78,7 @@ arch_tar_wrapped_pack(
         raw_tar -> comp_encode(comp_kind, raw_tar),
     };
 
+/// Decompresses `comp_kind` under `limits` and unpacks the inner POSIX ustar stream.
 arch_tar_wrapped_unpack(
     comp_kind: int,
     data: [int],
@@ -104,7 +104,7 @@ arch_tar_wrapped_unpack(
         raw_tar -> tar_unpack(raw_tar, limits),
     };
 
-// Unified pack across all canonical container formats.
+/// Packs `entries` into the container format `kind` (`ARCH_TAR`, `ARCH_TAR_*`, `ARCH_ZIP`, `ARCH_RAR5`).
 archive_pack(
     kind: int,
     entries: [ArchiveEntry],
@@ -125,7 +125,7 @@ archive_pack(
         #unsupportedArchive
     };
 
-// Unified auto-detecting unpack across tar, tar.gz, tar.bz2, tar.xz, zip, rar4, rar5.
+/// Auto-detects container magic and unpacks under `limits`, failing closed on corruption or traversal.
 archive_unpack_auto(
     data: [int],
     limits: ArchiveLimits,

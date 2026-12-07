@@ -1,5 +1,5 @@
-// Comprehensive Phase 3 (`R8-00/libzed-io-sys`) verification suite covering
-// `src.sys.fs`, `src.sys.proc`, `src.text.log`, and `src.sys.parallel`.
+// Verification suite covering capability-safe `src.sys.{fs,proc}`, `src.text.log`, and
+// pure `src.sys.parallel`: path normalization, atomic staging, hermetic env, logs, DAG waves.
 
 import src.sys.fs.{
     fs_cap_can_read,

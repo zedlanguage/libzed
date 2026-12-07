@@ -1,9 +1,6 @@
-// Deterministic content-addressed BLAKE3 caches: flat open-addressed power-of-2
-// probe table (`O(1)` zero-alloc `ExpectZero` lookup), bounded-byte flat-array
-// LRU cache, and zero-threshold refcount-GC eviction cache
-// (`libzed::cache`, `R9-00/libzed-pushdown`).
-//
-// Zero compiler dependencies, pure (`PortCaps = []`), strictly iterative.
+// Deterministic content-addressed caches: open-addressed power-of-2 probe table (`O(1)`
+// zero-alloc lookup), bounded-byte flat-array LRU cache, and zero-threshold refcount-GC
+// cache (`libzed::sys::cache`, `PortCaps = []`). Pure, zero compiler deps, strictly iterative.
 
 import src.core.ds.{fill_ints};
 import src.core.hash.{Digest256};
@@ -35,6 +32,8 @@ cache_digest_key_hi(d: Digest256) -> int =
 // --- 1. Flat Open-Addressed Content-Addressed Cache (`O(1)` Zero-Alloc Lookup) ---
 // States: `0 = Empty`, `1 = Occupied`, `2 = Tombstone`.
 
+/// Open-addressed power-of-2 hash table keyed by 120-bit `(k_lo, k_hi)` pairs
+/// (`states`: `0=Empty`, `1=Occupied`, `2=Tombstone`; rehashes at 50% load).
 struct FlatCache {
     local _tag: #flatCache = #flatCache,
     cap: int,
@@ -98,7 +97,7 @@ local flat_cache_valid(c: FlatCache) -> bool =
         && c.keys_hi.len == c.cap
         && c.vals.len == c.cap;
 
-// Constant-time `O(1)` zero-allocation lookup (`-1` on miss or invalid table, non-negative value on hit).
+/// Constant-time `O(1)` zero-alloc lookup; returns `-1` on miss/invalid table, else value.
 flat_cache_get_o1(c: FlatCache, k_lo: int, k_hi: int) -> int =
     if !flat_cache_valid(c) {
         -1
@@ -181,7 +180,7 @@ local flat_rehash(c: FlatCache, new_cap: int) -> FlatCache = {
     }.out
 };
 
-// Amortized `O(1)` insert with automatic power-of-2 rehash / in-place tombstone compaction at 50% load.
+/// Amortized `O(1)` insert; compacts tombstones in place or doubles capacity at 50% load.
 flat_cache_insert(c: FlatCache, k_lo: int, k_hi: int, val: int) -> FlatCache =
     if !flat_cache_valid(c) {
         c
@@ -233,6 +232,7 @@ flat_cache_delete(c: FlatCache, k_lo: int, k_hi: int) -> FlatCache =
 
 // --- 2. Bounded-Byte Deterministic LRU Cache (Flat Doubly-Linked Index Arrays) ---
 
+/// Bounded-byte deterministic LRU cache backed by flat doubly-linked index arrays (`head`=MRU, `tail`=LRU).
 struct LruCache {
     local _tag: #lruCache = #lruCache,
     max_bytes: int,
@@ -329,6 +329,7 @@ lru_cache_evict_to_budget(c: LruCache) -> LruCache =
         );
     }.cur;
 
+/// Inserts `(key, val)` at MRU head and evicts LRU tail entries until `used_bytes <= max_bytes`.
 lru_cache_put(c: LruCache, key: int, val: int, byte_size: int) -> (LruCache, int) = {
     local sz = if byte_size < 1 { 1 } else { byte_size };
     local idx = c.keys.len;
@@ -349,7 +350,7 @@ lru_cache_put(c: LruCache, key: int, val: int, byte_size: int) -> (LruCache, int
     (lru_cache_evict_to_budget(linked), idx)
 };
 
-// Promotes entry `idx` to MRU head in strictly `O(1)`.
+/// Promotes live entry `idx` to MRU head in `O(1)`, returning `(cache, val)` or `#miss`.
 lru_cache_touch(c: LruCache, idx: int) -> (LruCache, int) | #miss =
     if idx < 0 || idx >= c.alive.len || c_get(c.alive, idx, 0) != 1 {
         #miss
@@ -364,6 +365,7 @@ lru_cache_touch(c: LruCache, idx: int) -> (LruCache, int) | #miss =
 
 // --- 3. Zero-Threshold Refcount-GC Deterministic Cache ---
 
+/// Explicit reference-counted entry arena reclaimed deterministically via `rc_cache_sweep_zero`.
 struct RcCache {
     local _tag: #rcCache = #rcCache,
     vals: [int],
@@ -422,7 +424,7 @@ rc_cache_release(c: RcCache, id: int) -> RcCache =
         )
     };
 
-// Deterministic `O(N)` zero-threshold sweep reclaiming every entry with `rc == 0`.
+/// Deterministic `O(N)` sweep reclaiming every alive entry whose refcount reached `0`.
 rc_cache_sweep_zero(c: RcCache) -> (RcCache, int) = {
     local run = loop {
         initial i = 0;

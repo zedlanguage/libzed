@@ -1,8 +1,6 @@
-// Bourdoncle WTO chaotic fixpoint solver, Granger reduced product
-// (`IntInterval x Congruence`), and difference-bound / UTVPI relational
-// feasibility checker (`libzed::fixpoint`, `R9-00/libzed-pushdown`).
-//
-// Zero compiler dependencies, pure (`PortCaps = []`), strictly iterative.
+// Bourdoncle WTO chaotic fixpoint solver, Granger reduced product (`IntInterval x Congruence`),
+// and difference-bound / UTVPI relational feasibility checker (`libzed::algo::fixpoint`,
+// `PortCaps = []`). Pure, zero compiler dependencies, strictly iterative.
 
 import src.core.ds.{fill_ints};
 import src.algo.graph.{
@@ -35,6 +33,7 @@ import src.math.num.{
     iv_widen,
 };
 
+/// Reduced-product abstract scalar combining an integer interval and a modular congruence.
 struct ReducedScalar {
     local _tag: #reducedScalar = #reducedScalar,
     iv: IntInterval,
@@ -50,8 +49,8 @@ scalar_from_range_mod(lo: int, hi: int, rem: int, m: int) -> ReducedScalar =
 local mod_pos(a: int, m: int) -> int =
     if m > 0 { ((a mod m) + m) mod m } else { 0 };
 
-// Granger reduced product tightening `[lo, hi]` onto exact congruent endpoints
-// `x == rem (mod m)`: detects empty intersections cleanly when `lo' > hi'`.
+/// Granger reduced product tightening `[lo, hi]` onto congruent endpoints `x == rem (mod m)`;
+/// collapses to bottom when `lo' > hi'` and sharpens `[c, c]` to `const(c)`.
 scalar_reduce_granger(iv: IntInterval, cg: Congruence) -> ReducedScalar =
     if iv_is_empty(iv) || cong_is_empty(cg) {
         scalar_bottom()
@@ -162,6 +161,7 @@ scalar_contains_o1(lo: int, hi: int, rem: int, modulus: int, x: int) -> int = {
 // (UTVPI `±x ± y <= c` embeds directly via the standard `2n`-variable doubled encoding
 // `v+ = 2*i`, `v- = 2*i + 1` where `x + y <= c` -> `v+(x) - v-(y) <= c` and `v+(y) - v-(x) <= c`).
 
+/// Weighted difference-constraint graph (`x_dst - x_src <= weight`) for DBM / 2N-node UTVPI solving.
 struct UtvpiGraph {
     local _tag: #utvpiGraph = #utvpiGraph,
     var_count: int,
@@ -233,8 +233,8 @@ local fp_set(xs: [int], idx: int, val: int) -> [int] =
         xs
     };
 
-// Bounded Bellman-Ford feasibility & potential solver (zero-initialized multi-source potentials).
-// Returns feasible potential vector `[p_0, ..., p_{n-1}]` or `#infeasible` (negative cycle) / `#fuelExhausted`.
+/// Bounded Bellman-Ford feasibility & potential solver (zero-initialized potentials).
+/// Returns feasible potentials `[p_0..p_{n-1}]`, `#infeasible` (negative cycle), or `#fuelExhausted`.
 utvpi_check_feasible(g: UtvpiGraph, max_rounds: int) -> [int] | #infeasible | #fuelExhausted =
     if max_rounds < 1 {
         #fuelExhausted
@@ -279,6 +279,7 @@ utvpi_check_feasible(g: UtvpiGraph, max_rounds: int) -> [int] | #infeasible | #f
 
 // --- Bourdoncle WTO Chaotic Fixpoint Solver over Interval Abstract Domain ---
 
+/// Per-node interval fixpoint summary (`node_unbounded_hi[u] == 1` flags `+inf` upper bound).
 struct FixpointResult {
     local _tag: #fixpointResult = #fixpointResult,
     converged: bool,
@@ -329,9 +330,8 @@ struct WtoPrepStep {
     hd: [int],
 }
 
-// Solves interval dataflow over CFG `g` from `entry` using Bourdoncle WTO component ordering
-// (`bourdoncle_wto(g, entry)`): joins predecessors, applies additive transfer `step_add[u]`,
-// and widens WTO component heads once `widen_after` iterations are reached.
+/// Solves interval dataflow over CFG `g` from `entry` in Bourdoncle WTO order: joins
+/// predecessors, adds `step_add[u]`, and widens WTO heads after `widen_after` rounds.
 wto_solve_fixpoint(
     g: DiGraph,
     entry: int,

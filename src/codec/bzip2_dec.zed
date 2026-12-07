@@ -11,6 +11,7 @@ import src.codec.crc.{
     crc32_msb,
 };
 
+/// MSB-first bit reader over `[int]` bytes (`cnt` buffered bits in low bits of `buf`).
 struct BzBitR {
     data: [int],
     pos: int,
@@ -66,6 +67,7 @@ local bz_br_u32(br: BzBitR) -> (BzBitR, int) | #badBzip2 =
 
 local bz_br_align_byte_pos(br: BzBitR) -> int = br.pos - (br.cnt div 8);
 
+// Builds a canonical Huffman table (lengths 1..=20) with Kraft-inequality validation.
 local bz_build_huff(lens: [int]) -> BzHuff | #badBzip2 = {
     local cs = loop {
         initial i = 0; initial counts = codec_zeros(21); initial max_b = 0; initial bad = false;
@@ -256,6 +258,7 @@ local bz_read_tables(br: BzBitR, n_groups: int, alpha_size: int) -> (BzBitR, [Bz
     if st.err { #badBzip2 } else { (st.cur, st.tbls) }
 };
 
+// O(N) LF-mapping inverse BWT (`tt` link table) fused with bzip2 RLE1 expansion (runs of 4 + count).
 local bz_inv_bwt_and_rle1(bwt: [int], cftab: [int], orig_ptr: int, max_out: int) -> [int] | #badBzip2 | #limitExceeded =
     if orig_ptr < 0 || orig_ptr >= bwt.len { #badBzip2 } else {
         local base = loop {
@@ -309,6 +312,7 @@ local bz_flush_rle2(bwt: [int], cftab: [int], ch: int, run_len: int, lim: int) -
         (nb, codec_set_i(cftab, ch, (cftab[ch] else #outOfBounds -> 0) + run_len), false)
     };
 
+// Decodes 50-symbol Huffman groups, bijective base-2 RUNA/RUNB (0/1) runs, and MTF into BWT bytes.
 local bz_decode_block_syms(
     br: BzBitR,
     seq: [int],
@@ -415,6 +419,7 @@ local bz_decode_block_body(
         },
     };
 
+// Decodes blocks (`0x314159265359`) until EOS (`0x177245385090`) and checks rolling combined CRC-32.
 local bz_decode_stream(
     data: [int],
     start: int,
@@ -462,7 +467,7 @@ local bz_decode_stream(
     (bz_br_align_byte_pos(stream.cur), stream.acc, stream.s_err)
 };
 
-// Decode one or more concatenated bzip2 streams (`BZh1..BZh9`) with fail-closed bounds.
+/// Decodes one or more concatenated bzip2 streams (`BZh1..BZh9`) under `max_out` and `max_ratio` caps.
 bz2_decode_limited(
     data: [int],
     max_out: int,

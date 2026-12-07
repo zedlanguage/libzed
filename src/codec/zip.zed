@@ -1,10 +1,6 @@
-// Pure-Zed PKZIP reader, O(1) indexed extractor, and canonical builder
-// (`libzed::codec::zip`). PortCaps = [] — zero ambient capabilities.
-//
-// Supports Stored (method 0) & DEFLATE (method 8), data descriptors (bit 3),
-// UTF-8 flags (bit 11), ZIP64 EOCD & extra fields, strict encryption & bounds
-// enforcement, anti-zip-bomb limits, anti-path-traversal, CRC-32 verification,
-// and strictly O(1) zero-allocation hash-indexed lookup.
+// Pure-Zed PKZIP reader, `O(1)` hash-indexed extractor, and canonical builder
+// (`libzed::codec::zip`, `PortCaps = []`). Supports Stored (0), DEFLATE (8), data
+// descriptors, UTF-8, ZIP64 EOCD/extra fields, CRC-32, and anti-bomb/traversal checks.
 
 import src.codec.archive_base.{
     ArchiveEntry,
@@ -31,6 +27,7 @@ import src.codec.crc.{
 };
 import src.codec.deflate.{DeflateOut, def_compress, def_inflate};
 
+/// Parsed Central Directory entry metadata (with ZIP64 fields already resolved).
 struct ZipEntryMeta {
     path: [int],
     path_hash: int,
@@ -43,6 +40,7 @@ struct ZipEntryMeta {
     is_dir: bool,
 }
 
+/// Opened ZIP archive with open-addressed power-of-2 bucket index for `O(1)` path lookup.
 struct ZipIndex {
     data: [int],
     metas: [ZipEntryMeta],
@@ -270,7 +268,7 @@ local zip_parse_cd_entry(
         }
     };
 
-// Parse ZIP Central Directory and build an O(1) indexed `ZipIndex` with fail-closed limits.
+/// Parses EOCD + Central Directory (incl. ZIP64) and builds an `O(1)` `ZipIndex` under `limits`.
 zip_open(
     data: [int],
     limits: ArchiveLimits,
@@ -337,12 +335,13 @@ local zip_probe_rec(buckets: [int], mask: int, metas: [ZipEntryMeta], slot: int,
         }
     };
 
+/// Constant-time `O(1)` zero-alloc path lookup in `zi`; returns entry index or `-1` if absent.
 zip_lookup_index(zi: ZipIndex, path: [int]) -> int = {
     local h = archive_hash_path(path);
     zip_probe_rec(zi.buckets, zi.mask, zi.metas, bitAnd(h, zi.mask), h, path, 0)
 };
 
-// Extract entry `idx` from `ZipIndex`, enforcing LFH flags, exact compressed/uncompressed bounds, and CRC-32.
+/// Extracts entry `idx` from `zi`, enforcing LFH flags, exact compressed/uncompressed bounds, and CRC-32.
 zip_extract_at(
     zi: ZipIndex,
     idx: int,
@@ -430,7 +429,7 @@ zip_unpack(
         },
     };
 
-// Strict canonical PKZIP builder (UTF-8 flag 0x0800, Stored 0 or DEFLATE 8; rejects u16/u32 overflows).
+/// Canonical PKZIP builder (UTF-8 bit 11, Stored 0 or DEFLATE 8; rejects u16/u32 overflows).
 zip_pack(entries: [ArchiveEntry], use_deflate: bool) -> [int] | #unsafeArchivePath | #limitExceeded =
     if entries.len > 65535 {
         #limitExceeded

@@ -1,5 +1,5 @@
-// RFC 1951 bit-stream I/O, canonical Huffman tables, and dynamic header decoder
-// (`libzed::codec::deflate_huff`). PortCaps = [].
+// RFC 1951 LSB-first bit-stream I/O, canonical Huffman tables, length/distance tables,
+// and dynamic Huffman header decoder (`libzed::codec::deflate_huff`, `PortCaps = []`).
 
 import src.codec.crc.{
     codec_empty,
@@ -9,6 +9,7 @@ import src.codec.crc.{
     codec_zeros,
 };
 
+/// LSB-first DEFLATE bit reader (`cnt` buffered bits in low bits of `buf`).
 struct DefBitR {
     data: [int],
     pos: int,
@@ -16,12 +17,14 @@ struct DefBitR {
     cnt: int,
 }
 
+/// LSB-first DEFLATE bit writer (`cnt` pending bits in low bits of `buf`).
 struct DefBitW {
     out: [int],
     buf: int,
     cnt: int,
 }
 
+/// Canonical Huffman table (`counts[len]` symbol counts + sorted `syms`, max 15 bits).
 struct DefHuff {
     counts: [int],
     syms: [int],
@@ -95,6 +98,7 @@ def_bw_put(bw: DefBitW, bits: int, k: int) -> DefBitW = {
 def_bw_flush(bw: DefBitW) -> [int] =
     if bw.cnt > 0 { bw.out.push(bitAnd(bw.buf, 255)) } else { bw.out };
 
+/// Reverses the low `k` bits of `code` (RFC 1951 Huffman codes are emitted MSB-first on an LSB stream).
 def_bit_rev(code: int, k: int) -> int = loop {
     initial i = 0;
     initial src = code;
@@ -121,7 +125,7 @@ def_dist_extra(k: int) -> int =
     ([0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13][k])
         else #outOfBounds -> 0;
 
-// Build RFC 1951 canonical Huffman table, rejecting oversubscribed code lengths.
+/// Builds an RFC 1951 canonical Huffman table (`1..=15` bits), rejecting oversubscribed lengths.
 def_build_huff(lens: [int]) -> DefHuff | #badDeflate = {
     local c_st = loop {
         initial i = 0;
@@ -184,6 +188,7 @@ def_build_huff(lens: [int]) -> DefHuff | #badDeflate = {
     }
 };
 
+/// Decodes one canonical Huffman symbol from LSB-first `br`, returning `(next_br, sym)` or `#badDeflate`.
 def_decode_sym(br: DefBitR, h: DefHuff) -> (DefBitR, int) | #badDeflate = {
     local st = loop {
         initial p = br.pos;
@@ -300,6 +305,7 @@ local def_decode_dyn_lens(
     }
 };
 
+/// Parses an RFC 1951 dynamic block header (`HLIT`/`HDIST`/`HCLEN` + RLE code lengths 16/17/18).
 def_read_dynamic_huffs(br: DefBitR) -> (DefBitR, DefHuff, DefHuff) | #badDeflate =
     match def_br_bits(br, 5) {
         #badDeflate -> #badDeflate,

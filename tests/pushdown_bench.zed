@@ -1,9 +1,6 @@
-// Pinned hardware-PMU `1x -> 8x` benchmark drivers exercising all 8 `R9-00`
-// push-down `libzed` packages (`incremental`, `peg`, `fixpoint`, `egraph`,
-// `tensor_ad`, `cache`, `diff_patch`, `json_rpc`).
-//
-// Every driver returns strictly `> 0` on valid execution; O(1) and early-cutoff
-// fixtures are constructed strictly outside the timed closures.
+// Hardware-PMU `1x -> 8x` scaling benchmark drivers for the 8 pure push-down modules
+// (`incremental`, `peg`, `fixpoint`, `egraph`, `tensor_ad`, `cache`, `diff_patch`,
+// `json_rpc`; `PortCaps = []`). All `O(1)` and early-cutoff fixtures are built outside timed closures.
 
 import src.sys.cache.{
     FlatCache,

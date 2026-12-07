@@ -1,8 +1,5 @@
-// Pinned hardware-PMU `1x -> 8x` scaling benchmark drivers for the pure-Zed
-// `src.vfs*` VFS & PerceusResource suite (`PortCaps = []`).
-//
-// ALL containers, slices, resource pools, and LRU caches are constructed
-// strictly outside measured closures.
+// Hardware-PMU `1x -> 8x` scaling benchmark drivers for `src.vfs.*` and `PerceusResource`
+// (`PortCaps = []`). All containers, slices, pools, and LRU caches are built outside timed closures.
 
 import src.codec.archive_base.{ArchiveEntry, archive_empty_entries};
 import src.codec.crc.{codec_empty, codec_get_u8};
@@ -75,7 +72,7 @@ bench_vfs_build_res_pool_fixture(n: int) -> ResPool = {
         initial i = 1; initial p = a0[0]; initial prev = a0[1];
         while i < cnt;
         local nxt = res_acquire_with_deps(p, res_spec_spill_file(1, 128), [prev]) else #invalidResource -> (p, prev);
-        // Drop outer handle on `prev` so only `nxt` retains `prev` -> single release cascades all `cnt` nodes!
+        // Drop outer handle on `prev` so only `nxt` retains it -> single release cascades all `cnt`.
         p' = res_release(nxt[0], prev);
         prev' = nxt[1];
         i' = i + 1;
@@ -135,7 +132,7 @@ struct LruBenchFixture {
 bench_vfs_build_lru_fixture(k: int) -> LruBenchFixture = {
     local cnt = if k < 16 { 16 } else { k };
     local probe = vfs_slice_from_bytes(mk_payload(64));
-    // Capacity `cnt * 64` so cache is exactly full at `cnt` entries -> every insert evicts 1 oldest in O(log K).
+    // Capacity `cnt * 64` keeps cache full at `cnt` entries so every insert evicts 1 oldest in O(log K).
     local st = loop {
         initial i = 0; initial c = vfs_cache_new(cnt * 64, 65536); initial t = vfs_tracker_new();
         while i < cnt;
@@ -175,7 +172,7 @@ bench_vfs_walk_and_teardown_linear(root: VfsSlice, pool: ResPool) -> int = {
 bench_vfs_build_o1_policy_fixture() -> WriteIdempPolicy =
     res_policy_idempotent();
 
-// 2. Strictly O(1), 0 -> 0 B (`ExpectZero`, `<= 1.5x`) nested zero-copy `VfsSlice` + idempotent `close()` + `idempotentWrite`.
+// 2. Strictly O(1), 0 -> 0 B (`ExpectZero`, `<= 1.5x`) nested `VfsSlice` + idempotent close + retry policy.
 bench_vfs_o1_slice_close_policy(leaf: VfsSlice, closed_pool: ResPool, pol: WriteIdempPolicy) -> int = {
     local b = vfs_slice_subslice_read_u8_o1(leaf, 1, 6, 2);
     local cl = res_is_closed_o1(closed_pool, 0);

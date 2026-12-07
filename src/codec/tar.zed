@@ -1,10 +1,6 @@
-// Pure-Zed POSIX ustar / PAX / GNU-longname / V7 tar reader and canonical builder
-// (`libzed::codec::tar`). PortCaps = [] — zero ambient capabilities.
-//
-// Liberally decodes ustar, V7, GNU longname (`L`), and PAX (`x`/`g`) archives
-// while failing closed on truncation, negative/overflow base-256 sizes, malformed
-// PAX records, dangling metadata, checksum tamper, traversal, and size limits;
-// strictly emits canonical POSIX `ustar` headers compatible with `/usr/bin/tar`.
+// Pure-Zed POSIX ustar / PAX (`x`/`g`) / GNU longname (`L`) / V7 tar reader and canonical
+// `ustar` builder (`libzed::codec::tar`, `PortCaps = []`). Fails closed on bad checksums,
+// negative/overflow base-256 sizes, dangling PAX/L metadata, traversal, and size limits.
 
 import src.codec.archive_base.{
     ArchiveEntry,
@@ -74,6 +70,7 @@ local tar_parse_octal(data: [int], start: int, len: int) -> int | #badTar =
         }
     };
 
+// Verifies tar header checksum accepting unsigned and legacy signed byte sums (bytes 148..156 as spaces).
 local tar_verify_checksum(data: [int], pos: int) -> bool =
     match tar_parse_octal(data, pos + 148, 8) {
         #badTar -> false,
@@ -278,7 +275,7 @@ local tar_step(cur: TarScan, data: [int], limits: ArchiveLimits) -> TarScan =
         }
     };
 
-// Unpack a POSIX ustar / PAX / GNU-longname / V7 tar archive with fail-closed limits & path checks.
+/// Unpacks ustar/PAX/GNU-longname/V7 tar under `limits` (`#badTar`/`#corruptChecksum`/`#unsafeArchivePath`).
 tar_unpack(
     data: [int],
     limits: ArchiveLimits,
@@ -350,7 +347,7 @@ local tar_make_header(name: [int], prefix: [int], sz: int, tflag: int) -> [int] 
     codec_set_i(h8, 155, 32)
 };
 
-// Strict canonical POSIX `ustar` archive builder (compatible with `/usr/bin/tar`).
+/// Emits a canonical POSIX `ustar` archive (adds GNU `L` longname headers for paths `> 100` bytes).
 tar_pack(entries: [ArchiveEntry]) -> [int] | #unsafeArchivePath = {
     local st = loop {
         initial i = 0; initial out = codec_empty(); initial bad = false;
