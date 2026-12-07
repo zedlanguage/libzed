@@ -1,0 +1,133 @@
+// Pure-Zed compression codec facade and composable `.then(...)` pipelines
+// (`libzed::codec::compress`). PortCaps = [] — zero ambient capabilities.
+
+import src.codec.archive_base.{archive_ratio_ok};
+import src.codec.bzip2.{bz2_decode, bz2_encode};
+import src.codec.bzip2_dec.{bz2_decode_limited};
+import src.codec.crc.{codec_get_u8};
+import src.codec.deflate.{def_compress, def_inflate};
+import src.codec.gzip.{gz_decode, gz_decode_limited, gz_encode};
+import src.codec.xz.{xz_decode, xz_decode_limited, xz_encode};
+
+COMP_NONE() -> int = 0;
+COMP_GZIP() -> int = 1;
+COMP_BZIP2() -> int = 2;
+COMP_XZ() -> int = 3;
+COMP_DEFLATE() -> int = 4;
+
+struct CodecPipeline {
+    outer: int,
+    inner: int,
+}
+
+// Strictly O(1), zero-allocation magic-byte compression sniffer.
+detect_compression(data: [int]) -> int =
+    if data.len >= 2 && codec_get_u8(data, 0) == 31 && codec_get_u8(data, 1) == 139 {
+        COMP_GZIP()
+    } else if data.len >= 4
+        && codec_get_u8(data, 0) == 66
+        && codec_get_u8(data, 1) == 90
+        && codec_get_u8(data, 2) == 104
+        && codec_get_u8(data, 3) >= 49
+        && codec_get_u8(data, 3) <= 57
+    {
+        COMP_BZIP2()
+    } else if data.len >= 6
+        && codec_get_u8(data, 0) == 253
+        && codec_get_u8(data, 1) == 55
+        && codec_get_u8(data, 2) == 122
+        && codec_get_u8(data, 3) == 88
+        && codec_get_u8(data, 4) == 90
+        && codec_get_u8(data, 5) == 0
+    {
+        COMP_XZ()
+    } else {
+        COMP_NONE()
+    };
+
+comp_encode(kind: int, data: [int]) -> [int] | #unsupportedCompression =
+    if kind == COMP_NONE() {
+        data
+    } else if kind == COMP_GZIP() {
+        gz_encode(data)
+    } else if kind == COMP_BZIP2() {
+        bz2_encode(data)
+    } else if kind == COMP_XZ() {
+        xz_encode(data)
+    } else if kind == COMP_DEFLATE() {
+        def_compress(data)
+    } else {
+        #unsupportedCompression
+    };
+
+comp_decode_limited(
+    kind: int,
+    data: [int],
+    max_out: int,
+    max_ratio: int,
+) -> [int] | #unsupportedCompression | #badGzip | #badBzip2 | #badXz | #badDeflate | #corruptChecksum | #limitExceeded =
+    if kind == COMP_NONE() {
+        if data.len > max_out { #limitExceeded } else { data }
+    } else if kind == COMP_GZIP() {
+        gz_decode_limited(data, max_out, max_ratio)
+    } else if kind == COMP_BZIP2() {
+        bz2_decode_limited(data, max_out, max_ratio)
+    } else if kind == COMP_XZ() {
+        xz_decode_limited(data, max_out, max_ratio)
+    } else if kind == COMP_DEFLATE() {
+        local rcap = if max_ratio > 0 {
+            local base = if data.len <= 0 { 1 } else { data.len };
+            local rc = base * max_ratio;
+            if rc > 256 { rc } else { 256 }
+        } else { max_out };
+        local eff_max = if max_ratio > 0 && rcap < max_out { rcap } else { max_out };
+        match def_inflate(data, 0, eff_max) {
+            #badDeflate -> #badDeflate,
+            #limitExceeded -> #limitExceeded,
+            r -> if r.next_pos != data.len {
+                #badDeflate
+            } else if !archive_ratio_ok(data.len, r.bytes.len, max_ratio) {
+                #limitExceeded
+            } else {
+                r.bytes
+            },
+        }
+    } else {
+        #unsupportedCompression
+    };
+
+comp_decode_auto(
+    data: [int],
+    max_out: int,
+    max_ratio: int,
+) -> [int] | #unsupportedCompression | #badGzip | #badBzip2 | #badXz | #badDeflate | #corruptChecksum | #limitExceeded =
+    comp_decode_limited(detect_compression(data), data, max_out, max_ratio);
+
+// Composable `.then(...)` codec pipeline (`outer.then(inner)`):
+// - encode applies `inner` then wraps with `outer`
+// - decode unwraps `outer` then decodes `inner`.
+comp_then(outer: int, inner: int) -> CodecPipeline =
+    CodecPipeline(outer: outer, inner: inner);
+
+comp_pipeline_encode(pipe: CodecPipeline, data: [int]) -> [int] | #unsupportedCompression =
+    match comp_encode(pipe.inner, data) {
+        #unsupportedCompression -> #unsupportedCompression,
+        mid -> comp_encode(pipe.outer, mid),
+    };
+
+comp_pipeline_decode(
+    pipe: CodecPipeline,
+    data: [int],
+    max_out: int,
+    max_ratio: int,
+) -> [int] | #unsupportedCompression | #badGzip | #badBzip2 | #badXz | #badDeflate | #corruptChecksum | #limitExceeded =
+    match comp_decode_limited(pipe.outer, data, max_out, max_ratio) {
+        #unsupportedCompression -> #unsupportedCompression,
+        #badGzip -> #badGzip,
+        #badBzip2 -> #badBzip2,
+        #badXz -> #badXz,
+        #badDeflate -> #badDeflate,
+        #corruptChecksum -> #corruptChecksum,
+        #limitExceeded -> #limitExceeded,
+        mid -> comp_decode_limited(pipe.inner, mid, max_out, max_ratio),
+    };

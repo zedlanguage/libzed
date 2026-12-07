@@ -1,0 +1,174 @@
+// Pure-Zed RFC 1952 gzip encoder and decoder (`libzed::codec::gzip`).
+// PortCaps = [] — zero ambient capabilities, zero compiler dependencies.
+//
+// Robustness principle:
+// - Decode liberally accepts concatenated multi-member gzip streams and all
+//   optional header fields (`FEXTRA`, `FNAME`, `FCOMMENT`, `FHCRC`), while
+//   enforcing fail-closed CRC-32, ISIZE, and anti-zip-bomb size/ratio bounds.
+// - Encode strictly emits canonical RFC 1952 streams (`mtime=0`, `XFL=0`, `OS=255`).
+
+import src.codec.crc.{
+    codec_append,
+    codec_empty,
+    codec_get_u8,
+    codec_push_u32_le,
+    codec_u16_le,
+    codec_u32_le,
+    crc32_ieee,
+    crc32_ieee_slice,
+};
+import src.codec.deflate.{DeflateOut, def_compress, def_inflate};
+
+// Skip NUL-terminated string starting at `pos`; returns next offset after NUL or -1 on EOF.
+local gz_skip_cstr(data: [int], pos: int) -> int = {
+    local st = loop {
+        initial p = pos;
+        initial found = false;
+        while p < data.len && !found;
+        if codec_get_u8(data, p) == 0 {
+            found' = true;
+            p' = p + 1;
+        } else {
+            found' = false;
+            p' = p + 1;
+        }
+    };
+    if st.found { st.p } else { -1 }
+};
+
+// Parse RFC 1952 member header starting at `start`, validating magic, flags, and optional FHCRC.
+local gz_parse_header(data: [int], start: int) -> int | #badGzip | #corruptChecksum =
+    if start + 10 > data.len {
+        #badGzip
+    } else if codec_get_u8(data, start) != 31
+        || codec_get_u8(data, start + 1) != 139
+        || codec_get_u8(data, start + 2) != 8
+    {
+        #badGzip
+    } else {
+        local flg = codec_get_u8(data, start + 3);
+        if bitAnd(flg, 224) != 0 {
+            #badGzip
+        } else {
+            local p1 = if bitAnd(flg, 4) != 0 {
+                if start + 12 > data.len {
+                    -1
+                } else {
+                    local xlen = codec_u16_le(data, start + 10);
+                    if start + 12 + xlen > data.len { -1 } else { start + 12 + xlen }
+                }
+            } else {
+                start + 10
+            };
+            local p2 = if p1 < 0 {
+                -1
+            } else if bitAnd(flg, 8) != 0 {
+                gz_skip_cstr(data, p1)
+            } else {
+                p1
+            };
+            local p3 = if p2 < 0 {
+                -1
+            } else if bitAnd(flg, 16) != 0 {
+                gz_skip_cstr(data, p2)
+            } else {
+                p2
+            };
+            if p3 < 0 {
+                #badGzip
+            } else if bitAnd(flg, 2) != 0 {
+                if p3 + 2 > data.len {
+                    #badGzip
+                } else {
+                    local want_hcrc = codec_u16_le(data, p3);
+                    local got_hcrc = bitAnd(crc32_ieee_slice(data, start, p3 - start), 65535);
+                    if want_hcrc != got_hcrc { #corruptChecksum } else { p3 + 2 }
+                }
+            } else {
+                p3
+            }
+        }
+    };
+
+// Check anti-zip-bomb expansion ratio (`out_len <= comp_len * max_ratio` when `max_ratio > 0`).
+local gz_ratio_ok(comp_len: int, out_len: int, max_ratio: int) -> bool =
+    if max_ratio <= 0 || out_len <= 256 {
+        true
+    } else {
+        local base = if comp_len <= 0 { 1 } else { comp_len };
+        out_len <= base * max_ratio
+    };
+
+// Decode one or more concatenated RFC 1952 gzip members with anti-zip-bomb limits.
+gz_decode_limited(
+    data: [int],
+    max_out: int,
+    max_ratio: int,
+) -> [int] | #badGzip | #corruptChecksum | #limitExceeded =
+    if data.len < 18 || max_out < 0 {
+        #badGzip
+    } else {
+        local ratio_cap = if max_ratio > 0 {
+            local rc = data.len * max_ratio;
+            if rc > 256 { rc } else { 256 }
+        } else { max_out };
+        local eff_max = if max_ratio > 0 && ratio_cap < max_out { ratio_cap } else { max_out };
+        local st = loop {
+            initial pos = 0;
+            initial out = codec_empty();
+            initial err = 0;
+            while pos < data.len && err == 0;
+            match gz_parse_header(data, pos) {
+                #badGzip -> { err' = 1; pos' = pos; out' = out; },
+                #corruptChecksum -> { err' = 2; pos' = pos; out' = out; },
+                body_pos -> {
+                    local rem_out = eff_max - out.len;
+                    match def_inflate(data, body_pos, rem_out) {
+                        #badDeflate -> { err' = 1; pos' = pos; out' = out; },
+                        #limitExceeded -> { err' = 3; pos' = pos; out' = out; },
+                        inf -> {
+                            local tr = inf.next_pos;
+                            if tr + 8 > data.len {
+                                err' = 1; pos' = pos; out' = out;
+                            } else {
+                                local want_crc = codec_u32_le(data, tr);
+                                local want_isize = codec_u32_le(data, tr + 4);
+                                local got_crc = crc32_ieee(inf.bytes);
+                                local got_isize = inf.bytes.len mod 4294967296;
+                                local next_out = codec_append(out, inf.bytes);
+                                if got_crc != want_crc || got_isize != want_isize {
+                                    err' = 2; pos' = pos; out' = out;
+                                } else if !gz_ratio_ok(data.len, next_out.len, max_ratio) {
+                                    err' = 3; pos' = pos; out' = out;
+                                } else {
+                                    err' = 0; pos' = tr + 8; out' = next_out;
+                                }
+                            }
+                        },
+                    }
+                },
+            }
+        };
+        if st.err == 1 {
+            #badGzip
+        } else if st.err == 2 {
+            #corruptChecksum
+        } else if st.err == 3 {
+            #limitExceeded
+        } else {
+            st.out
+        }
+    };
+
+// Default-budget RFC 1952 gzip decode (64 MiB max output, 100x max expansion ratio).
+gz_decode(data: [int]) -> [int] | #badGzip | #corruptChecksum | #limitExceeded =
+    gz_decode_limited(data, 67108864, 100);
+
+// Strict canonical RFC 1952 gzip encoder (`mtime=0`, `XFL=0`, `OS=255`).
+gz_encode(data: [int]) -> [int] = {
+    local hdr = [31, 139, 8, 0, 0, 0, 0, 0, 0, 255];
+    local body = def_compress(data);
+    local crc = crc32_ieee(data);
+    local isize = data.len mod 4294967296;
+    codec_push_u32_le(codec_push_u32_le(codec_append(hdr, body), crc), isize)
+};

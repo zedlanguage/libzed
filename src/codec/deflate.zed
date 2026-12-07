@@ -1,0 +1,271 @@
+// Pure-Zed RFC 1951 DEFLATE encoder and decoder (`libzed::codec::deflate`).
+// PortCaps = [] — zero ambient capabilities, zero compiler dependencies.
+//
+// Decoder supports all 3 RFC 1951 block types (stored, fixed Huffman, dynamic
+// Huffman + LZ77) with fail-closed output size bounds.
+// Encoder performs O(N) hash-chain LZ77 + fixed Huffman compression (selecting
+// stored blocks whenever shorter for incompressible payloads).
+
+import src.codec.crc.{
+    codec_append_slice,
+    codec_empty,
+    codec_fill,
+    codec_get_u8,
+    codec_push_u16_le,
+    codec_set_i,
+};
+import src.codec.deflate_huff.{
+    DefBitR,
+    DefBitW,
+    DefHuff,
+    def_bit_rev,
+    def_br_align,
+    def_br_bits,
+    def_br_byte_pos,
+    def_br_new,
+    def_bw_flush,
+    def_bw_put,
+    def_decode_sym,
+    def_dist_base,
+    def_dist_extra,
+    def_fixed_dist_huff,
+    def_fixed_lit_huff,
+    def_len_base,
+    def_len_extra,
+    def_read_dynamic_huffs,
+};
+
+struct DeflateOut {
+    bytes: [int],
+    next_pos: int,
+}
+
+local def_inflate_huff_block(
+    br: DefBitR,
+    out_init: [int],
+    lh: DefHuff,
+    dh: DefHuff,
+    max_out: int,
+) -> (DefBitR, [int]) | #badDeflate | #limitExceeded = {
+    local st = loop {
+        initial cur = br;
+        initial out = out_init;
+        initial done = false;
+        initial err = 0;
+        while !done && err == 0;
+        match def_decode_sym(cur, lh) {
+            #badDeflate -> { err' = 1; cur' = cur; out' = out; done' = false; },
+            sp -> {
+                local sym = sp[1];
+                if sym < 256 {
+                    if out.len >= max_out {
+                        err' = 2; cur' = sp[0]; out' = out; done' = false;
+                    } else {
+                        err' = 0; cur' = sp[0]; out' = out.push(sym); done' = false;
+                    }
+                } else if sym == 256 {
+                    err' = 0; cur' = sp[0]; out' = out; done' = true;
+                } else if sym > 285 {
+                    err' = 1; cur' = sp[0]; out' = out; done' = false;
+                } else {
+                    local lk = sym - 257;
+                    match def_br_bits(sp[0], def_len_extra(lk)) {
+                        #badDeflate -> { err' = 1; cur' = sp[0]; out' = out; done' = false; },
+                        lp -> {
+                            local mlen = def_len_base(lk) + lp[1];
+                            match def_decode_sym(lp[0], dh) {
+                                #badDeflate -> { err' = 1; cur' = lp[0]; out' = out; done' = false; },
+                                dp -> if dp[1] > 29 {
+                                    err' = 1; cur' = dp[0]; out' = out; done' = false;
+                                } else {
+                                    match def_br_bits(dp[0], def_dist_extra(dp[1])) {
+                                        #badDeflate -> { err' = 1; cur' = dp[0]; out' = out; done' = false; },
+                                        dep -> {
+                                            local dist = def_dist_base(dp[1]) + dep[1];
+                                            if dist <= 0 || dist > out.len {
+                                                err' = 1; cur' = dep[0]; out' = out; done' = false;
+                                            } else if out.len + mlen > max_out {
+                                                err' = 2; cur' = dep[0]; out' = out; done' = false;
+                                            } else {
+                                                cur' = dep[0]; err' = 0; done' = false;
+                                                out' = loop {
+                                                    initial k = 0; initial acc = out;
+                                                    while k < mlen;
+                                                    acc' = acc.push(codec_get_u8(acc, acc.len - dist));
+                                                    k' = k + 1;
+                                                }.acc;
+                                            }
+                                        },
+                                    }
+                                },
+                            }
+                        },
+                    }
+                }
+            },
+        }
+    };
+    if st.err == 1 { #badDeflate } else if st.err == 2 { #limitExceeded } else { (st.cur, st.out) }
+};
+
+local def_inflate_stored(
+    br: DefBitR,
+    out_init: [int],
+    max_out: int,
+) -> (DefBitR, [int]) | #badDeflate | #limitExceeded = {
+    local aligned = def_br_align(br);
+    local p = def_br_byte_pos(aligned);
+    if p + 4 > aligned.data.len {
+        #badDeflate
+    } else {
+        local blen = bitOr(codec_get_u8(aligned.data, p), shl(codec_get_u8(aligned.data, p + 1), 8));
+        local nlen = bitOr(codec_get_u8(aligned.data, p + 2), shl(codec_get_u8(aligned.data, p + 3), 8));
+        if bitXor(blen, nlen) != 65535 || p + 4 + blen > aligned.data.len {
+            #badDeflate
+        } else if out_init.len + blen > max_out {
+            #limitExceeded
+        } else {
+            local next_out = codec_append_slice(out_init, aligned.data, p + 4, blen);
+            (def_br_new(aligned.data, p + 4 + blen), next_out)
+        }
+    }
+};
+
+// Public RFC 1951 DEFLATE decompressor with fail-closed output size bound.
+def_inflate(
+    data: [int],
+    start_pos: int,
+    max_out: int,
+) -> DeflateOut | #badDeflate | #limitExceeded = {
+    local fix_l = def_fixed_lit_huff();
+    local fix_d = def_fixed_dist_huff();
+    local st = loop {
+        initial cur = def_br_new(data, start_pos);
+        initial out = codec_empty();
+        initial fin = false;
+        initial err = 0;
+        while !fin && err == 0;
+        match def_br_bits(cur, 3) {
+            #badDeflate -> { err' = 1; cur' = cur; out' = out; fin' = false; },
+            hdr -> {
+                local bfinal = bitAnd(hdr[1], 1) != 0;
+                local btype = shr(hdr[1], 1);
+                local blk = if btype == 0 {
+                    def_inflate_stored(hdr[0], out, max_out)
+                } else if btype == 1 {
+                    def_inflate_huff_block(hdr[0], out, fix_l, fix_d, max_out)
+                } else if btype == 2 {
+                    match def_read_dynamic_huffs(hdr[0]) {
+                        #badDeflate -> #badDeflate,
+                        dh -> def_inflate_huff_block(dh[0], out, dh[1], dh[2], max_out),
+                    }
+                } else {
+                    #badDeflate
+                };
+                match blk {
+                    #badDeflate -> { err' = 1; cur' = cur; out' = out; fin' = false; },
+                    #limitExceeded -> { err' = 2; cur' = cur; out' = out; fin' = false; },
+                    res -> { err' = 0; cur' = res[0]; out' = res[1]; fin' = bfinal; },
+                }
+            },
+        }
+    };
+    if st.err == 1 {
+        #badDeflate
+    } else if st.err == 2 {
+        #limitExceeded
+    } else {
+        DeflateOut(bytes: st.out, next_pos: def_br_byte_pos(def_br_align(st.cur)))
+    }
+};
+
+// --- RFC 1951 DEFLATE Encoder (O(N) Hash-Chain LZ77 + Fixed Huffman / Stored) ---
+
+local def_emit_lit(bw: DefBitW, sym: int) -> DefBitW =
+    if sym <= 143 {
+        def_bw_put(bw, def_bit_rev(48 + sym, 8), 8)
+    } else if sym <= 255 {
+        def_bw_put(bw, def_bit_rev(400 + (sym - 144), 9), 9)
+    } else if sym <= 279 {
+        def_bw_put(bw, def_bit_rev(sym - 256, 7), 7)
+    } else {
+        def_bw_put(bw, def_bit_rev(192 + (sym - 280), 8), 8)
+    };
+
+local def_find_len_code(mlen: int) -> int = loop {
+    initial k = 0;
+    while k < 28 && def_len_base(k + 1) <= mlen;
+    k' = k + 1;
+}.k;
+
+local def_find_dist_code(dist: int) -> int = loop {
+    initial k = 0;
+    while k < 29 && def_dist_base(k + 1) <= dist;
+    k' = k + 1;
+}.k;
+
+local def_compress_stored(data: [int]) -> [int] =
+    if data.len == 0 {
+        [1, 0, 0, 255, 255]
+    } else {
+        loop {
+            initial p = 0;
+            initial out = codec_empty();
+            while p < data.len;
+            local rem = data.len - p;
+            local chunk = if rem > 65535 { 65535 } else { rem };
+            local hdr = if p + chunk >= data.len { 1 } else { 0 };
+            local o1 = codec_push_u16_le(codec_push_u16_le(out.push(hdr), chunk), bitXor(chunk, 65535));
+            out' = codec_append_slice(o1, data, p, chunk);
+            p' = p + chunk;
+        }.out
+    };
+
+// O(N) hash-chain LZ77 + fixed Huffman DEFLATE encoder (selects stored when shorter).
+def_compress(data: [int]) -> [int] =
+    if data.len == 0 {
+        [3, 0]
+    } else {
+        local st = loop {
+            initial i = 0;
+            initial head = codec_fill(256, -1);
+            initial bw = def_bw_put(DefBitW(out: codec_empty(), buf: 0, cnt: 0), 3, 3);
+            while i < data.len;
+            if i + 3 <= data.len {
+                local b0 = codec_get_u8(data, i);
+                local b1 = codec_get_u8(data, i + 1);
+                local b2 = codec_get_u8(data, i + 2);
+                local h = bitAnd(bitXor(bitXor(shl(b0, 4), shl(b1, 2)), b2) * 31 + b0, 255);
+                local prev = head[h] else #outOfBounds -> -1;
+                local nh = codec_set_i(head, h, i);
+                local dist = i - prev;
+                if prev >= 0 && dist >= 1 && dist <= 32768 {
+                    local max_m = if data.len - i < 258 { data.len - i } else { 258 };
+                    local mlen = loop {
+                        initial k = 0;
+                        while k < max_m && codec_get_u8(data, prev + k) == codec_get_u8(data, i + k);
+                        k' = k + 1;
+                    }.k;
+                    if mlen >= 3 {
+                        local lk = def_find_len_code(mlen);
+                        local dk = def_find_dist_code(dist);
+                        local bw1 = def_emit_lit(bw, 257 + lk);
+                        local bw2 = def_bw_put(bw1, mlen - def_len_base(lk), def_len_extra(lk));
+                        local bw3 = def_bw_put(bw2, def_bit_rev(dk, 5), 5);
+                        bw' = def_bw_put(bw3, dist - def_dist_base(dk), def_dist_extra(dk));
+                        head' = nh;
+                        i' = i + mlen;
+                    } else {
+                        bw' = def_emit_lit(bw, b0); head' = nh; i' = i + 1;
+                    }
+                } else {
+                    bw' = def_emit_lit(bw, b0); head' = nh; i' = i + 1;
+                }
+            } else {
+                bw' = def_emit_lit(bw, codec_get_u8(data, i)); head' = head; i' = i + 1;
+            }
+        };
+        local huff_bytes = def_bw_flush(def_emit_lit(st.bw, 256));
+        local stored_bytes = def_compress_stored(data);
+        if stored_bytes.len < huff_bytes.len { stored_bytes } else { huff_bytes }
+    };

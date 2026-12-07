@@ -1,0 +1,493 @@
+// Pure-Zed bzip2 decoder (`libzed::codec::bzip2_dec`): MSB-first bit reader,
+// multi-table canonical Huffman, RLE2/MTF, O(N) LF-mapping inverse BWT, RLE1,
+// per-block & combined MSB CRC-32, and multi-stream support. PortCaps = [].
+
+import src.codec.crc.{
+    codec_append,
+    codec_empty,
+    codec_get_u8,
+    codec_set_i,
+    codec_zeros,
+    crc32_msb,
+};
+
+struct BzBitR {
+    data: [int],
+    pos: int,
+    buf: int,
+    cnt: int,
+}
+
+struct BzHuff {
+    counts: [int],
+    syms: [int],
+    max_bits: int,
+}
+
+bz_br_new(data: [int], start_pos: int) -> BzBitR =
+    BzBitR(data: data, pos: start_pos, buf: 0, cnt: 0);
+
+local bz_br_fill(br: BzBitR, need: int) -> BzBitR | #badBzip2 = {
+    local st = loop {
+        initial p = br.pos; initial b = br.buf; initial c = br.cnt; initial err = false;
+        while c < need && !err;
+        if p >= br.data.len {
+            err' = true; p' = p; b' = b; c' = c;
+        } else {
+            b' = bitOr(shl(b, 8), codec_get_u8(br.data, p));
+            p' = p + 1; c' = c + 8; err' = false;
+        };
+    };
+    if st.err { #badBzip2 } else { BzBitR(data: br.data, pos: st.p, buf: st.b, cnt: st.c) }
+};
+
+bz_br_bits(br: BzBitR, k: int) -> (BzBitR, int) | #badBzip2 =
+    if k <= 0 {
+        (br, 0)
+    } else {
+        match bz_br_fill(br, k) {
+            #badBzip2 -> #badBzip2,
+            r -> {
+                local rem = r.cnt - k;
+                local s = if rem < 0 { 0 } else { rem };
+                local mask = shl(1, k) - 1;
+                local val = bitAnd(shr(r.buf, s), mask);
+                local keep_mask = if s == 0 { 0 } else { shl(1, s) - 1 };
+                (BzBitR(data: r.data, pos: r.pos, buf: bitAnd(r.buf, keep_mask), cnt: rem), val)
+            },
+        }
+    };
+
+local bz_br_u32(br: BzBitR) -> (BzBitR, int) | #badBzip2 =
+    match bz_br_bits(br, 16) {
+        #badBzip2 -> #badBzip2,
+        hi -> match bz_br_bits(hi[0], 16) { #badBzip2 -> #badBzip2, lo -> (lo[0], bitOr(shl(hi[1], 16), lo[1])) },
+    };
+
+local bz_br_align_byte_pos(br: BzBitR) -> int = br.pos - (br.cnt div 8);
+
+local bz_build_huff(lens: [int]) -> BzHuff | #badBzip2 = {
+    local cs = loop {
+        initial i = 0; initial counts = codec_zeros(21); initial max_b = 0; initial bad = false;
+        while i < lens.len && !bad;
+        local l = lens[i] else #outOfBounds -> 0;
+        if l < 1 || l > 20 {
+            bad' = true; counts' = counts; max_b' = max_b;
+        } else {
+            counts' = codec_set_i(counts, l, (counts[l] else #outOfBounds -> 0) + 1);
+            max_b' = if l > max_b { l } else { max_b }; bad' = false;
+        };
+        i' = i + 1;
+    };
+    if cs.bad { #badBzip2 } else {
+        local kraft = loop {
+            initial l = 1; initial left = 1;
+            while l <= 20 && left >= 0;
+            left' = left * 2 - (cs.counts[l] else #outOfBounds -> 0); l' = l + 1;
+        }.left;
+        if kraft < 0 { #badBzip2 } else {
+            local offs = loop {
+                initial l = 1; initial cur = 0; initial arr = codec_zeros(21);
+                while l <= 20;
+                arr' = codec_set_i(arr, l, cur);
+                cur' = cur + (cs.counts[l] else #outOfBounds -> 0); l' = l + 1;
+            };
+            local syms = loop {
+                initial i = 0; initial pa = offs.arr; initial out = codec_zeros(offs.cur);
+                while i < lens.len;
+                local l = lens[i] else #outOfBounds -> 0;
+                local p = pa[l] else #outOfBounds -> 0;
+                out' = codec_set_i(out, p, i); pa' = codec_set_i(pa, l, p + 1); i' = i + 1;
+            }.out;
+            BzHuff(counts: cs.counts, syms: syms, max_bits: cs.max_b)
+        }
+    }
+};
+
+local bz_decode_sym(br: BzBitR, h: BzHuff) -> (BzBitR, int) | #badBzip2 = {
+    local st = loop {
+        initial cur = br; initial l = 1; initial code = 0;
+        initial first = 0; initial idx = 0; initial found = -1; initial err = false;
+        while l <= h.max_bits && found < 0 && !err;
+        match bz_br_bits(cur, 1) {
+            #badBzip2 -> {
+                err' = true; cur' = cur; code' = code;
+                first' = first; idx' = idx; found' = -1; l' = l + 1;
+            },
+            pr -> {
+                local nc = code * 2 + pr[1];
+                local cnt = h.counts[l] else #outOfBounds -> 0;
+                if nc - cnt < first {
+                    found' = h.syms[idx + (nc - first)] else #outOfBounds -> -1;
+                    cur' = pr[0]; code' = nc; first' = first; idx' = idx; err' = false; l' = l + 1;
+                } else {
+                    cur' = pr[0]; code' = nc; first' = (first + cnt) * 2;
+                    idx' = idx + cnt; found' = -1; err' = false; l' = l + 1;
+                }
+            },
+        }
+    };
+    if st.err || st.found < 0 { #badBzip2 } else { (st.cur, st.found) }
+};
+
+local bz_read_in_use(br: BzBitR) -> (BzBitR, [int]) | #badBzip2 =
+    match bz_br_bits(br, 16) {
+        #badBzip2 -> #badBzip2,
+        p16 -> {
+            local mask16 = p16[1];
+            local st = loop {
+                initial i = 0; initial cur = p16[0]; initial seq = codec_empty(); initial err = false;
+                while i < 16 && !err;
+                local di = 15 - i;
+                local sh = if di < 0 { 0 } else { di };
+                if bitAnd(shr(mask16, sh), 1) != 0 {
+                    match bz_br_bits(cur, 16) {
+                        #badBzip2 -> { err' = true; cur' = cur; seq' = seq; i' = i + 1; },
+                        gp -> {
+                            local gm = gp[1];
+                            seq' = loop {
+                                initial j = 0; initial acc = seq;
+                                while j < 16;
+                                local dj = 15 - j;
+                                local sj = if dj < 0 { 0 } else { dj };
+                                acc' = if bitAnd(shr(gm, sj), 1) != 0 { acc.push(i * 16 + j) } else { acc };
+                                j' = j + 1;
+                            }.acc;
+                            cur' = gp[0]; err' = false; i' = i + 1;
+                        },
+                    }
+                } else {
+                    cur' = cur; seq' = seq; err' = false; i' = i + 1;
+                }
+            };
+            if st.err || st.seq.len == 0 { #badBzip2 } else { (st.cur, st.seq) }
+        },
+    };
+
+local bz_mtf_move_front(arr: [int], idx: int) -> [int] = {
+    local val = arr[idx] else #outOfBounds -> 0;
+    loop {
+        initial k = idx; initial a = arr;
+        while k > 0;
+        a' = codec_set_i(a, k, a[k - 1] else #outOfBounds -> 0);
+        k' = k - 1;
+    }.a.set(0, val) else #outOfBounds -> arr
+};
+
+local bz_read_selectors(br: BzBitR, n_groups: int, n_sel: int) -> (BzBitR, [int]) | #badBzip2 = {
+    local init_mtf = loop {
+        initial i = 0; initial out = codec_empty();
+        while i < n_groups;
+        out' = out.push(i); i' = i + 1;
+    }.out;
+    local st = loop {
+        initial i = 0; initial cur = br; initial mtf = init_mtf;
+        initial sels = codec_empty(); initial err = false;
+        while i < n_sel && !err;
+        local u = loop {
+            initial c = cur; initial j = 0; initial done = false; initial bad = false;
+            while !done && !bad;
+            match bz_br_bits(c, 1) {
+                #badBzip2 -> { bad' = true; c' = c; j' = j; done' = false; },
+                b -> if b[1] == 1 {
+                    j' = j + 1; c' = b[0]; done' = false; bad' = j + 1 >= n_groups;
+                } else {
+                    j' = j; c' = b[0]; done' = true; bad' = false;
+                },
+            }
+        };
+        if u.bad {
+            err' = true; cur' = u.c; mtf' = mtf; sels' = sels; i' = i + 1;
+        } else {
+            local chosen = mtf[u.j] else #outOfBounds -> 0;
+            mtf' = bz_mtf_move_front(mtf, u.j);
+            sels' = sels.push(chosen);
+            cur' = u.c; err' = false; i' = i + 1;
+        }
+    };
+    if st.err { #badBzip2 } else { (st.cur, st.sels) }
+};
+
+local bz_read_one_table(br: BzBitR, alpha_size: int) -> (BzBitR, BzHuff) | #badBzip2 =
+    match bz_br_bits(br, 5) {
+        #badBzip2 -> #badBzip2,
+        p0 -> {
+            local st = loop {
+                initial i = 0; initial cur = p0[0]; initial cl = p0[1];
+                initial lens = codec_empty(); initial err = p0[1] < 1 || p0[1] > 20;
+                while i < alpha_size && !err;
+                local d = loop {
+                    initial c = cur; initial l = cl; initial done = false; initial bad = false;
+                    while !done && !bad;
+                    match bz_br_bits(c, 1) {
+                        #badBzip2 -> { bad' = true; c' = c; l' = l; done' = false; },
+                        b1 -> if b1[1] == 0 {
+                            done' = true; c' = b1[0]; l' = l; bad' = false;
+                        } else {
+                            match bz_br_bits(b1[0], 1) {
+                                #badBzip2 -> { bad' = true; c' = b1[0]; l' = l; done' = false; },
+                                b2 -> {
+                                    local nl = if b2[1] == 0 { l + 1 } else { l - 1 };
+                                    l' = nl; c' = b2[0]; done' = false; bad' = nl < 1 || nl > 20;
+                                },
+                            }
+                        },
+                    }
+                };
+                err' = d.bad; cur' = d.c; cl' = d.l;
+                lens' = if d.bad { lens } else { lens.push(d.l) }; i' = i + 1;
+            };
+            if st.err { #badBzip2 } else {
+                match bz_build_huff(st.lens) { #badBzip2 -> #badBzip2, h -> (st.cur, h) }
+            }
+        },
+    };
+
+local bz_read_tables(br: BzBitR, n_groups: int, alpha_size: int) -> (BzBitR, [BzHuff]) | #badBzip2 = {
+    local empty_h: [BzHuff] = [];
+    local st = loop {
+        initial g = 0; initial cur = br; initial tbls = empty_h; initial err = false;
+        while g < n_groups && !err;
+        match bz_read_one_table(cur, alpha_size) {
+            #badBzip2 -> { err' = true; cur' = cur; tbls' = tbls; g' = g + 1; },
+            res -> { err' = false; cur' = res[0]; tbls' = tbls.push(res[1]); g' = g + 1; },
+        }
+    };
+    if st.err { #badBzip2 } else { (st.cur, st.tbls) }
+};
+
+local bz_inv_bwt_and_rle1(bwt: [int], cftab: [int], orig_ptr: int, max_out: int) -> [int] | #badBzip2 | #limitExceeded =
+    if orig_ptr < 0 || orig_ptr >= bwt.len { #badBzip2 } else {
+        local base = loop {
+            initial c = 0; initial sum = 0; initial arr = codec_zeros(256);
+            while c < 256;
+            arr' = codec_set_i(arr, c, sum); sum' = sum + (cftab[c] else #outOfBounds -> 0); c' = c + 1;
+        }.arr;
+        local tt = loop {
+            initial i = 0; initial pos = base; initial out = codec_zeros(bwt.len);
+            while i < bwt.len;
+            local ch = codec_get_u8(bwt, i);
+            local p = pos[ch] else #outOfBounds -> 0;
+            out' = codec_set_i(out, p, i); pos' = codec_set_i(pos, ch, p + 1); i' = i + 1;
+        }.out;
+        local dec = loop {
+            initial step = 0; initial idx = orig_ptr; initial prev = -1;
+            initial run = 0; initial expect_cnt = false; initial out = codec_empty(); initial ovf = false;
+            while step < bwt.len && !ovf;
+            local nxt = tt[idx] else #outOfBounds -> 0;
+            local ch = codec_get_u8(bwt, nxt);
+            if expect_cnt {
+                if out.len + ch > max_out {
+                    ovf' = true; out' = out; prev' = prev; run' = run; expect_cnt' = false;
+                } else {
+                    out' = loop { initial k = 0; initial acc = out; while k < ch; acc' = acc.push(prev); k' = k + 1; }.acc;
+                    ovf' = false; prev' = -1; run' = 0; expect_cnt' = false;
+                }
+            } else if out.len >= max_out {
+                ovf' = true; out' = out; prev' = prev; run' = run; expect_cnt' = false;
+            } else {
+                out' = out.push(ch); ovf' = false;
+                local nr = if ch == prev { run + 1 } else { 1 };
+                run' = nr; prev' = ch; expect_cnt' = nr == 4;
+            };
+            idx' = nxt; step' = step + 1;
+        };
+        if dec.ovf { #limitExceeded } else if dec.expect_cnt { #badBzip2 } else { dec.out }
+    };
+
+local bz_flush_rle2(bwt: [int], cftab: [int], ch: int, run_len: int, lim: int) -> ([int], [int], bool) =
+    if run_len <= 0 {
+        (bwt, cftab, false)
+    } else if bwt.len + run_len > lim {
+        (bwt, cftab, true)
+    } else {
+        local nb = loop {
+            initial k = 0; initial acc = bwt;
+            while k < run_len;
+            acc' = acc.push(ch); k' = k + 1;
+        }.acc;
+        (nb, codec_set_i(cftab, ch, (cftab[ch] else #outOfBounds -> 0) + run_len), false)
+    };
+
+local bz_decode_block_syms(
+    br: BzBitR,
+    seq: [int],
+    sels: [int],
+    tbls: [BzHuff],
+    block_limit: int,
+) -> (BzBitR, [int], [int]) | #badBzip2 | #limitExceeded = {
+    local eob = seq.len + 1;
+    local init_mtf = loop {
+        initial i = 0; initial m = codec_empty();
+        while i < seq.len;
+        m' = m.push(i); i' = i + 1;
+    }.m;
+    local dflt_h = BzHuff(counts: codec_zeros(21), syms: codec_empty(), max_bits: 0);
+    local st = loop {
+        initial cur = br; initial mtf = init_mtf; initial bwt = codec_empty();
+        initial cftab = codec_zeros(256); initial grp_no = -1; initial grp_pos = 0;
+        initial run_len = 0; initial run_pow = 1; initial done = false; initial err = 0;
+        while !done && err == 0;
+        local ng_no = if grp_pos == 0 { grp_no + 1 } else { grp_no };
+        local ng_pos = if grp_pos == 0 { 49 } else { grp_pos - 1 };
+        local th = tbls[sels[ng_no] else #outOfBounds -> 0] else #outOfBounds -> dflt_h;
+        local dec = if ng_no >= sels.len { #badBzip2 } else { bz_decode_sym(cur, th) };
+        match dec {
+            #badBzip2 -> {
+                err' = 1; cur' = cur; mtf' = mtf; bwt' = bwt; cftab' = cftab;
+                grp_no' = ng_no; grp_pos' = ng_pos; run_len' = run_len; run_pow' = run_pow; done' = false;
+            },
+            sp -> {
+                local sym = sp[1];
+                if sym == 0 || sym == 1 {
+                    local add = (sym + 1) * run_pow;
+                    err' = if run_len + add > block_limit { 2 } else { 0 };
+                    cur' = sp[0]; mtf' = mtf; bwt' = bwt; cftab' = cftab;
+                    grp_no' = ng_no; grp_pos' = ng_pos;
+                    run_len' = run_len + add; run_pow' = run_pow * 2; done' = false;
+                } else {
+                    local fl = bz_flush_rle2(bwt, cftab, codec_get_u8(seq, mtf[0] else #outOfBounds -> 0), run_len, block_limit);
+                    if fl[2] || sym == eob || sym > seq.len || fl[0].len >= block_limit {
+                        err' = if fl[2] { 2 } else if sym == eob { 0 } else if sym > seq.len { 1 } else { 2 };
+                        done' = !fl[2] && sym == eob;
+                        cur' = sp[0]; mtf' = mtf; bwt' = fl[0]; cftab' = fl[1];
+                        grp_no' = ng_no; grp_pos' = ng_pos; run_len' = 0; run_pow' = 1;
+                    } else {
+                        local mi = sym - 1;
+                        local ch = codec_get_u8(seq, mtf[mi] else #outOfBounds -> 0);
+                        err' = 0; done' = false; cur' = sp[0]; mtf' = bz_mtf_move_front(mtf, mi);
+                        bwt' = fl[0].push(ch);
+                        cftab' = codec_set_i(fl[1], ch, (fl[1][ch] else #outOfBounds -> 0) + 1);
+                        grp_no' = ng_no; grp_pos' = ng_pos; run_len' = 0; run_pow' = 1;
+                    }
+                }
+            },
+        }
+    };
+    if st.err == 1 { #badBzip2 } else if st.err == 2 { #limitExceeded } else { (st.cur, st.bwt, st.cftab) }
+};
+
+local bz_decode_one_block(
+    br: BzBitR,
+    block_limit: int,
+    max_out: int,
+) -> (BzBitR, [int], int) | #badBzip2 | #corruptChecksum | #limitExceeded =
+    match bz_br_u32(br) {
+        #badBzip2 -> #badBzip2,
+        pcrc -> match bz_br_bits(pcrc[0], 1) {
+            #badBzip2 -> #badBzip2,
+            prand -> if prand[1] != 0 { #badBzip2 } else {
+                match bz_br_bits(prand[0], 24) {
+                    #badBzip2 -> #badBzip2,
+                    porig -> match bz_read_in_use(porig[0]) {
+                        #badBzip2 -> #badBzip2,
+                        pseq -> match bz_br_bits(pseq[0], 3) {
+                            #badBzip2 -> #badBzip2,
+                            png -> match bz_br_bits(png[0], 15) {
+                                #badBzip2 -> #badBzip2,
+                                pns -> if png[1] < 2 || png[1] > 6 || pns[1] < 1 { #badBzip2 } else {
+                                    bz_decode_block_body(pns[0], png[1], pns[1], pseq[1], porig[1], pcrc[1], block_limit, max_out)
+                                },
+                            },
+                        },
+                    },
+                }
+            },
+        },
+    };
+
+local bz_decode_block_body(
+    br: BzBitR, n_groups: int, n_sel: int, seq: [int], orig: int, want_crc: int, blim: int, max_out: int,
+) -> (BzBitR, [int], int) | #badBzip2 | #corruptChecksum | #limitExceeded =
+    match bz_read_selectors(br, n_groups, n_sel) {
+        #badBzip2 -> #badBzip2,
+        psel -> match bz_read_tables(psel[0], n_groups, seq.len + 2) {
+            #badBzip2 -> #badBzip2,
+            ptbl -> match bz_decode_block_syms(ptbl[0], seq, psel[1], ptbl[1], blim) {
+                #badBzip2 -> #badBzip2,
+                #limitExceeded -> #limitExceeded,
+                pdec -> match bz_inv_bwt_and_rle1(pdec[1], pdec[2], orig, max_out) {
+                    #badBzip2 -> #badBzip2,
+                    #limitExceeded -> #limitExceeded,
+                    raw -> if crc32_msb(raw) != want_crc { #corruptChecksum } else { (pdec[0], raw, want_crc) },
+                },
+            },
+        },
+    };
+
+local bz_decode_stream(
+    data: [int],
+    start: int,
+    blim: int,
+    out_in: [int],
+    max_out: int,
+    max_ratio: int,
+) -> (int, [int], int) = {
+    local stream = loop {
+        initial cur = bz_br_new(data, start); initial acc = out_in;
+        initial ccrc = 0; initial s_done = false; initial s_err = 0;
+        while !s_done && s_err == 0;
+        match bz_br_bits(cur, 24) {
+            #badBzip2 -> { s_err' = 1; cur' = cur; acc' = acc; ccrc' = ccrc; s_done' = false; },
+            mh -> match bz_br_bits(mh[0], 24) {
+                #badBzip2 -> { s_err' = 1; cur' = cur; acc' = acc; ccrc' = ccrc; s_done' = false; },
+                ml -> if mh[1] == 3227993 && ml[1] == 2511705 {
+                    match bz_decode_one_block(ml[0], blim, max_out - acc.len) {
+                        #badBzip2 -> { s_err' = 1; cur' = cur; acc' = acc; ccrc' = ccrc; s_done' = false; },
+                        #corruptChecksum -> { s_err' = 2; cur' = cur; acc' = acc; ccrc' = ccrc; s_done' = false; },
+                        #limitExceeded -> { s_err' = 3; cur' = cur; acc' = acc; ccrc' = ccrc; s_done' = false; },
+                        blk -> {
+                            local rot = bitOr(bitAnd(shl(ccrc, 1), 4294967295), shr(ccrc, 31));
+                            local nxt_acc = codec_append(acc, blk[1]);
+                            local over = max_ratio > 0 && nxt_acc.len > 256 && nxt_acc.len > data.len * max_ratio;
+                            s_err' = if over { 3 } else { 0 };
+                            cur' = blk[0]; acc' = if over { acc } else { nxt_acc };
+                            ccrc' = bitXor(rot, blk[2]); s_done' = false;
+                        },
+                    }
+                } else if mh[1] == 1536581 && ml[1] == 3690640 {
+                    match bz_br_u32(ml[0]) {
+                        #badBzip2 -> { s_err' = 1; cur' = cur; acc' = acc; ccrc' = ccrc; s_done' = false; },
+                        sc -> {
+                            s_err' = if sc[1] != ccrc { 2 } else { 0 };
+                            s_done' = sc[1] == ccrc; cur' = sc[0]; acc' = acc; ccrc' = ccrc;
+                        },
+                    }
+                } else {
+                    s_err' = 1; cur' = cur; acc' = acc; ccrc' = ccrc; s_done' = false;
+                },
+            },
+        }
+    };
+    (bz_br_align_byte_pos(stream.cur), stream.acc, stream.s_err)
+};
+
+// Decode one or more concatenated bzip2 streams (`BZh1..BZh9`) with fail-closed bounds.
+bz2_decode_limited(
+    data: [int],
+    max_out: int,
+    max_ratio: int,
+) -> [int] | #badBzip2 | #corruptChecksum | #limitExceeded =
+    if data.len < 14 || max_out < 0 {
+        #badBzip2
+    } else {
+        local ratio_cap = if max_ratio > 0 {
+            local rc = data.len * max_ratio;
+            if rc > 256 { rc } else { 256 }
+        } else { max_out };
+        local eff_max = if max_ratio > 0 && ratio_cap < max_out { ratio_cap } else { max_out };
+        local st = loop {
+            initial pos = 0; initial out = codec_empty(); initial err = 0;
+            while pos < data.len && err == 0;
+            local lvl = if pos + 4 <= data.len && codec_get_u8(data, pos) == 66
+                && codec_get_u8(data, pos + 1) == 90 && codec_get_u8(data, pos + 2) == 104
+            { codec_get_u8(data, pos + 3) - 48 } else { 0 };
+            if lvl < 1 || lvl > 9 {
+                err' = 1; pos' = pos; out' = out;
+            } else {
+                local r = bz_decode_stream(data, pos + 4, lvl * 100000, out, eff_max, max_ratio);
+                pos' = r[0]; out' = r[1]; err' = r[2];
+            }
+        };
+        if st.err == 1 { #badBzip2 } else if st.err == 2 { #corruptChecksum } else if st.err == 3 { #limitExceeded } else { st.out }
+    };

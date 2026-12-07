@@ -1,0 +1,180 @@
+// Unified pure-Zed container archive facade with transparent compression wrapping
+// (`.tar`, `.tar.gz`, `.tar.bz2`, `.tar.xz`, `.zip`, `.rar` v4/v5) and fail-closed
+// anti-zip-bomb / anti-path-traversal enforcement (`libzed::codec::archive`).
+// PortCaps = [] — zero ambient capabilities.
+
+import src.codec.archive_base.{
+    ArchiveEntry,
+    ArchiveLimits,
+    archive_empty_entries,
+    archive_limits_default,
+    archive_validate_path,
+};
+import src.codec.compress.{
+    COMP_BZIP2,
+    COMP_GZIP,
+    COMP_XZ,
+    comp_decode_limited,
+    comp_encode,
+    detect_compression,
+};
+import src.codec.crc.{codec_bytes_eq, codec_empty, codec_get_u8, codec_u32_le};
+import src.codec.rar.{rar5_pack_lzss, rar5_pack_stored, rar_unpack};
+import src.codec.tar.{tar_pack, tar_unpack};
+import src.codec.zip.{ZipIndex, zip_extract_at, zip_lookup_index, zip_open, zip_pack, zip_unpack};
+
+ARCH_UNKNOWN() -> int = 0;
+ARCH_TAR() -> int = 1;
+ARCH_ZIP() -> int = 2;
+ARCH_RAR4() -> int = 3;
+ARCH_RAR5() -> int = 4;
+ARCH_TAR_GZ() -> int = 5;
+ARCH_TAR_BZ2() -> int = 6;
+ARCH_TAR_XZ() -> int = 7;
+
+// Strictly O(1), zero-allocation container & compressed-tar magic sniffer.
+detect_archive(data: [int]) -> int =
+    if data.len >= 4 && (codec_u32_le(data, 0) == 67324752 || codec_u32_le(data, 0) == 101010256) {
+        ARCH_ZIP()
+    } else if data.len >= 8
+        && codec_get_u8(data, 0) == 82 && codec_get_u8(data, 1) == 97
+        && codec_get_u8(data, 2) == 114 && codec_get_u8(data, 3) == 33
+        && codec_get_u8(data, 4) == 26 && codec_get_u8(data, 5) == 7
+        && codec_get_u8(data, 6) == 1 && codec_get_u8(data, 7) == 0
+    {
+        ARCH_RAR5()
+    } else if data.len >= 7
+        && codec_get_u8(data, 0) == 82 && codec_get_u8(data, 1) == 97
+        && codec_get_u8(data, 2) == 114 && codec_get_u8(data, 3) == 33
+        && codec_get_u8(data, 4) == 26 && codec_get_u8(data, 5) == 7
+        && codec_get_u8(data, 6) == 0
+    {
+        ARCH_RAR4()
+    } else {
+        local comp = detect_compression(data);
+        if comp == COMP_GZIP() {
+            ARCH_TAR_GZ()
+        } else if comp == COMP_BZIP2() {
+            ARCH_TAR_BZ2()
+        } else if comp == COMP_XZ() {
+            ARCH_TAR_XZ()
+        } else if data.len >= 263
+            && codec_get_u8(data, 257) == 117 && codec_get_u8(data, 258) == 115
+            && codec_get_u8(data, 259) == 116 && codec_get_u8(data, 260) == 97
+            && codec_get_u8(data, 261) == 114
+        {
+            ARCH_TAR()
+        } else {
+            ARCH_UNKNOWN()
+        }
+    };
+
+// Transparent `.tar` + compression wrapping (`gzip().then(tar())`, `bzip2().then(tar())`, `xz().then(tar())`).
+arch_tar_wrapped_pack(
+    comp_kind: int,
+    entries: [ArchiveEntry],
+) -> [int] | #unsafeArchivePath | #unsupportedCompression =
+    match tar_pack(entries) {
+        #unsafeArchivePath -> #unsafeArchivePath,
+        raw_tar -> comp_encode(comp_kind, raw_tar),
+    };
+
+arch_tar_wrapped_unpack(
+    comp_kind: int,
+    data: [int],
+    limits: ArchiveLimits,
+) -> [ArchiveEntry]
+    | #unsupportedCompression
+    | #badGzip
+    | #badBzip2
+    | #badXz
+    | #badDeflate
+    | #badTar
+    | #corruptChecksum
+    | #unsafeArchivePath
+    | #limitExceeded =
+    match comp_decode_limited(comp_kind, data, limits.max_uncompressed_bytes, limits.max_compression_ratio) {
+        #unsupportedCompression -> #unsupportedCompression,
+        #badGzip -> #badGzip,
+        #badBzip2 -> #badBzip2,
+        #badXz -> #badXz,
+        #badDeflate -> #badDeflate,
+        #corruptChecksum -> #corruptChecksum,
+        #limitExceeded -> #limitExceeded,
+        raw_tar -> tar_unpack(raw_tar, limits),
+    };
+
+// Unified pack across all canonical container formats.
+archive_pack(
+    kind: int,
+    entries: [ArchiveEntry],
+) -> [int] | #unsafeArchivePath | #unsupportedArchive | #unsupportedCompression | #limitExceeded =
+    if kind == ARCH_TAR() {
+        tar_pack(entries)
+    } else if kind == ARCH_TAR_GZ() {
+        arch_tar_wrapped_pack(COMP_GZIP(), entries)
+    } else if kind == ARCH_TAR_BZ2() {
+        arch_tar_wrapped_pack(COMP_BZIP2(), entries)
+    } else if kind == ARCH_TAR_XZ() {
+        arch_tar_wrapped_pack(COMP_XZ(), entries)
+    } else if kind == ARCH_ZIP() {
+        zip_pack(entries, true)
+    } else if kind == ARCH_RAR5() {
+        rar5_pack_stored(entries)
+    } else {
+        #unsupportedArchive
+    };
+
+// Unified auto-detecting unpack across tar, tar.gz, tar.bz2, tar.xz, zip, rar4, rar5.
+archive_unpack_auto(
+    data: [int],
+    limits: ArchiveLimits,
+) -> [ArchiveEntry]
+    | #unsupportedArchive
+    | #unsupportedCompression
+    | #unsupportedMethod
+    | #unsupportedRarMethod
+    | #encryptedArchive
+    | #badGzip
+    | #badBzip2
+    | #badXz
+    | #badDeflate
+    | #badTar
+    | #badZip
+    | #badRar
+    | #corruptChecksum
+    | #unsafeArchivePath
+    | #limitExceeded = {
+    local kind = detect_archive(data);
+    if kind == ARCH_TAR() {
+        tar_unpack(data, limits)
+    } else if kind == ARCH_TAR_GZ() {
+        arch_tar_wrapped_unpack(COMP_GZIP(), data, limits)
+    } else if kind == ARCH_TAR_BZ2() {
+        arch_tar_wrapped_unpack(COMP_BZIP2(), data, limits)
+    } else if kind == ARCH_TAR_XZ() {
+        arch_tar_wrapped_unpack(COMP_XZ(), data, limits)
+    } else if kind == ARCH_ZIP() {
+        zip_unpack(data, limits)
+    } else if kind == ARCH_RAR4() || kind == ARCH_RAR5() {
+        rar_unpack(data, limits)
+    } else {
+        #unsupportedArchive
+    }
+};
+
+// Find an entry's payload bytes by exact path inside an unpacked entry list.
+archive_find_entry(entries: [ArchiveEntry], target_path: [int]) -> [int] | #notFound = {
+    local st = loop {
+        initial i = 0; initial found = -1;
+        while i < entries.len && found < 0;
+        local e = entries[i] else #outOfBounds -> ArchiveEntry(path: codec_empty(), data: codec_empty(), is_dir: false);
+        found' = if codec_bytes_eq(e.path, target_path) { i } else { -1 };
+        i' = i + 1;
+    };
+    if st.found < 0 {
+        #notFound
+    } else {
+        (entries[st.found] else #outOfBounds -> ArchiveEntry(path: codec_empty(), data: codec_empty(), is_dir: false)).data
+    }
+};

@@ -1,0 +1,272 @@
+// Pure-Zed checksum primitives and binary byte helpers (`libzed::codec::crc`).
+// PortCaps = [] — zero ambient capabilities, zero compiler dependencies.
+//
+// Provides:
+// - Exact CRC-32 IEEE 802.3 (LSB-first, poly 0xEDB88320: gzip, zip, xz, rar)
+// - Exact CRC-32 MSB-first (poly 0x04C11DB7: bzip2 block & combined CRC)
+// - Exact CRC-64-ECMA-182 (LSB-first, poly 0xC96C5795D7870F42: xz default check)
+//   using unboxed (hi32, lo32) pairs for zero-BigInt O(N) performance
+// - Exact Adler-32 (RFC 1950)
+// - Shared LE/BE byte readers, writers, and slice utilities
+
+struct Crc64 {
+    hi: int,
+    lo: int,
+}
+
+codec_empty() -> [int] = [];
+
+codec_get_u8(data: [int], idx: int) -> int =
+    bitAnd(data[idx] else #outOfBounds -> 0, 255);
+
+codec_zeros(n: int) -> [int] = loop {
+    initial i = 0;
+    initial out = codec_empty();
+    while i < n;
+    out' = out.push(0);
+    i' = i + 1;
+}.out;
+
+codec_fill(n: int, v: int) -> [int] = loop {
+    initial i = 0;
+    initial out = codec_empty();
+    while i < n;
+    out' = out.push(v);
+    i' = i + 1;
+}.out;
+
+codec_set_i(xs: [int], idx: int, v: int) -> [int] =
+    if idx >= 0 && idx < xs.len {
+        xs.set(idx, v) else #outOfBounds -> []
+    } else {
+        xs
+    };
+
+codec_append(dst: [int], src: [int]) -> [int] = loop {
+    initial i = 0;
+    initial out = dst;
+    while i < src.len;
+    out' = out.push(codec_get_u8(src, i));
+    i' = i + 1;
+}.out;
+
+codec_append_slice(dst: [int], src: [int], start: int, len: int) -> [int] = loop {
+    initial i = 0;
+    initial out = dst;
+    while i < len;
+    out' = out.push(codec_get_u8(src, start + i));
+    i' = i + 1;
+}.out;
+
+codec_slice_bytes(src: [int], start: int, len: int) -> [int] =
+    codec_append_slice(codec_empty(), src, start, len);
+
+local codec_bytes_eq_rec(a: [int], b: [int], i: int) -> bool =
+    if i >= a.len {
+        true
+    } else if codec_get_u8(a, i) != codec_get_u8(b, i) {
+        false
+    } else {
+        codec_bytes_eq_rec(a, b, i + 1)
+    };
+
+codec_bytes_eq(a: [int], b: [int]) -> bool =
+    if a.len != b.len { false } else { codec_bytes_eq_rec(a, b, 0) };
+
+codec_u16_le(data: [int], pos: int) -> int =
+    bitOr(codec_get_u8(data, pos), shl(codec_get_u8(data, pos + 1), 8));
+
+codec_u16_be(data: [int], pos: int) -> int =
+    bitOr(shl(codec_get_u8(data, pos), 8), codec_get_u8(data, pos + 1));
+
+codec_u32_le(data: [int], pos: int) -> int =
+    bitOr(
+        bitOr(codec_get_u8(data, pos), shl(codec_get_u8(data, pos + 1), 8)),
+        bitOr(shl(codec_get_u8(data, pos + 2), 16), shl(codec_get_u8(data, pos + 3), 24)),
+    );
+
+codec_u32_be(data: [int], pos: int) -> int =
+    bitOr(
+        bitOr(shl(codec_get_u8(data, pos), 24), shl(codec_get_u8(data, pos + 1), 16)),
+        bitOr(shl(codec_get_u8(data, pos + 2), 8), codec_get_u8(data, pos + 3)),
+    );
+
+codec_push_u16_le(buf: [int], v: int) -> [int] =
+    buf.push(bitAnd(v, 255)).push(bitAnd(shr(v, 8), 255));
+
+codec_push_u16_be(buf: [int], v: int) -> [int] =
+    buf.push(bitAnd(shr(v, 8), 255)).push(bitAnd(v, 255));
+
+codec_push_u32_le(buf: [int], v: int) -> [int] =
+    buf
+        .push(bitAnd(v, 255))
+        .push(bitAnd(shr(v, 8), 255))
+        .push(bitAnd(shr(v, 16), 255))
+        .push(bitAnd(shr(v, 24), 255));
+
+codec_push_u32_be(buf: [int], v: int) -> [int] =
+    buf
+        .push(bitAnd(shr(v, 24), 255))
+        .push(bitAnd(shr(v, 16), 255))
+        .push(bitAnd(shr(v, 8), 255))
+        .push(bitAnd(v, 255));
+
+// --- 1. CRC-32 IEEE 802.3 (LSB-first, poly 0xEDB88320 = 3988292384) ---
+
+crc32_ieee_table() -> [int] = loop {
+    initial i = 0;
+    initial tbl = codec_empty();
+    while i < 256;
+    local c = loop {
+        initial k = 0;
+        initial v = i;
+        while k < 8;
+        v' = if bitAnd(v, 1) != 0 {
+            bitXor(shr(v, 1), 3988292384)
+        } else {
+            shr(v, 1)
+        };
+        k' = k + 1;
+    }.v;
+    tbl' = tbl.push(c);
+    i' = i + 1;
+}.tbl;
+
+crc32_ieee_update(tbl: [int], init_crc: int, data: [int], start: int, len: int) -> int = {
+    local raw = loop {
+        initial i = 0;
+        initial c = bitXor(bitAnd(init_crc, 4294967295), 4294967295);
+        while i < len;
+        local b = codec_get_u8(data, start + i);
+        local idx = bitAnd(bitXor(c, b), 255);
+        local t = tbl[idx] else #outOfBounds -> 0;
+        c' = bitXor(shr(c, 8), t);
+        i' = i + 1;
+    }.c;
+    bitXor(raw, 4294967295)
+};
+
+crc32_ieee_slice(data: [int], start: int, len: int) -> int =
+    crc32_ieee_update(crc32_ieee_table(), 0, data, start, len);
+
+crc32_ieee(data: [int]) -> int =
+    crc32_ieee_slice(data, 0, data.len);
+
+// --- 2. CRC-32 MSB-first (bzip2, poly 0x04C11DB7 = 79764919) ---
+
+crc32_msb_table() -> [int] = loop {
+    initial i = 0;
+    initial tbl = codec_empty();
+    while i < 256;
+    local c = loop {
+        initial k = 0;
+        initial v = shl(i, 24);
+        while k < 8;
+        local shifted = bitAnd(shl(v, 1), 4294967295);
+        v' = if bitAnd(v, 2147483648) != 0 {
+            bitXor(shifted, 79764919)
+        } else {
+            shifted
+        };
+        k' = k + 1;
+    }.v;
+    tbl' = tbl.push(c);
+    i' = i + 1;
+}.tbl;
+
+crc32_msb_slice(data: [int], start: int, len: int) -> int = {
+    local tbl = crc32_msb_table();
+    local raw = loop {
+        initial i = 0;
+        initial c = 4294967295;
+        while i < len;
+        local b = codec_get_u8(data, start + i);
+        local idx = bitAnd(bitXor(shr(c, 24), b), 255);
+        local t = tbl[idx] else #outOfBounds -> 0;
+        c' = bitXor(bitAnd(shl(c, 8), 4294967295), t);
+        i' = i + 1;
+    }.c;
+    bitXor(raw, 4294967295)
+};
+
+crc32_msb(data: [int]) -> int =
+    crc32_msb_slice(data, 0, data.len);
+
+// --- 3. CRC-64-ECMA-182 (reflected poly 0xC96C5795_D7870F42, unboxed u32 pairs) ---
+
+local crc64_step_entry(i: int) -> Crc64 = {
+    local st = loop {
+        initial k = 0;
+        initial hi = 0;
+        initial lo = i;
+        while k < 8;
+        local lsb = bitAnd(lo, 1);
+        local carry = bitAnd(hi, 1);
+        local n_lo = bitOr(shr(lo, 1), shl(carry, 31));
+        local n_hi = shr(hi, 1);
+        if lsb != 0 {
+            // poly hi = 0xC96C5795 = 3379320725, lo = 0xD7870F42 = 3615952706
+            hi' = bitXor(n_hi, 3379320725);
+            lo' = bitXor(n_lo, 3615952706);
+        } else {
+            hi' = n_hi;
+            lo' = n_lo;
+        };
+        k' = k + 1;
+    };
+    Crc64(hi: st.hi, lo: st.lo)
+};
+
+crc64_ecma_slice(data: [int], start: int, len: int) -> Crc64 = {
+    local tbls = loop {
+        initial i = 0;
+        initial th = codec_empty();
+        initial tl = codec_empty();
+        while i < 256;
+        local e = crc64_step_entry(i);
+        th' = th.push(e.hi);
+        tl' = tl.push(e.lo);
+        i' = i + 1;
+    };
+    local st = loop {
+        initial i = 0;
+        initial hi = 4294967295;
+        initial lo = 4294967295;
+        while i < len;
+        local b = codec_get_u8(data, start + i);
+        local idx = bitAnd(bitXor(lo, b), 255);
+        local eh = tbls.th[idx] else #outOfBounds -> 0;
+        local el = tbls.tl[idx] else #outOfBounds -> 0;
+        local shifted_lo = bitOr(shr(lo, 8), shl(bitAnd(hi, 255), 24));
+        local shifted_hi = shr(hi, 8);
+        hi' = bitXor(shifted_hi, eh);
+        lo' = bitXor(shifted_lo, el);
+        i' = i + 1;
+    };
+    Crc64(hi: bitXor(st.hi, 4294967295), lo: bitXor(st.lo, 4294967295))
+};
+
+crc64_ecma(data: [int]) -> Crc64 =
+    crc64_ecma_slice(data, 0, data.len);
+
+crc64_push_le(buf: [int], c: Crc64) -> [int] =
+    codec_push_u32_le(codec_push_u32_le(buf, c.lo), c.hi);
+
+crc64_eq(a: Crc64, b: Crc64) -> bool =
+    a.hi == b.hi && a.lo == b.lo;
+
+// --- 4. Adler-32 (RFC 1950, mod 65521) ---
+
+adler32(data: [int]) -> int = {
+    local st = loop {
+        initial i = 0;
+        initial s1 = 1;
+        initial s2 = 0;
+        while i < data.len;
+        local n1 = (s1 + codec_get_u8(data, i)) mod 65521;
+        s1' = n1;
+        s2' = (s2 + n1) mod 65521;
+        i' = i + 1;
+    };
+    bitOr(shl(st.s2, 16), st.s1)
+};

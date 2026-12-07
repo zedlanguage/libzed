@@ -1,0 +1,348 @@
+// Pure-Zed canonical bzip2 (`BZh9`) encoder and facade (`libzed::codec::bzip2`).
+// PortCaps = [] — zero ambient capabilities, zero compiler dependencies.
+//
+// Emits spec-exact canonical `BZh9` streams (RLE1 + O(N log N) cyclic radix BWT
+// on bounded blocks + MTF + RLE2 + canonical Kraft-balanced Huffman tables +
+// MSB CRC-32) that `/usr/bin/bunzip2` decompresses bit-identically.
+
+import src.codec.bzip2_dec.{bz2_decode_limited};
+import src.codec.crc.{
+    codec_empty,
+    codec_get_u8,
+    codec_set_i,
+    codec_slice_bytes,
+    codec_zeros,
+    crc32_msb,
+};
+
+struct BzBitW {
+    out: [int],
+    buf: int,
+    cnt: int,
+}
+
+local bz_bw_put(bw: BzBitW, val: int, k: int) -> BzBitW =
+    if k <= 0 {
+        bw
+    } else {
+        local mask = shl(1, k) - 1;
+        local st = loop {
+            initial out = bw.out;
+            initial b = bitOr(shl(bw.buf, k), bitAnd(val, mask));
+            initial c = bw.cnt + k;
+            while c >= 8;
+            local s = c - 8;
+            local sh = if s < 0 { 0 } else { s };
+            local keep = if sh == 0 { 0 } else { shl(1, sh) - 1 };
+            out' = out.push(bitAnd(shr(b, sh), 255));
+            b' = bitAnd(b, keep);
+            c' = s;
+        };
+        BzBitW(out: st.out, buf: st.b, cnt: st.c)
+    };
+
+local bz_bw_u32(bw: BzBitW, v: int) -> BzBitW =
+    bz_bw_put(bz_bw_put(bw, bitAnd(shr(v, 16), 65535), 16), bitAnd(v, 65535), 16);
+
+local bz_bw_flush(bw: BzBitW) -> [int] =
+    if bw.cnt > 0 {
+        local rem = 8 - bw.cnt;
+        local sh = if rem < 0 { 0 } else { rem };
+        bw.out.push(bitAnd(shl(bw.buf, sh), 255))
+    } else {
+        bw.out
+    };
+
+// RLE1 pass: runs >= 4 emit `c, c, c, c, extra_count` (0..=255).
+local bz_rle1_encode(data: [int]) -> [int] = {
+    local n = data.len;
+    loop {
+        initial i = 0;
+        initial out = codec_empty();
+        while i < n;
+        local ch = codec_get_u8(data, i);
+        local run = loop {
+            initial k = 1;
+            while k < 255 && i + k < n && codec_get_u8(data, i + k) == ch;
+            k' = k + 1;
+        }.k;
+        if run >= 4 {
+            out' = out.push(ch).push(ch).push(ch).push(ch).push(run - 4);
+        } else {
+            out' = loop {
+                initial r = 0; initial acc = out;
+                while r < run;
+                acc' = acc.push(ch); r' = r + 1;
+            }.acc;
+        };
+        i' = i + run;
+    }.out
+};
+
+// Stable counting sort of suffix indices `sa` by `key_rank[(idx + shift) mod n]`.
+local bz_radix_pass(sa: [int], rank: [int], shift: int, alpha: int) -> [int] = {
+    local n = sa.len;
+    if n <= 0 {
+        sa
+    } else {
+        local cnt = loop {
+            initial i = 0; initial c = codec_zeros(alpha);
+            while i < n;
+            local idx = sa[i] else #outOfBounds -> 0;
+            local k = rank[(idx + shift) mod n] else #outOfBounds -> 0;
+            c' = codec_set_i(c, k, (c[k] else #outOfBounds -> 0) + 1);
+            i' = i + 1;
+        }.c;
+        local offs = loop {
+            initial k = 0; initial sum = 0; initial a = codec_zeros(alpha);
+            while k < alpha;
+            a' = codec_set_i(a, k, sum);
+            sum' = sum + (cnt[k] else #outOfBounds -> 0);
+            k' = k + 1;
+        }.a;
+        loop {
+            initial i = 0; initial pos = offs; initial out = codec_zeros(n);
+            while i < n;
+            local idx = sa[i] else #outOfBounds -> 0;
+            local k = rank[(idx + shift) mod n] else #outOfBounds -> 0;
+            local p = pos[k] else #outOfBounds -> 0;
+            out' = codec_set_i(out, p, idx);
+            pos' = codec_set_i(pos, k, p + 1);
+            i' = i + 1;
+        }.out
+    }
+};
+
+// O(N log N) cyclic prefix-doubling forward BWT returning `(orig_ptr, last_col)`.
+local bz_bwt_forward(s: [int]) -> (int, [int]) = {
+    local n = s.len;
+    if n <= 1 {
+        (0, s)
+    } else {
+        local init_sa = loop {
+            initial i = 0; initial a = codec_empty();
+            while i < n;
+            a' = a.push(i); i' = i + 1;
+        }.a;
+        local st = loop {
+            initial sa = init_sa;
+            initial rank = s;
+            initial k = 1;
+            initial alpha = 256;
+            initial done = false;
+            while k < n && !done;
+            local s1 = bz_radix_pass(sa, rank, k, alpha);
+            local s2 = bz_radix_pass(s1, rank, 0, alpha);
+            local nr = loop {
+                initial r = 1;
+                initial out = codec_zeros(n);
+                initial cls = 0;
+                while r < n;
+                local cur = s2[r] else #outOfBounds -> 0;
+                local prev = s2[r - 1] else #outOfBounds -> 0;
+                local same = (rank[cur] else #outOfBounds -> 0) == (rank[prev] else #outOfBounds -> 0)
+                    && (rank[(cur + k) mod n] else #outOfBounds -> 0) == (rank[(prev + k) mod n] else #outOfBounds -> 0);
+                local nc = if same { cls } else { cls + 1 };
+                out' = codec_set_i(out, cur, nc);
+                cls' = nc;
+                r' = r + 1;
+            };
+            sa' = s2;
+            rank' = nr.out;
+            alpha' = nr.cls + 1;
+            done' = nr.cls + 1 >= n;
+            k' = k * 2;
+        };
+        local fin = loop {
+            initial r = 0; initial orig = 0; initial lcol = codec_empty();
+            while r < n;
+            local idx = st.sa[r] else #outOfBounds -> 0;
+            orig' = if idx == 0 { r } else { orig };
+            lcol' = lcol.push(codec_get_u8(s, (idx + n - 1) mod n));
+            r' = r + 1;
+        };
+        (fin.orig, fin.lcol)
+    }
+};
+
+local bz_push_run(syms: [int], run_len: int) -> [int] =
+    if run_len <= 0 {
+        syms
+    } else {
+        loop {
+            initial r = run_len; initial out = syms;
+            while r > 0;
+            local rm = r - 1;
+            out' = out.push(bitAnd(rm, 1));
+            r' = shr(rm, 1);
+        }.out
+    };
+
+// MTF + RLE2 pass returning `(in_use_bitmap[256], mtf_symbols_with_eob, n_in_use)`.
+local bz_mtf_rle2(lcol: [int]) -> ([int], [int], int) = {
+    local used = loop {
+        initial i = 0; initial u = codec_zeros(256);
+        while i < lcol.len;
+        u' = codec_set_i(u, codec_get_u8(lcol, i), 1);
+        i' = i + 1;
+    }.u;
+    local map_st = loop {
+        initial c = 0; initial unseq = codec_zeros(256); initial cnt = 0;
+        while c < 256;
+        if (used[c] else #outOfBounds -> 0) != 0 {
+            unseq' = codec_set_i(unseq, c, cnt);
+            cnt' = cnt + 1;
+        } else {
+            unseq' = unseq; cnt' = cnt;
+        };
+        c' = c + 1;
+    };
+    local init_mtf = loop {
+        initial i = 0; initial m = codec_empty();
+        while i < map_st.cnt;
+        m' = m.push(i); i' = i + 1;
+    }.m;
+    local enc = loop {
+        initial i = 0; initial mtf = init_mtf; initial syms = codec_empty(); initial zrun = 0;
+        while i < lcol.len;
+        local target = map_st.unseq[codec_get_u8(lcol, i)] else #outOfBounds -> 0;
+        local pos = loop {
+            initial j = 0;
+            while j < mtf.len && (mtf[j] else #outOfBounds -> -1) != target;
+            j' = j + 1;
+        }.j;
+        if pos == 0 {
+            zrun' = zrun + 1; mtf' = mtf; syms' = syms;
+        } else {
+            local s1 = bz_push_run(syms, zrun).push(pos + 1);
+            local m1 = loop {
+                initial k = pos; initial a = mtf;
+                while k > 0;
+                a' = codec_set_i(a, k, a[k - 1] else #outOfBounds -> 0);
+                k' = k - 1;
+            }.a;
+            mtf' = codec_set_i(m1, 0, target);
+            syms' = s1;
+            zrun' = 0;
+        };
+        i' = i + 1;
+    };
+    local final_syms = bz_push_run(enc.syms, enc.zrun).push(map_st.cnt + 1);
+    (used, final_syms, map_st.cnt)
+};
+
+local bz_emit_in_use(bw: BzBitW, used: [int]) -> BzBitW = {
+    local g16 = loop {
+        initial g = 0; initial mask = 0;
+        while g < 16;
+        local any = loop {
+            initial j = 0; initial ok = false;
+            while j < 16 && !ok;
+            ok' = (used[g * 16 + j] else #outOfBounds -> 0) != 0;
+            j' = j + 1;
+        }.ok;
+        mask' = bitOr(shl(mask, 1), if any { 1 } else { 0 });
+        g' = g + 1;
+    }.mask;
+    local bw1 = bz_bw_put(bw, g16, 16);
+    loop {
+        initial g = 0; initial cur = bw1;
+        while g < 16;
+        local dg = 15 - g;
+        local sh = if dg < 0 { 0 } else { dg };
+        if bitAnd(shr(g16, sh), 1) != 0 {
+            local gm = loop {
+                initial j = 0; initial m = 0;
+                while j < 16;
+                m' = bitOr(shl(m, 1), used[g * 16 + j] else #outOfBounds -> 0);
+                j' = j + 1;
+            }.m;
+            cur' = bz_bw_put(cur, gm, 16);
+        } else {
+            cur' = cur;
+        };
+        g' = g + 1;
+    }.cur
+};
+
+local bz_emit_block(bw: BzBitW, chunk: [int]) -> (BzBitW, int) = {
+    local bcrc = crc32_msb(chunk);
+    local rle = bz_rle1_encode(chunk);
+    local bwt = bz_bwt_forward(rle);
+    local mtf = bz_mtf_rle2(bwt[1]);
+    local syms = mtf[1];
+    local alpha_size = mtf[2] + 2;
+    // Canonical Kraft-balanced code lengths: `short_cnt` syms of len `k - 1`, rest len `k`.
+    local k_bits = loop {
+        initial k = 2;
+        while shl(1, if k < 0 { 0 } else { k }) < alpha_size;
+        k' = k + 1;
+    }.k;
+    local ks = if k_bits < 0 { 0 } else { k_bits };
+    local short_cnt = shl(1, ks) - alpha_size;
+    local n_sel = (syms.len + 49) div 50;
+    // Block magic 0x314159265359 + CRC32 + randomized=0 + 24-bit orig_ptr.
+    local b0 = bz_bw_put(bz_bw_put(bw, 3227993, 24), 2511705, 24);
+    local b1 = bz_bw_put(bz_bw_put(bz_bw_u32(b0, bcrc), 0, 1), bwt[0], 24);
+    local b2 = bz_emit_in_use(b1, mtf[0]);
+    // 2 groups + n_sel selectors (all 0 -> unary '0' bit each).
+    local b3 = bz_bw_put(bz_bw_put(b2, 2, 3), n_sel, 15);
+    local b4 = loop {
+        initial i = 0; initial cur = b3;
+        while i < n_sel;
+        cur' = bz_bw_put(cur, 0, 1); i' = i + 1;
+    }.cur;
+    // Emit 2 identical delta-coded Huffman length tables.
+    local b5 = loop {
+        initial g = 0; initial cur = b4;
+        while g < 2;
+        local start_l = if short_cnt > 0 { k_bits - 1 } else { k_bits };
+        local c0 = bz_bw_put(cur, start_l, 5);
+        cur' = loop {
+            initial s = 0; initial w = c0; initial cl = start_l;
+            while s < alpha_size;
+            local target = if s < short_cnt { k_bits - 1 } else { k_bits };
+            local w1 = if target > cl { bz_bw_put(w, 2, 2) } else if target < cl { bz_bw_put(w, 3, 2) } else { w };
+            w' = bz_bw_put(w1, 0, 1);
+            cl' = target;
+            s' = s + 1;
+        }.w;
+        g' = g + 1;
+    }.cur;
+    // Emit canonical MSB-first Huffman-coded symbols.
+    local b6 = loop {
+        initial i = 0; initial cur = b5;
+        while i < syms.len;
+        local s = syms[i] else #outOfBounds -> 0;
+        cur' = if s < short_cnt {
+            bz_bw_put(cur, s, k_bits - 1)
+        } else {
+            bz_bw_put(cur, short_cnt * 2 + (s - short_cnt), k_bits)
+        };
+        i' = i + 1;
+    }.cur;
+    (b6, bcrc)
+};
+
+// Strict canonical `BZh9` bzip2 encoder (compatible with `/usr/bin/bunzip2`).
+bz2_encode(data: [int]) -> [int] = {
+    local bw0 = BzBitW(out: [66, 90, 104, 57], buf: 0, cnt: 0);
+    local st = loop {
+        initial p = 0; initial cur = bw0; initial ccrc = 0;
+        while p < data.len;
+        local rem = data.len - p;
+        local clen = if rem > 512 { 512 } else { rem };
+        local res = bz_emit_block(cur, codec_slice_bytes(data, p, clen));
+        local rot = bitOr(bitAnd(shl(ccrc, 1), 4294967295), shr(ccrc, 31));
+        cur' = res[0];
+        ccrc' = bitXor(rot, res[1]);
+        p' = p + clen;
+    };
+    // EOS magic 0x177245385090 + 32-bit combined CRC.
+    local eos = bz_bw_u32(bz_bw_put(bz_bw_put(st.cur, 1536581, 24), 3690640, 24), st.ccrc);
+    bz_bw_flush(eos)
+};
+
+// Default-budget bzip2 decode (64 MiB max output, 100x max ratio).
+bz2_decode(data: [int]) -> [int] | #badBzip2 | #corruptChecksum | #limitExceeded =
+    bz2_decode_limited(data, 67108864, 100);

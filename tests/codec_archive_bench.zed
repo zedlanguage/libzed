@@ -1,0 +1,169 @@
+// Pinned hardware-PMU `1x -> 8x` scaling benchmark drivers for the pure-Zed
+// `src.codec.*` compression and container archive suite (`PortCaps = []`).
+//
+// Every driver returns strictly `> 0` on valid execution; ALL payload, entry,
+// archive, and lookup fixtures are constructed strictly outside measured closures.
+
+import src.codec.archive.{ARCH_ZIP, detect_archive};
+import src.codec.archive_base.{
+    ArchiveEntry,
+    archive_empty_entries,
+    archive_limits_default,
+};
+import src.codec.bzip2.{bz2_decode, bz2_encode};
+import src.codec.compress.{COMP_GZIP, detect_compression};
+import src.codec.crc.{codec_empty, codec_get_u8};
+import src.codec.gzip.{gz_decode, gz_encode};
+import src.codec.rar.{rar5_pack_lzss, rar_unpack};
+import src.codec.tar.{tar_pack, tar_unpack};
+import src.codec.xz.{xz_decode, xz_encode};
+import src.codec.zip.{ZipIndex, zip_lookup_index, zip_open, zip_pack, zip_unpack};
+
+local bench_make_payload(n: int) -> [int] =
+    loop {
+        initial i = 0;
+        initial out = codec_empty();
+        while i < n;
+        // Non-periodic stream with local 4-byte repeats inside every 8-byte block
+        // so LZ77/BWT/LZMA compression ratio stays uniform across 1x -> 8x.
+        local blk = i div 8;
+        local off = i mod 4;
+        local b = bitAnd(blk * 131 + off * 37 + (blk div 17) * 53, 255);
+        out' = out.push(b);
+        i' = i + 1;
+    }.out;
+
+local bench_make_entry_path(idx: int) -> [int] =
+    [
+        102,
+        95,
+        48 + ((idx div 1000) mod 10),
+        48 + ((idx div 100) mod 10),
+        48 + ((idx div 10) mod 10),
+        48 + (idx mod 10),
+        46,
+        116,
+        120,
+        116,
+    ];
+
+local bench_make_entries(n: int) -> [ArchiveEntry] =
+    loop {
+        initial i = 0;
+        initial out = archive_empty_entries();
+        while i < n;
+        local d = [65 + (i mod 26), 66 + (i mod 25), 67, 68, 65 + (i mod 26), 66 + (i mod 25), 67, 68];
+        out' = out.push(ArchiveEntry(path: bench_make_entry_path(i), data: d, is_dir: false));
+        i' = i + 1;
+    }.out;
+
+// Setup-only fixture builders (invoked strictly outside PMU measurement closures).
+bench_payload_build_fixture(n: int) -> [int] =
+    bench_make_payload(if n < 64 { 64 } else { n });
+
+bench_entries_build_fixture(n: int) -> [ArchiveEntry] =
+    bench_make_entries(if n < 4 { 4 } else { n });
+
+bench_entry_path_fixture(idx: int) -> [int] =
+    bench_make_entry_path(idx);
+
+bench_zip_build_fixture(n: int) -> ZipIndex = {
+    local cnt = if n < 16 { 16 } else { n };
+    local es = bench_make_entries(cnt);
+    local z_raw = zip_pack(es, false)
+        else #unsafeArchivePath -> codec_empty()
+        else #limitExceeded -> codec_empty();
+    zip_open(z_raw, archive_limits_default())
+        else #badZip -> ZipIndex(data: codec_empty(), metas: [], buckets: [], mask: 0)
+        else #encryptedArchive -> ZipIndex(data: codec_empty(), metas: [], buckets: [], mask: 0)
+        else #unsupportedMethod -> ZipIndex(data: codec_empty(), metas: [], buckets: [], mask: 0)
+        else #unsafeArchivePath -> ZipIndex(data: codec_empty(), metas: [], buckets: [], mask: 0)
+        else #limitExceeded -> ZipIndex(data: codec_empty(), metas: [], buckets: [], mask: 0)
+};
+
+bench_gz_build_fixture(n: int) -> [int] =
+    gz_encode(bench_make_payload(if n < 64 { 64 } else { n }));
+
+bench_raw_build_fixture(n: int) -> [int] =
+    bench_make_payload(if n < 64 { 64 } else { n });
+
+// 1. O(N) gzip (DEFLATE + CRC-32 IEEE) encode + decode round-trip (`MustAllocate`).
+bench_gzip_roundtrip_linear(payload: [int]) -> int = {
+    local gz = gz_encode(payload);
+    match gz_decode(gz) {
+        #badGzip -> -1,
+        #corruptChecksum -> -3,
+        #limitExceeded -> -4,
+        out -> if out.len == payload.len { 1 + gz.len + out.len } else { -5 },
+    }
+};
+
+// 2. O(N) bzip2 (chunked BWT + Huffman) + xz (LZMA2 + CRC-64) round-trip (`MustAllocate`).
+bench_bzip2_xz_roundtrip_linear(payload: [int]) -> int = {
+    local bz = bz2_encode(payload);
+    local bz_n = match bz2_decode(bz) {
+        #badBzip2 -> -1,
+        #corruptChecksum -> -2,
+        #limitExceeded -> -3,
+        out -> if out.len == payload.len { out.len } else { -4 },
+    };
+    local xz = xz_encode(payload);
+    local xz_n = match xz_decode(xz) {
+        #badXz -> -1,
+        #corruptChecksum -> -2,
+        #limitExceeded -> -3,
+        out -> if out.len == payload.len { out.len } else { -4 },
+    };
+    if bz_n < 0 || xz_n < 0 { -1 } else { 1 + bz_n + xz_n }
+};
+
+// 3. O(N) multi-entry container round-trips: tar + zip (deflate) + rar5 (lzss) (`MustAllocate`).
+bench_containers_roundtrip_linear(es: [ArchiveEntry]) -> int = {
+    local cnt = es.len;
+    local lim = archive_limits_default();
+    local t_raw = tar_pack(es) else #unsafeArchivePath -> codec_empty();
+    local t_n = match tar_unpack(t_raw, lim) {
+        #badTar -> -1, #corruptChecksum -> -2, #unsafeArchivePath -> -3, #limitExceeded -> -4,
+        out -> out.len,
+    };
+    local z_raw = zip_pack(es, true)
+        else #unsafeArchivePath -> codec_empty()
+        else #limitExceeded -> codec_empty();
+    local z_n = match zip_unpack(z_raw, lim) {
+        #badZip -> -1, #corruptChecksum -> -3, #encryptedArchive -> -4,
+        #unsupportedMethod -> -5, #unsafeArchivePath -> -6, #limitExceeded -> -7,
+        out -> out.len,
+    };
+    local r_raw = rar5_pack_lzss(es)
+        else #unsafeArchivePath -> codec_empty()
+        else #limitExceeded -> codec_empty();
+    local r_n = match rar_unpack(r_raw, lim) {
+        #badRar -> -1, #corruptChecksum -> -2, #encryptedArchive -> -3,
+        #unsupportedRarMethod -> -4, #unsafeArchivePath -> -5, #limitExceeded -> -6,
+        out -> out.len,
+    };
+    if t_n != cnt || z_n != cnt || r_n != cnt { -1 } else { 1 + t_n + z_n + r_n }
+};
+
+// 4. Strictly O(1), 0 -> 0 B (`ExpectZero`) full `zip_lookup_index` + magic sniff on 8x larger archives.
+bench_detect_and_zip_lookup_o1(zi: ZipIndex, gz_buf: [int], probe_path: [int]) -> int = {
+    local a_kind = detect_archive(zi.data);
+    local c_kind = detect_compression(gz_buf);
+    local idx = zip_lookup_index(zi, probe_path);
+    if a_kind == ARCH_ZIP() && c_kind == COMP_GZIP() && idx == 7 {
+        1 + a_kind + c_kind + idx
+    } else {
+        -1
+    }
+};
+
+// 5. Tail-recursive O(N) zero-allocation scan (negative control for SublinearLimitExceeded).
+local scan_bytes_rec(buf: [int], i: int, acc: int) -> int =
+    if i >= buf.len {
+        acc
+    } else {
+        scan_bytes_rec(buf, i + 1, bitAnd(acc * 33 + codec_get_u8(buf, i), 2147483647))
+    };
+
+bench_codec_linear_scan_neg(buf: [int]) -> int =
+    1 + scan_bytes_rec(buf, 0, 5381);
