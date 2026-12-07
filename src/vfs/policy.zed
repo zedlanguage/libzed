@@ -1,0 +1,181 @@
+// Pure-Zed cost-driven 4-plan VFS materialization policy, shared
+// `NestedInflationAllowance`, and Perceus FD/spill telemetry tracker
+// (`libzed::vfs::policy`). PortCaps = [] — zero ambient capabilities.
+
+VFS_RATIO_CHECK_MIN_UNCOMPRESSED() -> int = 4096;
+
+VFS_PLAN_ZERO_COPY() -> int = 0;
+VFS_PLAN_STREAM_DIRECT() -> int = 1;
+VFS_PLAN_MEM_CACHE() -> int = 2;
+VFS_PLAN_TEMP_SPILL() -> int = 3;
+
+VFS_HINT_SINGLE_SEQ() -> int = 0;
+VFS_HINT_REPEATED() -> int = 1;
+VFS_HINT_RANDOM() -> int = 2;
+VFS_HINT_NESTED() -> int = 3;
+
+struct VfsCachePolicy {
+    mem_cache_threshold: int,
+    max_mem_cache_bytes: int,
+    max_spill_bytes: int,
+    has_temp_dir_cap: bool,
+}
+
+vfs_cache_policy_default() -> VfsCachePolicy =
+    VfsCachePolicy(
+        mem_cache_threshold: 262144,
+        max_mem_cache_bytes: 16777216,
+        max_spill_bytes: 134217728,
+        has_temp_dir_cap: false,
+    );
+
+// Exact 4-plan decision logic matching `zed-rt::vfs::VfsCachePolicy::decide_materialization`.
+vfs_decide_materialization(
+    policy: VfsCachePolicy,
+    is_stored: bool,
+    uncompressed_size: int,
+    hint: int,
+    expected_reads: int,
+) -> int | #missingTempDirCap | #limitExceeded =
+    if is_stored {
+        VFS_PLAN_ZERO_COPY()
+    } else {
+        local wants_mat = hint == VFS_HINT_RANDOM()
+            || hint == VFS_HINT_NESTED()
+            || (hint == VFS_HINT_REPEATED() && expected_reads >= 2);
+        if !wants_mat {
+            VFS_PLAN_STREAM_DIRECT()
+        } else if uncompressed_size <= policy.mem_cache_threshold {
+            VFS_PLAN_MEM_CACHE()
+        } else if !policy.has_temp_dir_cap {
+            #missingTempDirCap
+        } else if uncompressed_size > policy.max_spill_bytes {
+            #limitExceeded
+        } else {
+            VFS_PLAN_TEMP_SPILL()
+        }
+    };
+
+struct VfsBudgetConfig {
+    max_total_inflated_bytes: int,
+    max_compression_ratio: int,
+    max_nesting_depth: int,
+    max_open_fds: int,
+    max_entries_per_container: int,
+}
+
+vfs_budget_default() -> VfsBudgetConfig =
+    VfsBudgetConfig(
+        max_total_inflated_bytes: 67108864,
+        max_compression_ratio: 100,
+        max_nesting_depth: 16,
+        max_open_fds: 256,
+        max_entries_per_container: 100000,
+    );
+
+struct VfsAllowance {
+    cfg: VfsBudgetConfig,
+    depth: int,
+    total_inflated_bytes: int,
+}
+
+vfs_allowance_new(cfg: VfsBudgetConfig) -> VfsAllowance =
+    VfsAllowance(cfg: cfg, depth: 0, total_inflated_bytes: 0);
+
+vfs_allowance_enter_nested(a: VfsAllowance) -> VfsAllowance | #limitExceeded =
+    if a.depth + 1 > a.cfg.max_nesting_depth {
+        #limitExceeded
+    } else {
+        a with { depth = a.depth + 1 }
+    };
+
+vfs_allowance_check_ratio(a: VfsAllowance, uncompressed: int, compressed: int) -> bool | #limitExceeded =
+    if uncompressed <= VFS_RATIO_CHECK_MIN_UNCOMPRESSED() {
+        true
+    } else {
+        local denom = if compressed > 1 { compressed } else { 1 };
+        if uncompressed > denom * a.cfg.max_compression_ratio {
+            #limitExceeded
+        } else {
+            true
+        }
+    };
+
+vfs_allowance_reserve(
+    a: VfsAllowance,
+    delta: int,
+    entry_so_far: int,
+    compressed_size: int,
+) -> VfsAllowance | #limitExceeded =
+    if delta < 0 || entry_so_far < 0 {
+        #limitExceeded
+    } else {
+        match vfs_allowance_check_ratio(a, entry_so_far + delta, compressed_size) {
+            #limitExceeded -> #limitExceeded,
+            _ -> if a.total_inflated_bytes + delta > a.cfg.max_total_inflated_bytes {
+                #limitExceeded
+            } else {
+                a with { total_inflated_bytes = a.total_inflated_bytes + delta }
+            },
+        }
+    };
+
+struct VfsTracker {
+    open_fds: int,
+    peak_open_fds: int,
+    total_fds_opened: int,
+    total_fds_closed: int,
+    live_spill_files: int,
+    total_spill_files_created: int,
+    total_spill_files_unlinked: int,
+    live_spill_bytes: int,
+    zero_copy_slices_created: int,
+    bytes_copied_to_mem: int,
+    bytes_spilled_to_disk: int,
+    decompression_count: int,
+    cache_hits: int,
+    cache_misses: int,
+    cache_evictions: int,
+}
+
+vfs_tracker_new() -> VfsTracker =
+    VfsTracker(
+        open_fds: 0, peak_open_fds: 0, total_fds_opened: 0, total_fds_closed: 0,
+        live_spill_files: 0, total_spill_files_created: 0, total_spill_files_unlinked: 0,
+        live_spill_bytes: 0, zero_copy_slices_created: 0, bytes_copied_to_mem: 0,
+        bytes_spilled_to_disk: 0, decompression_count: 0, cache_hits: 0,
+        cache_misses: 0, cache_evictions: 0,
+    );
+
+vfs_tracker_is_clean(t: VfsTracker) -> bool =
+    t.open_fds == 0
+        && t.live_spill_files == 0
+        && t.live_spill_bytes == 0
+        && t.total_fds_opened == t.total_fds_closed
+        && t.total_spill_files_created == t.total_spill_files_unlinked;
+
+vfs_tracker_open_spill(t: VfsTracker, bytes: int, max_fds: int, max_spill: int) -> VfsTracker | #limitExceeded =
+    if t.open_fds + 1 > max_fds || t.live_spill_bytes + bytes > max_spill {
+        #limitExceeded
+    } else {
+        local nf = t.open_fds + 1;
+        local pk = if nf > t.peak_open_fds { nf } else { t.peak_open_fds };
+        t with {
+            open_fds = nf,
+            peak_open_fds = pk,
+            total_fds_opened = t.total_fds_opened + 1,
+            live_spill_files = t.live_spill_files + 1,
+            total_spill_files_created = t.total_spill_files_created + 1,
+            live_spill_bytes = t.live_spill_bytes + bytes,
+            bytes_spilled_to_disk = t.bytes_spilled_to_disk + bytes,
+        }
+    };
+
+vfs_tracker_drop_spill(t: VfsTracker, bytes: int) -> VfsTracker =
+    t with {
+        open_fds = if t.open_fds > 0 { t.open_fds - 1 } else { 0 },
+        total_fds_closed = t.total_fds_closed + 1,
+        live_spill_files = if t.live_spill_files > 0 { t.live_spill_files - 1 } else { 0 },
+        total_spill_files_unlinked = t.total_spill_files_unlinked + 1,
+        live_spill_bytes = if t.live_spill_bytes >= bytes { t.live_spill_bytes - bytes } else { 0 },
+    };

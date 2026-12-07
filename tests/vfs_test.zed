@@ -1,0 +1,490 @@
+// Pure-Zed verification suite covering all 8 `src.vfs*` modules
+// (`PortCaps = []`, zero compiler/I/O dependencies) + JIT parity bridges.
+
+import src.codec.archive.{ARCH_TAR_BZ2, ARCH_TAR_GZ, ARCH_TAR_XZ, archive_pack};
+import src.codec.archive_base.{ArchiveEntry};
+import src.codec.crc.{codec_bytes_eq, codec_empty, codec_get_u8, codec_set_i, codec_zeros};
+import src.codec.rar.{rar5_pack_stored};
+import src.codec.tar.{tar_pack};
+import src.codec.zip.{zip_pack};
+import src.vfs.{
+    VfsContext,
+    vfs_context_default,
+    vfs_context_is_clean,
+    vfs_resolve_chain,
+    vfs_state_new,
+    vfs_teardown_context,
+    vfs_teardown_state,
+    vfs_walk_recursive,
+};
+import src.vfs.cache.{vfs_cache_clear, vfs_cache_get, vfs_cache_insert, vfs_cache_new, vfs_lru_get_and_touch, vfs_lru_insert, vfs_lru_pop_oldest, vfs_lru_tier_new};
+import src.vfs.container.{VfsState, vfs_open_entry, vfs_open_slice, vfs_sniff_slice};
+import src.vfs.rar_view.{vfs_mount_rar5_bytes};
+import src.vfs.policy.{
+    VFS_HINT_NESTED,
+    VFS_HINT_RANDOM,
+    VFS_HINT_REPEATED,
+    VFS_HINT_SINGLE_SEQ,
+    VFS_PLAN_MEM_CACHE,
+    VFS_PLAN_STREAM_DIRECT,
+    VFS_PLAN_TEMP_SPILL,
+    VFS_PLAN_ZERO_COPY,
+    VfsBudgetConfig,
+    VfsCachePolicy,
+    vfs_allowance_check_ratio,
+    vfs_allowance_enter_nested,
+    vfs_allowance_new,
+    vfs_allowance_reserve,
+    vfs_budget_default,
+    vfs_cache_policy_default,
+    vfs_decide_materialization,
+    vfs_tracker_is_clean,
+    vfs_tracker_new,
+    vfs_tracker_open_spill,
+};
+import src.vfs.resource.{
+    BACKOFF_CONST,
+    BACKOFF_EXP,
+    BACKOFF_LINEAR,
+    HEDGE_WIN_PRIMARY,
+    HEDGE_WIN_SECONDARY,
+    WriteIdempPolicy,
+    res_acquire,
+    res_acquire_with_deps,
+    res_begin_borrow,
+    res_clone,
+    res_close_once,
+    res_end_borrow,
+    res_hedge_checked,
+    res_idemp_close_noop_o1,
+    res_is_closed_o1,
+    res_is_conserved,
+    res_notify_error,
+    res_policy_allows_retry_o1,
+    res_policy_idempotent,
+    res_policy_non_idempotent,
+    res_policy_pure,
+    res_policy_with_key,
+    res_pool_new,
+    res_release,
+    res_retry_checked,
+    res_spec_closing_on_error,
+    res_spec_default,
+    res_spec_spill_file,
+};
+import src.vfs.slice.{
+    SLICE_BACKING_SPILL,
+    VfsSlice,
+    vfs_normalize_entry_path,
+    vfs_slice_from_backing,
+    vfs_slice_from_bytes,
+    vfs_slice_read_all,
+    vfs_slice_read_u8,
+    vfs_slice_subslice,
+    vfs_slice_subslice_read_u8_o1,
+    vfs_split_chain,
+};
+
+local mk_bytes(n: int, seed: int) -> [int] =
+    loop {
+        initial i = 0; initial out = codec_empty();
+        while i < n;
+        out' = out.push(65 + ((i + seed) mod 26));
+        i' = i + 1;
+    }.out;
+
+// Bit 0: VfsSlice zero-copy subslice, OOB guards, anti-traversal path normalization, `!/` chain split.
+test_vfs_slice_and_paths() -> bool = {
+    local raw = [10, 20, 30, 40, 50, 60, 70, 80];
+    local s0 = vfs_slice_from_bytes(raw);
+    local sub_ok = match vfs_slice_subslice(s0, 2, 5) {
+        #outOfBounds -> false,
+        s1 -> match vfs_slice_subslice(s1, 1, 3) {
+            #outOfBounds -> false,
+            s2 -> s2.offset == 3 && s2.len == 3
+                && (vfs_slice_read_u8(s2, 0) else #outOfBounds -> -1) == 40
+                && (vfs_slice_read_u8(s2, 2) else #outOfBounds -> -1) == 60
+                && vfs_slice_subslice_read_u8_o1(s1, 1, 3, 2) == 60
+                && vfs_slice_subslice_read_u8_o1(s1, 1, 3, 3) == -1,
+        },
+    };
+    local oob_ok = match vfs_slice_subslice(s0, 6, 4) { #outOfBounds -> true, _ -> false };
+    local norm_ok = match vfs_normalize_entry_path([97, 92, 98, 47, 47, 99]) {
+        #unsafeArchivePath -> false,
+        p -> codec_bytes_eq(p, [97, 47, 98, 47, 99]),
+    };
+    local r1 = match vfs_normalize_entry_path([46, 46, 47, 120]) { #unsafeArchivePath -> true, _ -> false };
+    local r2 = match vfs_normalize_entry_path([46]) { #unsafeArchivePath -> true, _ -> false };
+    local r2b = match vfs_normalize_entry_path([97, 47, 46, 47, 98]) {
+        #unsafeArchivePath -> false, p -> codec_bytes_eq(p, [97, 47, 98]),
+    };
+    local r3 = match vfs_normalize_entry_path([47, 101, 116, 99]) { #unsafeArchivePath -> true, _ -> false };
+    local r4 = match vfs_normalize_entry_path([92, 92, 115, 114, 118]) { #unsafeArchivePath -> true, _ -> false };
+    local r5 = match vfs_normalize_entry_path([67, 58, 102, 111, 111]) { #unsafeArchivePath -> true, _ -> false };
+    local r6 = match vfs_normalize_entry_path([97, 0, 98]) { #unsafeArchivePath -> true, _ -> false };
+    local ch_ok = match vfs_split_chain([97, 33, 47, 98, 33, 47, 99]) {
+        #unsafeArchivePath -> false,
+        segs -> segs.len == 3,
+    };
+    local ch_bad = match vfs_split_chain([97, 33, 47]) { #unsafeArchivePath -> true, _ -> false };
+    sub_ok && oob_ok && norm_ok && r1 && r2 && r2b && r3 && r4 && r5 && r6 && ch_ok && ch_bad
+};
+
+// Bit 1: 4-plan VfsCachePolicy & NestedInflationAllowance.
+test_vfs_policy_and_allowance() -> bool = {
+    local pol_nocap = vfs_cache_policy_default();
+    local pol_cap = pol_nocap with { mem_cache_threshold = 1024, max_spill_bytes = 8192, has_temp_dir_cap = true };
+    local p0 = (vfs_decide_materialization(pol_cap, true, 5000, VFS_HINT_SINGLE_SEQ(), 1)
+        else #missingTempDirCap -> -1 else #limitExceeded -> -2) == VFS_PLAN_ZERO_COPY();
+    local p1 = (vfs_decide_materialization(pol_cap, false, 5000, VFS_HINT_SINGLE_SEQ(), 1)
+        else #missingTempDirCap -> -1 else #limitExceeded -> -2) == VFS_PLAN_STREAM_DIRECT();
+    local p2 = (vfs_decide_materialization(pol_cap, false, 512, VFS_HINT_REPEATED(), 2)
+        else #missingTempDirCap -> -1 else #limitExceeded -> -2) == VFS_PLAN_MEM_CACHE();
+    local p3 = (vfs_decide_materialization(pol_cap, false, 4096, VFS_HINT_RANDOM(), 1)
+        else #missingTempDirCap -> -1 else #limitExceeded -> -2) == VFS_PLAN_TEMP_SPILL();
+    local nocap = match vfs_decide_materialization(pol_nocap with { mem_cache_threshold = 1024 }, false, 4096, VFS_HINT_NESTED(), 1) {
+        #missingTempDirCap -> true, _ -> false,
+    };
+    local ovsp = match vfs_decide_materialization(pol_cap, false, 16384, VFS_HINT_NESTED(), 1) {
+        #limitExceeded -> true, _ -> false,
+    };
+    local al = vfs_allowance_new(vfs_budget_default() with { max_nesting_depth = 2, max_total_inflated_bytes = 10000, max_compression_ratio = 50 });
+    local d_ok = match vfs_allowance_enter_nested(al) {
+        #limitExceeded -> false,
+        a1 -> match vfs_allowance_enter_nested(a1) {
+            #limitExceeded -> false,
+            a2 -> match vfs_allowance_enter_nested(a2) { #limitExceeded -> true, _ -> false },
+        },
+    };
+    local floor_ok = match vfs_allowance_check_ratio(al, 4096, 1) { #limitExceeded -> false, _ -> true };
+    local rat_bad = match vfs_allowance_check_ratio(al, 4097, 1) { #limitExceeded -> true, _ -> false };
+    local res_ok = match vfs_allowance_reserve(al, 6000, 0, 500) {
+        #limitExceeded -> false,
+        a1 -> match vfs_allowance_reserve(a1, 5000, 0, 500) { #limitExceeded -> true, _ -> false },
+    };
+    p0 && p1 && p2 && p3 && nocap && ovsp && d_ok && floor_ok && rat_bad && res_ok
+};
+
+// Bit 2: O(log K) binary min-heap LRU eviction order & spill cleanup conservation.
+test_vfs_lru_cache() -> bool = {
+    local c0 = vfs_cache_new(20, 40);
+    local t0 = vfs_tracker_new();
+    local s10 = vfs_slice_from_bytes(mk_bytes(10, 1));
+    local r1 = vfs_cache_insert(c0, t0, 7, [97], s10);
+    local r2 = vfs_cache_insert(r1[0], r1[1], 7, [98], s10);
+    // Touch "a" so "b" becomes LRU victim.
+    local g1 = vfs_cache_get(r2[0], r2[1], 7, [97]);
+    local r3 = vfs_cache_insert(g1[0], g1[1], 7, [99], s10);
+    local ga = vfs_cache_get(r3[0], r3[1], 7, [97]);
+    local gb = vfs_cache_get(ga[0], ga[1], 7, [98]);
+    local gc = vfs_cache_get(gb[0], gb[1], 7, [99]);
+    // Spill tier conservation on clear.
+    local tsp = vfs_tracker_open_spill(gc[1], 20, 16, 40) else #limitExceeded -> gc[1];
+    local sp_s = vfs_slice_from_backing(mk_bytes(20, 3), SLICE_BACKING_SPILL(), 1);
+    local rsp = vfs_cache_insert(gc[0], tsp, 9, [115], sp_s);
+    local cl = vfs_cache_clear(rsp[0], rsp[1]);
+    g1[3] && ga[3] && !gb[3] && gc[3] && gc[1].cache_evictions == 1 && vfs_tracker_is_clean(cl[1])
+};
+
+local test_resolve_wrap(
+    raw: [int], chain: [int], hint: int, reads: int, st: VfsState,
+) -> (VfsSlice, VfsState, int) = {
+    local em = vfs_slice_from_bytes(codec_empty());
+    match vfs_resolve_chain(vfs_slice_from_bytes(raw), chain, hint, reads, st) {
+        #unsafeArchivePath -> (em, st, 256),
+        #limitExceeded -> (em, st, 257),
+        #corruptChecksum -> (em, st, 258),
+        #encryptedArchive -> (em, st, 259),
+        #notAContainer -> (em, st, 261),
+        #badZip -> (em, st, 261),
+        #badTar -> (em, st, 261),
+        #badRar -> (em, st, 261),
+        #badGzip -> (em, st, 261),
+        #badBzip2 -> (em, st, 261),
+        #badXz -> (em, st, 261),
+        #badDeflate -> (em, st, 261),
+        #unsupportedMethod -> (em, st, 261),
+        #unsupportedRarMethod -> (em, st, 261),
+        #unsupportedCompression -> (em, st, 261),
+        #entryNotFound -> (em, st, 261),
+        #notAFile -> (em, st, 261),
+        #outOfBounds -> (em, st, 261),
+        #missingTempDirCap -> (em, st, 261),
+        r -> (r[0], r[1], 0),
+    }
+};
+
+// Bit 3: Zero-copy nested stored containers (`zip-in-zip`, `tar-in-zip`, `zip-in-rar5`).
+test_vfs_zero_copy_nested() -> bool = {
+    local leaf = mk_bytes(48, 5);
+    local in_zip = zip_pack([ArchiveEntry(path: [104, 46, 116, 120, 116], data: leaf, is_dir: false)], false)
+        else #unsafeArchivePath -> codec_empty() else #limitExceeded -> codec_empty();
+    local in_tar = tar_pack([ArchiveEntry(path: [116, 46, 116, 120, 116], data: leaf, is_dir: false)])
+        else #unsafeArchivePath -> codec_empty();
+    local out_zip = zip_pack([
+        ArchiveEntry(path: [105, 46, 122, 105, 112], data: in_zip, is_dir: false),
+        ArchiveEntry(path: [105, 46, 116, 97, 114], data: in_tar, is_dir: false),
+    ], false) else #unsafeArchivePath -> codec_empty() else #limitExceeded -> codec_empty();
+    local out_rar = rar5_pack_stored([ArchiveEntry(path: [105, 46, 122, 105, 112], data: in_zip, is_dir: false)])
+        else #unsafeArchivePath -> codec_empty();
+    local st0 = vfs_context_default().state;
+    local rz = test_resolve_wrap(out_zip, [105, 46, 122, 105, 112, 33, 47, 104, 46, 116, 120, 116], VFS_HINT_SINGLE_SEQ(), 1, st0);
+    local bz = vfs_slice_read_all(rz[0], 4096) else #limitExceeded -> codec_empty();
+    local z_ok = rz[2] == 0 && codec_bytes_eq(bz, leaf) && rz[1].tracker.bytes_copied_to_mem == 0 && rz[1].tracker.zero_copy_slices_created == 2;
+    local rt = test_resolve_wrap(out_zip, [105, 46, 116, 97, 114, 33, 47, 116, 46, 116, 120, 116], VFS_HINT_SINGLE_SEQ(), 1, st0);
+    local bt = vfs_slice_read_all(rt[0], 4096) else #limitExceeded -> codec_empty();
+    local t_ok = rt[2] == 0 && codec_bytes_eq(bt, leaf) && rt[1].tracker.bytes_copied_to_mem == 0 && rt[1].tracker.zero_copy_slices_created == 2;
+    local rr = test_resolve_wrap(out_rar, [105, 46, 122, 105, 112, 33, 47, 104, 46, 116, 120, 116], VFS_HINT_SINGLE_SEQ(), 1, st0);
+    local br = vfs_slice_read_all(rr[0], 4096) else #limitExceeded -> codec_empty();
+    local r_ok = rr[2] == 0 && codec_bytes_eq(br, leaf) && rr[1].tracker.bytes_copied_to_mem == 0 && rr[1].tracker.zero_copy_slices_created == 2;
+    z_ok && t_ok && r_ok
+};
+
+// Bit 4: Compressed `.tar.gz`, `.tar.bz2`, `.tar.xz`, Deflate ZIP cache hit, and Spill teardown.
+test_vfs_compressed_and_spill() -> bool = {
+    local body = mk_bytes(80, 9);
+    local es = [ArchiveEntry(path: [97, 46, 116, 120, 116], data: body, is_dir: false)];
+    local tgz = archive_pack(ARCH_TAR_GZ(), es) else #unsafeArchivePath -> codec_empty() else #unsupportedArchive -> codec_empty() else #unsupportedCompression -> codec_empty() else #limitExceeded -> codec_empty();
+    local tbz = archive_pack(ARCH_TAR_BZ2(), es) else #unsafeArchivePath -> codec_empty() else #unsupportedArchive -> codec_empty() else #unsupportedCompression -> codec_empty() else #limitExceeded -> codec_empty();
+    local txz = archive_pack(ARCH_TAR_XZ(), es) else #unsafeArchivePath -> codec_empty() else #unsupportedArchive -> codec_empty() else #unsupportedCompression -> codec_empty() else #limitExceeded -> codec_empty();
+    local zdef = zip_pack(es, true) else #unsafeArchivePath -> codec_empty() else #limitExceeded -> codec_empty();
+    local pol = vfs_cache_policy_default() with { mem_cache_threshold = 32, max_spill_bytes = 65536, has_temp_dir_cap = true };
+    local st0 = vfs_state_new(pol, vfs_budget_default());
+    local rg = test_resolve_wrap(tgz, [97, 46, 116, 120, 116], VFS_HINT_SINGLE_SEQ(), 1, st0);
+    local ok_gz = rg[2] == 0
+        && codec_bytes_eq(vfs_slice_read_all(rg[0], 4096) else #limitExceeded -> codec_empty(), body)
+        && vfs_tracker_is_clean(vfs_teardown_state(rg[1]).tracker);
+    local rb = test_resolve_wrap(tbz, [97, 46, 116, 120, 116], VFS_HINT_SINGLE_SEQ(), 1, st0);
+    local ok_bz = rb[2] == 0
+        && codec_bytes_eq(vfs_slice_read_all(rb[0], 4096) else #limitExceeded -> codec_empty(), body);
+    local rx = test_resolve_wrap(txz, [97, 46, 116, 120, 116], VFS_HINT_SINGLE_SEQ(), 1, st0);
+    local ok_xz = rx[2] == 0
+        && codec_bytes_eq(vfs_slice_read_all(rx[0], 4096) else #limitExceeded -> codec_empty(), body);
+    // Deflate ZIP opened twice with RANDOM hint under threshold=32 -> spills once, hits cache on 2nd read!
+    local ok_sp = match vfs_open_slice(vfs_slice_from_bytes(zdef), st0) {
+        #notAContainer -> false, #badZip -> false, #badTar -> false, #badRar -> false,
+        #badGzip -> false, #badBzip2 -> false, #badXz -> false, #badDeflate -> false,
+        #encryptedArchive -> false, #unsupportedMethod -> false, #unsupportedRarMethod -> false,
+        #unsupportedCompression -> false, #unsafeArchivePath -> false, #corruptChecksum -> false,
+        #limitExceeded -> false, #missingTempDirCap -> false,
+        om -> match vfs_open_entry(om[0], [97, 46, 116, 120, 116], VFS_HINT_RANDOM(), 2, om[1]) {
+            #unsafeArchivePath -> false, #entryNotFound -> false, #notAFile -> false,
+            #outOfBounds -> false, #badZip -> false, #badRar -> false,
+            #unsupportedRarMethod -> false, #corruptChecksum -> false,
+            #limitExceeded -> false, #missingTempDirCap -> false,
+            r1 -> match vfs_open_entry(om[0], [97, 46, 116, 120, 116], VFS_HINT_RANDOM(), 2, r1[1]) {
+                #unsafeArchivePath -> false, #entryNotFound -> false, #notAFile -> false,
+                #outOfBounds -> false, #badZip -> false, #badRar -> false,
+                #unsupportedRarMethod -> false, #corruptChecksum -> false,
+                #limitExceeded -> false, #missingTempDirCap -> false,
+                r2 -> r2[1].tracker.decompression_count == 1
+                    && r2[1].tracker.cache_hits == 1
+                    && r2[1].tracker.live_spill_files == 1
+                    && vfs_tracker_is_clean(vfs_teardown_state(r2[1]).tracker),
+            },
+        },
+    };
+    ok_gz && ok_bz && ok_xz && ok_sp
+};
+
+// Bit 5: Strictly iterative `vfs_walk_recursive` & fail-closed nested guards.
+test_vfs_walk_and_guards() -> bool = {
+    local inner = zip_pack([ArchiveEntry(path: [104, 46, 116, 120, 116], data: [1, 2, 3], is_dir: false)], false)
+        else #unsafeArchivePath -> codec_empty() else #limitExceeded -> codec_empty();
+    local outer = zip_pack([ArchiveEntry(path: [105, 46, 122, 105, 112], data: inner, is_dir: false)], false)
+        else #unsafeArchivePath -> codec_empty() else #limitExceeded -> codec_empty();
+    local st0 = vfs_context_default().state;
+    local w_ok = match vfs_walk_recursive(vfs_slice_from_bytes(outer), 4, st0) {
+        #limitExceeded -> false, #unsafeArchivePath -> false, #corruptChecksum -> false, #badContainer -> false,
+        r -> r[0].len == 2,
+    };
+    local low_d = vfs_state_new(vfs_cache_policy_default(), vfs_budget_default() with { max_nesting_depth = 0 });
+    local d_rej = test_resolve_wrap(outer, [105, 46, 122, 105, 112, 33, 47, 104, 46, 116, 120, 116], VFS_HINT_SINGLE_SEQ(), 1, low_d)[2] == 257;
+    local bomb_zip = zip_pack([ArchiveEntry(path: [98, 46, 98, 105, 110], data: codec_zeros(8192), is_dir: false)], true)
+        else #unsafeArchivePath -> codec_empty() else #limitExceeded -> codec_empty();
+    local tight = vfs_state_new(vfs_cache_policy_default(), vfs_budget_default() with { max_compression_ratio = 10 });
+    local b_rej = test_resolve_wrap(bomb_zip, [98, 46, 98, 105, 110], VFS_HINT_SINGLE_SEQ(), 1, tight)[2] == 257;
+    w_ok && d_rej && b_rej
+};
+
+// Bit 6: Universal `PerceusResource` lifecycle, non-closing onError, borrow defer, reverse DAG teardown.
+test_vfs_perceus_resource() -> bool = {
+    local p0 = res_pool_new(true);
+    local a0 = res_acquire(p0, res_spec_spill_file(1, 512));
+    local a1 = res_acquire_with_deps(a0[0], res_spec_default(2), [a0[1]]) else #invalidResource -> (a0[0], -1);
+    local a2 = res_acquire_with_deps(a1[0], res_spec_closing_on_error(3), [a1[1]]) else #invalidResource -> (a1[0], -1);
+    // Default `on_error` does NOT close resource `a1`!
+    local e1 = res_notify_error(a2[0], a1[1], 7);
+    local keep_open = !e1[1] && res_is_closed_o1(e1[0], a1[1]) == 0;
+    // Active borrow defers physical close until `res_end_borrow`.
+    local b1 = res_begin_borrow(e1[0], a2[1]) else #resourceClosed -> e1[0];
+    local e2 = res_notify_error(b1, a2[1], 9);
+    local defer_ok = e2[1] && e2[0].physical_close_count == 0;
+    local b2 = res_end_borrow(e2[0], a2[1]);
+    local cl_after_b = b2.physical_close_count == 1;
+    // Duplicate `close_once` is idempotent no-op.
+    local dup = res_close_once(b2, a2[1]);
+    local idemp_ok = !dup[1] && dup[0].noop_close_count == 1 && res_idemp_close_noop_o1(dup[0], a2[1]) == 1;
+    // Release parent handles (`a0`, `a1`), then release leaf `a2` -> iterative reverse DAG teardown `[2, 1, 0]`.
+    local r0 = res_release(res_release(dup[0], a0[1]), a1[1]);
+    local r1 = res_release(r0, a2[1]);
+    local ord_ok = r1.close_order.len == 3
+        && (r1.close_order[0] else #outOfBounds -> -1) == 2
+        && (r1.close_order[1] else #outOfBounds -> -1) == 1
+        && (r1.close_order[2] else #outOfBounds -> -1) == 0;
+    keep_open && defer_ok && cl_after_b && idemp_ok && ord_ok && res_is_conserved(r1)
+};
+
+// Bit 7: `idempotentWrite` retry/hedge port policies + all 4 hedge branches + deadline enforcement.
+test_vfs_idemp_policies() -> bool = {
+    local non_id = res_policy_non_idempotent();
+    local with_k = res_policy_with_key(non_id);
+    local ref_r = match res_retry_checked(non_id, 3, BACKOFF_CONST(), 10, 0, 100, 0, 1000, [5], [0], 42) {
+        #nonIdempotentRetry -> true, _ -> false,
+    };
+    local ok_r = match res_retry_checked(with_k, 3, BACKOFF_LINEAR(), 10, 5, 100, 0, 1000, [4, 4, 4], [1, 1, 0], 99) {
+        #nonIdempotentRetry -> false, #timeout -> false, #retryExhausted -> false, #nonRetryableErr -> false,
+        out -> out.value == 99 && out.attempts == 3 && out.total_backoff_ns == 25 && out.elapsed_ns == 37,
+    };
+    local exp_r = match res_retry_checked(res_policy_idempotent(), 3, BACKOFF_EXP(), 10, 0, 30, 0, 1000, [1, 1, 1], [1, 1, 0], 7) {
+        #nonIdempotentRetry -> false, #timeout -> false, #retryExhausted -> false, #nonRetryableErr -> false,
+        out -> out.total_backoff_ns == 30 && out.attempts == 3,
+    };
+    local ref_h = match res_hedge_checked(non_id, 10, 0, 100, 5, true, true, 1, 5, true, 2) {
+        #nonIdempotentRetry -> true, _ -> false,
+    };
+    // Hedge `(Err, Ok)` exceeding `deadline_ns` MUST fail `#timeout`!
+    local dl_h = match res_hedge_checked(res_policy_pure(), 10, 0, 100, 200, false, true, 1, 500, true, 2) {
+        #timeout -> true, _ -> false,
+    };
+    // Hedge secondary wins cleanly inside deadline.
+    local sec_h = match res_hedge_checked(res_policy_idempotent(), 10, 0, 100, 80, true, true, 11, 20, true, 22) {
+        #invalidLimit -> false, #nonIdempotentRetry -> false, #timeout -> false, #hedgeFailed -> false,
+        out -> out.value == 22 && out.winner == HEDGE_WIN_SECONDARY() && out.secondary_launched && out.cancelled_loser && out.elapsed_ns == 30,
+    };
+    // Fast primary wins without launching secondary.
+    local pri_h = match res_hedge_checked(res_policy_idempotent(), 50, 0, 100, 12, true, true, 33, 5, true, 44) {
+        #invalidLimit -> false, #nonIdempotentRetry -> false, #timeout -> false, #hedgeFailed -> false,
+        out -> out.value == 33 && out.winner == HEDGE_WIN_PRIMARY() && !out.secondary_launched && out.elapsed_ns == 12,
+    };
+    ref_r && ok_r && exp_r && ref_h && dl_h && sec_h && pri_h && res_policy_allows_retry_o1(with_k) == 1
+};
+
+test_all_vfs_integrated() -> int =
+    (if test_vfs_slice_and_paths() { 1 } else { 0 })
+        + (if test_vfs_policy_and_allowance() { 2 } else { 0 })
+        + (if test_vfs_lru_cache() { 4 } else { 0 })
+        + (if test_vfs_zero_copy_nested() { 8 } else { 0 })
+        + (if test_vfs_compressed_and_spill() { 16 } else { 0 })
+        + (if test_vfs_walk_and_guards() { 32 } else { 0 })
+        + (if test_vfs_perceus_resource() { 64 } else { 0 })
+        + (if test_vfs_idemp_policies() { 128 } else { 0 });
+
+// --- JIT Parity Bridge Entrypoints for Rust Differential Verification ---
+
+jit_vfs_decide(is_stored: int, uncomp: int, hint: int, reads: int, thresh: int, max_sp: int, has_cap: int) -> int = {
+    local pol = VfsCachePolicy(
+        mem_cache_threshold: thresh, max_mem_cache_bytes: 16777216,
+        max_spill_bytes: max_sp, has_temp_dir_cap: has_cap != 0,
+    );
+    vfs_decide_materialization(pol, is_stored != 0, uncomp, hint, reads)
+        else #missingTempDirCap -> -10
+        else #limitExceeded -> -11
+};
+
+jit_vfs_norm_path(raw: [int]) -> [int] =
+    vfs_normalize_entry_path(raw) else #unsafeArchivePath -> [256];
+
+jit_vfs_resolve_bytes(raw_container: [int], chain: [int], hint: int) -> [int] = {
+    local r = test_resolve_wrap(raw_container, chain, hint, 2, vfs_context_default().state);
+    if r[2] != 0 {
+        [r[2]]
+    } else {
+        vfs_slice_read_all(r[0], 16777216) else #limitExceeded -> [260]
+    }
+};
+
+jit_vfs_resolve_zero_copy_stats(raw_container: [int], chain: [int]) -> [int] = {
+    local r = test_resolve_wrap(raw_container, chain, VFS_HINT_SINGLE_SEQ(), 1, vfs_context_default().state);
+    if r[2] != 0 {
+        [-1, -1, -1, -1, -1]
+    } else {
+        [r[0].offset, r[0].len, r[1].tracker.bytes_copied_to_mem, r[1].tracker.zero_copy_slices_created, r[1].tracker.decompression_count]
+    }
+};
+
+jit_vfs_walk_count(raw_container: [int], max_depth: int, max_ratio: int) -> int = {
+    local cfg = vfs_budget_default() with { max_compression_ratio = max_ratio };
+    local st = vfs_state_new(vfs_cache_policy_default(), cfg);
+    match vfs_walk_recursive(vfs_slice_from_bytes(raw_container), max_depth, st) {
+        #limitExceeded -> -1,
+        #unsafeArchivePath -> -2,
+        #corruptChecksum -> -3,
+        #badContainer -> -4,
+        r -> r[0].len,
+    }
+};
+
+jit_vfs_hedge_eval(
+    w_ext: int, idemp: int, has_k: int, hedge_after: int, dl: int,
+    p_dur: int, p_ok: int, p_ret: int, p_val: int, s_dur: int, s_ok: int, s_val: int,
+) -> [int] = {
+    local pol = WriteIdempPolicy(writes_external: w_ext != 0, idempotent_write: idemp != 0, has_idempotency_key: has_k != 0);
+    match res_hedge_checked(pol, hedge_after, 0, dl, p_dur, p_ok != 0, p_ret != 0, p_val, s_dur, s_ok != 0, s_val) {
+        #invalidLimit -> [-1, 0, 0, 0, 0],
+        #nonIdempotentRetry -> [-2, 0, 0, 0, 0],
+        #timeout -> [-3, 0, 0, 0, 0],
+        #hedgeFailed -> [-4, 0, 0, 0, 0],
+        out -> [out.value, out.winner, if out.secondary_launched { 1 } else { 0 }, if out.cancelled_loser { 1 } else { 0 }, out.elapsed_ns],
+    }
+};
+
+jit_vfs_mount_rar5_code(raw: [int]) -> int =
+    match vfs_mount_rar5_bytes(raw, 64) {
+        #badRar -> 1, #encryptedArchive -> 2, #unsupportedRarMethod -> 3,
+        #unsafeArchivePath -> 4, #corruptChecksum -> 5, #limitExceeded -> 6,
+        m -> 100 + m.entries.len,
+    };
+
+jit_vfs_sniff(raw: [int]) -> int =
+    vfs_sniff_slice(vfs_slice_from_bytes(raw));
+
+jit_vfs_p0_3_guards() -> int = {
+    // 1. Oversized spill insert accounts rejected spill as closed/unlinked (0 leaked FDs/bytes).
+    local t0 = vfs_tracker_open_spill(vfs_tracker_new(), 64, 16, 128) else #limitExceeded -> vfs_tracker_new();
+    local big_sp = vfs_slice_from_backing(mk_bytes(64, 1), SLICE_BACKING_SPILL(), 1);
+    local ins = vfs_cache_insert(vfs_cache_new(64, 32), t0, 1, [115], big_sp);
+    local ok_sp = vfs_tracker_is_clean(ins[1]) && ins[0].spill.live_count == 0;
+    // 2. Non-monotonic `vfs_lru_get_and_touch` with `tick < old_tick` sifts UP to heap root.
+    local sa = vfs_slice_from_bytes([1, 2]); local sb = vfs_slice_from_bytes([3, 4]);
+    local r1 = vfs_lru_insert(vfs_lru_tier_new(16), 1, [97], sa, 10);
+    local r2 = vfs_lru_insert(r1[0], 1, [98], sb, 20);
+    local gt = vfs_lru_get_and_touch(r2[0], 1, [98], 5);
+    local pop = vfs_lru_pop_oldest(gt[0]);
+    local ok_hp = gt[2] && pop[2] && codec_bytes_eq(pop[1].data, [3, 4]);
+    // 3. `eff_max_spill = min(policy.max_spill_bytes, cache.spill.cap_bytes)` enforces tighter cache cap.
+    local zdef = zip_pack([ArchiveEntry(path: [97, 46, 116, 120, 116], data: mk_bytes(80, 2), is_dir: false)], true)
+        else #unsafeArchivePath -> codec_empty() else #limitExceeded -> codec_empty();
+    local pol = vfs_cache_policy_default() with { mem_cache_threshold = 32, max_spill_bytes = 4096, has_temp_dir_cap = true };
+    local st0 = vfs_state_new(pol, vfs_budget_default()) with { cache = vfs_cache_new(64, 40) };
+    local ok_eff = test_resolve_wrap(zdef, [97, 46, 116, 120, 116], VFS_HINT_RANDOM(), 2, st0)[2] == 257;
+    // 4. Negative `ResSpec.spill_bytes` fails closed with `#invalidResource`.
+    local ok_neg = match res_acquire_with_deps(res_pool_new(false), res_spec_spill_file(1, -1), codec_empty()) {
+        #invalidResource -> true, _ -> false,
+    };
+    (if ok_sp { 1 } else { 0 }) + (if ok_hp { 2 } else { 0 }) + (if ok_eff { 4 } else { 0 }) + (if ok_neg { 8 } else { 0 })
+};
+
+jit_vfs_retry_eval(
+    w_ext: int, idemp: int, has_k: int, max_ret: int, bo_kind: int, base_ns: int, step_ns: int, max_ns: int,
+    dl: int, durs: [int], stats: [int],
+) -> [int] = {
+    local pol = WriteIdempPolicy(writes_external: w_ext != 0, idempotent_write: idemp != 0, has_idempotency_key: has_k != 0);
+    match res_retry_checked(pol, max_ret, bo_kind, base_ns, step_ns, max_ns, 0, dl, durs, stats, 777) {
+        #nonIdempotentRetry -> [-2, 0, 0],
+        #timeout -> [-3, 0, 0],
+        #retryExhausted -> [-4, 0, 0],
+        #nonRetryableErr -> [-5, 0, 0],
+        out -> [out.attempts, out.total_backoff_ns, out.elapsed_ns],
+    }
+};

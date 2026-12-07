@@ -1,0 +1,299 @@
+// Unified pure-Zed Container-Agnostic VFS & Universal `PerceusResource` Facade
+// (`libzed::vfs`): nested `!/` chain resolution, strictly iterative recursive
+// archive walking, deterministic cache/spill/FD teardown, and conservation audit.
+// PortCaps = [] — zero ambient capabilities.
+
+import src.codec.crc.{codec_append, codec_empty, codec_get_u8};
+import src.vfs.cache.{VfsSliceCache, vfs_cache_clear, vfs_cache_new};
+import src.vfs.policy.{
+    VFS_HINT_NESTED,
+    VfsAllowance,
+    VfsBudgetConfig,
+    VfsCachePolicy,
+    VfsTracker,
+    vfs_allowance_enter_nested,
+    vfs_allowance_new,
+    vfs_budget_default,
+    vfs_cache_policy_default,
+    vfs_tracker_is_clean,
+    vfs_tracker_new,
+};
+import src.vfs.container.{
+    VfsState,
+    vfs_open_entry,
+    vfs_open_slice,
+    vfs_sniff_slice,
+};
+import src.vfs.resource.{
+    ResPool,
+    res_is_conserved,
+    res_pool_new,
+};
+import src.vfs.slice.{
+    VfsSlice,
+    vfs_split_chain,
+};
+import src.vfs.zip_view.{
+    VFS_FMT_UNKNOWN,
+    VfsEntryRec,
+    VfsMount,
+    vfs_empty_entry_rec,
+};
+
+struct VfsContext {
+    state: VfsState,
+    resources: ResPool,
+}
+
+vfs_state_new(policy: VfsCachePolicy, budget: VfsBudgetConfig) -> VfsState =
+    VfsState(
+        allowance: vfs_allowance_new(budget),
+        policy: policy,
+        tracker: vfs_tracker_new(),
+        cache: vfs_cache_new(policy.max_mem_cache_bytes, policy.max_spill_bytes),
+        next_spill_id: 1,
+    );
+
+vfs_context_new(policy: VfsCachePolicy, budget: VfsBudgetConfig) -> VfsContext =
+    VfsContext(state: vfs_state_new(policy, budget), resources: res_pool_new(false));
+
+vfs_context_default() -> VfsContext =
+    vfs_context_new(vfs_cache_policy_default(), vfs_budget_default());
+
+// Deterministic teardown clearing all cached slices & spill handles cleanly.
+vfs_teardown_state(st: VfsState) -> VfsState = {
+    local cl = vfs_cache_clear(st.cache, st.tracker);
+    st with { cache = cl[0], tracker = cl[1] }
+};
+
+vfs_teardown_context(ctx: VfsContext) -> VfsContext =
+    ctx with { state = vfs_teardown_state(ctx.state) };
+
+vfs_context_is_clean(ctx: VfsContext) -> bool =
+    vfs_tracker_is_clean(ctx.state.tracker) && res_is_conserved(ctx.resources);
+
+// Resolve an arbitrarily nested `!/` chain (`inner.zip!/nested.tar!/hello.txt`)
+// directly over `root_slice` with zero-copy slicing for stored chains.
+vfs_resolve_chain(
+    root_slice: VfsSlice,
+    chain: [int],
+    leaf_hint: int,
+    expected_reads: int,
+    st0: VfsState,
+) -> (VfsSlice, VfsState)
+    | #notAContainer | #badZip | #badTar | #badRar | #badGzip | #badBzip2 | #badXz | #badDeflate
+    | #encryptedArchive | #unsupportedMethod | #unsupportedRarMethod | #unsupportedCompression
+    | #unsafeArchivePath | #entryNotFound | #notAFile | #outOfBounds
+    | #corruptChecksum | #limitExceeded | #missingTempDirCap =
+    match vfs_split_chain(chain) {
+        #unsafeArchivePath -> #unsafeArchivePath,
+        segs -> {
+            local last_i = segs.len - 1;
+            local step_res = loop {
+                initial i = 0;
+                initial cur_slice = root_slice;
+                initial cur_st = st0;
+                initial err = 0;
+                while i < last_i && err == 0;
+                local seg = segs[i] else #outOfBounds -> codec_empty();
+                match vfs_open_slice(cur_slice, cur_st) {
+                    #notAContainer -> { err' = 1; cur_slice' = cur_slice; cur_st' = cur_st; i' = i + 1; },
+                    #badZip -> { err' = 2; cur_slice' = cur_slice; cur_st' = cur_st; i' = i + 1; },
+                    #badTar -> { err' = 3; cur_slice' = cur_slice; cur_st' = cur_st; i' = i + 1; },
+                    #badRar -> { err' = 4; cur_slice' = cur_slice; cur_st' = cur_st; i' = i + 1; },
+                    #badGzip -> { err' = 5; cur_slice' = cur_slice; cur_st' = cur_st; i' = i + 1; },
+                    #badBzip2 -> { err' = 6; cur_slice' = cur_slice; cur_st' = cur_st; i' = i + 1; },
+                    #badXz -> { err' = 7; cur_slice' = cur_slice; cur_st' = cur_st; i' = i + 1; },
+                    #badDeflate -> { err' = 8; cur_slice' = cur_slice; cur_st' = cur_st; i' = i + 1; },
+                    #encryptedArchive -> { err' = 9; cur_slice' = cur_slice; cur_st' = cur_st; i' = i + 1; },
+                    #unsupportedMethod -> { err' = 10; cur_slice' = cur_slice; cur_st' = cur_st; i' = i + 1; },
+                    #unsupportedRarMethod -> { err' = 11; cur_slice' = cur_slice; cur_st' = cur_st; i' = i + 1; },
+                    #unsupportedCompression -> { err' = 12; cur_slice' = cur_slice; cur_st' = cur_st; i' = i + 1; },
+                    #unsafeArchivePath -> { err' = 13; cur_slice' = cur_slice; cur_st' = cur_st; i' = i + 1; },
+                    #corruptChecksum -> { err' = 14; cur_slice' = cur_slice; cur_st' = cur_st; i' = i + 1; },
+                    #limitExceeded -> { err' = 15; cur_slice' = cur_slice; cur_st' = cur_st; i' = i + 1; },
+                    #missingTempDirCap -> { err' = 16; cur_slice' = cur_slice; cur_st' = cur_st; i' = i + 1; },
+                    opened -> match vfs_allowance_enter_nested(opened[1].allowance) {
+                        #limitExceeded -> { err' = 15; cur_slice' = cur_slice; cur_st' = opened[1]; i' = i + 1; },
+                        na -> {
+                            local next_st = opened[1] with { allowance = na };
+                            match vfs_open_entry(opened[0], seg, VFS_HINT_NESTED(), 2, next_st) {
+                                #unsafeArchivePath -> { err' = 13; cur_slice' = cur_slice; cur_st' = next_st; i' = i + 1; },
+                                #entryNotFound -> { err' = 17; cur_slice' = cur_slice; cur_st' = next_st; i' = i + 1; },
+                                #notAFile -> { err' = 18; cur_slice' = cur_slice; cur_st' = next_st; i' = i + 1; },
+                                #outOfBounds -> { err' = 19; cur_slice' = cur_slice; cur_st' = next_st; i' = i + 1; },
+                                #badZip -> { err' = 2; cur_slice' = cur_slice; cur_st' = next_st; i' = i + 1; },
+                                #badRar -> { err' = 4; cur_slice' = cur_slice; cur_st' = next_st; i' = i + 1; },
+                                #unsupportedRarMethod -> { err' = 11; cur_slice' = cur_slice; cur_st' = next_st; i' = i + 1; },
+                                #corruptChecksum -> { err' = 14; cur_slice' = cur_slice; cur_st' = next_st; i' = i + 1; },
+                                #limitExceeded -> { err' = 15; cur_slice' = cur_slice; cur_st' = next_st; i' = i + 1; },
+                                #missingTempDirCap -> { err' = 16; cur_slice' = cur_slice; cur_st' = next_st; i' = i + 1; },
+                                child -> { err' = 0; cur_slice' = child[0]; cur_st' = child[1]; i' = i + 1; },
+                            }
+                        },
+                    },
+                }
+            };
+            if step_res.err != 0 {
+                vfs_map_chain_err(step_res.err)
+            } else {
+                local leaf_seg = segs[last_i] else #outOfBounds -> codec_empty();
+                match vfs_open_slice(step_res.cur_slice, step_res.cur_st) {
+                    #notAContainer -> #notAContainer, #badZip -> #badZip, #badTar -> #badTar,
+                    #badRar -> #badRar, #badGzip -> #badGzip, #badBzip2 -> #badBzip2,
+                    #badXz -> #badXz, #badDeflate -> #badDeflate, #encryptedArchive -> #encryptedArchive,
+                    #unsupportedMethod -> #unsupportedMethod, #unsupportedRarMethod -> #unsupportedRarMethod,
+                    #unsupportedCompression -> #unsupportedCompression, #unsafeArchivePath -> #unsafeArchivePath,
+                    #corruptChecksum -> #corruptChecksum, #limitExceeded -> #limitExceeded,
+                    #missingTempDirCap -> #missingTempDirCap,
+                    fin_m -> vfs_open_entry(fin_m[0], leaf_seg, leaf_hint, expected_reads, fin_m[1]),
+                }
+            }
+        },
+    };
+
+local vfs_map_chain_err(
+    code: int,
+) -> (VfsSlice, VfsState)
+    | #notAContainer | #badZip | #badTar | #badRar | #badGzip | #badBzip2 | #badXz | #badDeflate
+    | #encryptedArchive | #unsupportedMethod | #unsupportedRarMethod | #unsupportedCompression
+    | #unsafeArchivePath | #entryNotFound | #notAFile | #outOfBounds
+    | #corruptChecksum | #limitExceeded | #missingTempDirCap =
+    if code == 1 { #notAContainer } else if code == 2 { #badZip } else if code == 3 { #badTar }
+    else if code == 4 { #badRar } else if code == 5 { #badGzip } else if code == 6 { #badBzip2 }
+    else if code == 7 { #badXz } else if code == 8 { #badDeflate } else if code == 9 { #encryptedArchive }
+    else if code == 10 { #unsupportedMethod } else if code == 11 { #unsupportedRarMethod }
+    else if code == 12 { #unsupportedCompression } else if code == 13 { #unsafeArchivePath }
+    else if code == 14 { #corruptChecksum } else if code == 15 { #limitExceeded }
+    else if code == 16 { #missingTempDirCap } else if code == 17 { #entryNotFound }
+    else if code == 18 { #notAFile } else { #outOfBounds };
+
+struct VfsWalkItem {
+    virtual_path: [int],
+    depth: int,
+    uncomp_size: int,
+    is_dir: bool,
+    is_stored: bool,
+}
+
+struct VfsWalkFrame {
+    slice: VfsSlice,
+    prefix: [int],
+    depth: int,
+}
+
+local vfs_join_vpath(prefix: [int], name: [int]) -> [int] =
+    if prefix.len == 0 { name } else { codec_append(prefix.push(33).push(47), name) };
+
+local vfs_ascii_lower(b: int) -> int =
+    if b >= 65 && b <= 90 { b + 32 } else { b };
+
+local vfs_ends_with_4(p: [int], c0: int, c1: int, c2: int, c3: int) -> bool =
+    p.len >= 4
+        && vfs_ascii_lower(codec_get_u8(p, p.len - 4)) == c0
+        && vfs_ascii_lower(codec_get_u8(p, p.len - 3)) == c1
+        && vfs_ascii_lower(codec_get_u8(p, p.len - 2)) == c2
+        && vfs_ascii_lower(codec_get_u8(p, p.len - 1)) == c3;
+
+local vfs_ends_with_3(p: [int], c0: int, c1: int, c2: int) -> bool =
+    p.len >= 3
+        && vfs_ascii_lower(codec_get_u8(p, p.len - 3)) == c0
+        && vfs_ascii_lower(codec_get_u8(p, p.len - 2)) == c1
+        && vfs_ascii_lower(codec_get_u8(p, p.len - 1)) == c2;
+
+local vfs_should_probe_nested(rec: VfsEntryRec) -> bool =
+    rec.is_stored
+        || vfs_ends_with_4(rec.path, 46, 122, 105, 112)
+        || vfs_ends_with_4(rec.path, 46, 116, 97, 114)
+        || vfs_ends_with_4(rec.path, 46, 114, 97, 114)
+        || vfs_ends_with_4(rec.path, 46, 106, 97, 114)
+        || vfs_ends_with_4(rec.path, 46, 119, 104, 108)
+        || vfs_ends_with_4(rec.path, 46, 98, 122, 50)
+        || vfs_ends_with_3(rec.path, 46, 103, 122)
+        || vfs_ends_with_3(rec.path, 46, 120, 122);
+
+local vfs_walk_frame(
+    m: VfsMount, fr: VfsWalkFrame, eff_max: int,
+    out0: [VfsWalkItem], stk0: [VfsWalkFrame], st0: VfsState,
+) -> ([VfsWalkItem], [VfsWalkFrame], VfsState, int) = {
+    local inner = loop {
+        initial i = 0; initial acc_o = out0; initial acc_s = stk0; initial acc_st = st0; initial e = 0;
+        while i < m.entries.len && e == 0;
+        local rec = m.entries[i] else #outOfBounds -> vfs_empty_entry_rec();
+        local vp = vfs_join_vpath(fr.prefix, rec.path);
+        local no = acc_o.push(VfsWalkItem(
+            virtual_path: vp, depth: fr.depth, uncomp_size: rec.uncomp_size,
+            is_dir: rec.is_dir, is_stored: rec.is_stored,
+        ));
+        if !rec.is_dir && fr.depth < eff_max && vfs_should_probe_nested(rec) {
+            match vfs_open_entry(m, rec.path, VFS_HINT_NESTED(), 2, acc_st) {
+                #limitExceeded -> { e' = 1; acc_o' = no; acc_s' = acc_s; acc_st' = acc_st; i' = i + 1; },
+                #unsafeArchivePath -> { e' = 2; acc_o' = no; acc_s' = acc_s; acc_st' = acc_st; i' = i + 1; },
+                #corruptChecksum -> { e' = 3; acc_o' = no; acc_s' = acc_s; acc_st' = acc_st; i' = i + 1; },
+                #entryNotFound -> { e' = 0; acc_o' = no; acc_s' = acc_s; acc_st' = acc_st; i' = i + 1; },
+                #notAFile -> { e' = 0; acc_o' = no; acc_s' = acc_s; acc_st' = acc_st; i' = i + 1; },
+                #outOfBounds -> { e' = 0; acc_o' = no; acc_s' = acc_s; acc_st' = acc_st; i' = i + 1; },
+                #badZip -> { e' = 0; acc_o' = no; acc_s' = acc_s; acc_st' = acc_st; i' = i + 1; },
+                #badRar -> { e' = 0; acc_o' = no; acc_s' = acc_s; acc_st' = acc_st; i' = i + 1; },
+                #unsupportedRarMethod -> { e' = 0; acc_o' = no; acc_s' = acc_s; acc_st' = acc_st; i' = i + 1; },
+                #missingTempDirCap -> { e' = 0; acc_o' = no; acc_s' = acc_s; acc_st' = acc_st; i' = i + 1; },
+                ch -> {
+                    local ns = if vfs_sniff_slice(ch[0]) != VFS_FMT_UNKNOWN() {
+                        acc_s.push(VfsWalkFrame(slice: ch[0], prefix: vp, depth: fr.depth + 1))
+                    } else { acc_s };
+                    e' = 0; acc_o' = no; acc_s' = ns; acc_st' = ch[1]; i' = i + 1;
+                },
+            }
+        } else {
+            e' = 0; acc_o' = no; acc_s' = acc_s; acc_st' = acc_st; i' = i + 1;
+        }
+    };
+    (inner.acc_o, inner.acc_s, inner.acc_st, inner.e)
+};
+
+// Strictly iterative recursive archive walk across nested containers up to `max_depth`.
+vfs_walk_recursive(
+    root_slice: VfsSlice,
+    max_depth: int,
+    st0: VfsState,
+) -> ([VfsWalkItem], VfsState) | #limitExceeded | #unsafeArchivePath | #corruptChecksum | #badContainer = {
+    local rem_d = st0.allowance.cfg.max_nesting_depth - st0.allowance.depth;
+    local eff_max = if max_depth < rem_d { max_depth } else { rem_d };
+    local empty_w: [VfsWalkItem] = [];
+    local init_stk = [VfsWalkFrame(slice: root_slice, prefix: codec_empty(), depth: 0)];
+    local fin = loop {
+        initial stk = init_stk;
+        initial out = empty_w;
+        initial cur_st = st0;
+        initial err = 0;
+        while stk.len > 0 && err == 0;
+        local top_i = stk.len - 1;
+        local fr = stk[top_i] else #outOfBounds -> VfsWalkFrame(slice: root_slice, prefix: codec_empty(), depth: 0);
+        local stk0 = stk.slice(0, top_i);
+        match vfs_open_slice(fr.slice, cur_st) {
+            #limitExceeded -> { err' = 1; stk' = stk0; out' = out; cur_st' = cur_st; },
+            #unsafeArchivePath -> { err' = 2; stk' = stk0; out' = out; cur_st' = cur_st; },
+            #corruptChecksum -> { err' = 3; stk' = stk0; out' = out; cur_st' = cur_st; },
+            #notAContainer -> { err' = 4; stk' = stk0; out' = out; cur_st' = cur_st; },
+            #badZip -> { err' = 4; stk' = stk0; out' = out; cur_st' = cur_st; },
+            #badTar -> { err' = 4; stk' = stk0; out' = out; cur_st' = cur_st; },
+            #badRar -> { err' = 4; stk' = stk0; out' = out; cur_st' = cur_st; },
+            #badGzip -> { err' = 4; stk' = stk0; out' = out; cur_st' = cur_st; },
+            #badBzip2 -> { err' = 4; stk' = stk0; out' = out; cur_st' = cur_st; },
+            #badXz -> { err' = 4; stk' = stk0; out' = out; cur_st' = cur_st; },
+            #badDeflate -> { err' = 4; stk' = stk0; out' = out; cur_st' = cur_st; },
+            #encryptedArchive -> { err' = 4; stk' = stk0; out' = out; cur_st' = cur_st; },
+            #unsupportedMethod -> { err' = 4; stk' = stk0; out' = out; cur_st' = cur_st; },
+            #unsupportedRarMethod -> { err' = 4; stk' = stk0; out' = out; cur_st' = cur_st; },
+            #unsupportedCompression -> { err' = 4; stk' = stk0; out' = out; cur_st' = cur_st; },
+            #missingTempDirCap -> { err' = 4; stk' = stk0; out' = out; cur_st' = cur_st; },
+            om -> {
+                local r = vfs_walk_frame(om[0], fr, eff_max, out, stk0, om[1]);
+                out' = r[0]; stk' = r[1]; cur_st' = r[2]; err' = r[3];
+            },
+        }
+    };
+    if fin.err == 1 { #limitExceeded } else if fin.err == 2 { #unsafeArchivePath }
+    else if fin.err == 3 { #corruptChecksum } else if fin.err == 4 { #badContainer }
+    else { (fin.out, fin.cur_st) }
+};

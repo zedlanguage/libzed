@@ -1,0 +1,494 @@
+// Pure-Zed universal extensible `PerceusResource` protocol, constant-stack
+// iterative dependency-DAG drop queue, conservation tracker, and `idempotentWrite`
+// `retry` / `hedge` port policies (`libzed::vfs::resource`).
+// PortCaps = [] — zero ambient capabilities.
+
+import src.codec.crc.{codec_empty, codec_set_i};
+
+BACKOFF_CONST() -> int = 0;
+BACKOFF_LINEAR() -> int = 1;
+BACKOFF_EXP() -> int = 2;
+
+HEDGE_WIN_PRIMARY() -> int = 1;
+HEDGE_WIN_SECONDARY() -> int = 2;
+
+// Hook contract descriptor for any custom or built-in Perceus-managed resource.
+// Normative defaults: `on_error_closes = false`, `close_idempotent_write = true`.
+struct ResSpec {
+    type_id: int,
+    on_error_closes: bool,
+    close_idempotent_write: bool,
+    is_fd: bool,
+    spill_bytes: int,
+}
+
+res_spec_default(type_id: int) -> ResSpec =
+    ResSpec(
+        type_id: type_id,
+        on_error_closes: false,
+        close_idempotent_write: true,
+        is_fd: false,
+        spill_bytes: 0,
+    );
+
+res_spec_closing_on_error(type_id: int) -> ResSpec =
+    ResSpec(
+        type_id: type_id,
+        on_error_closes: true,
+        close_idempotent_write: true,
+        is_fd: false,
+        spill_bytes: 0,
+    );
+
+res_spec_spill_file(type_id: int, spill_bytes: int) -> ResSpec =
+    ResSpec(
+        type_id: type_id,
+        on_error_closes: false,
+        close_idempotent_write: true,
+        is_fd: true,
+        spill_bytes: spill_bytes,
+    );
+
+struct ResPool {
+    type_ids: [int],
+    on_err_closes: [int],
+    is_fd: [int],
+    spill_bytes: [int],
+    rc: [int],
+    closed: [int],
+    phys_closed: [int],
+    borrows: [int],
+    dep_start: [int],
+    dep_len: [int],
+    dep_edges: [int],
+    init_count: int,
+    open_resources: int,
+    physical_close_count: int,
+    noop_close_count: int,
+    on_error_count: int,
+    on_error_close_count: int,
+    open_fds: int,
+    live_spill_files: int,
+    live_spill_bytes: int,
+    close_order: [int],
+    record_order: bool,
+}
+
+res_pool_new(record_order: bool) -> ResPool =
+    ResPool(
+        type_ids: [], on_err_closes: [], is_fd: [], spill_bytes: [],
+        rc: [], closed: [], phys_closed: [], borrows: [],
+        dep_start: [], dep_len: [], dep_edges: [],
+        init_count: 0, open_resources: 0, physical_close_count: 0,
+        noop_close_count: 0, on_error_count: 0, on_error_close_count: 0,
+        open_fds: 0, live_spill_files: 0, live_spill_bytes: 0,
+        close_order: [], record_order: record_order,
+    );
+
+res_is_conserved(p: ResPool) -> bool =
+    p.open_resources == 0
+        && p.physical_close_count == p.init_count
+        && p.open_fds == 0
+        && p.live_spill_files == 0
+        && p.live_spill_bytes == 0;
+
+// Acquire a managed resource retaining parent dependency handles `deps` (`rc[dep] += 1`).
+res_acquire_with_deps(p: ResPool, spec: ResSpec, deps: [int]) -> (ResPool, int) | #invalidResource =
+    if spec.spill_bytes < 0 {
+        #invalidResource
+    } else {
+        local bad = loop {
+            initial i = 0; initial err = false;
+            while i < deps.len && !err;
+            local d = deps[i] else #outOfBounds -> -1;
+            err' = d < 0 || d >= p.rc.len || (p.rc[d] else #outOfBounds -> 0) <= 0;
+            i' = i + 1;
+        }.err;
+        if bad {
+            #invalidResource
+        } else {
+            local id = p.rc.len;
+            local dstart = p.dep_edges.len;
+            local st = loop {
+                initial i = 0; initial nrc = p.rc; initial nedges = p.dep_edges;
+                while i < deps.len;
+                local d = deps[i] else #outOfBounds -> 0;
+                nrc' = codec_set_i(nrc, d, (nrc[d] else #outOfBounds -> 0) + 1);
+                nedges' = nedges.push(d);
+                i' = i + 1;
+            };
+            local fd_inc = if spec.is_fd { 1 } else { 0 };
+            local sp_inc = if spec.spill_bytes > 0 { 1 } else { 0 };
+            local np = p with {
+                type_ids = p.type_ids.push(spec.type_id),
+                on_err_closes = p.on_err_closes.push(if spec.on_error_closes { 1 } else { 0 }),
+                is_fd = p.is_fd.push(fd_inc),
+                spill_bytes = p.spill_bytes.push(spec.spill_bytes),
+                rc = st.nrc.push(1),
+                closed = p.closed.push(0),
+                phys_closed = p.phys_closed.push(0),
+                borrows = p.borrows.push(0),
+                dep_start = p.dep_start.push(dstart),
+                dep_len = p.dep_len.push(deps.len),
+                dep_edges = st.nedges,
+                init_count = p.init_count + 1,
+                open_resources = p.open_resources + 1,
+                open_fds = p.open_fds + fd_inc,
+                live_spill_files = p.live_spill_files + sp_inc,
+                live_spill_bytes = p.live_spill_bytes + spec.spill_bytes,
+            };
+            (np, id)
+        }
+    };
+
+res_acquire(p: ResPool, spec: ResSpec) -> (ResPool, int) =
+    res_acquire_with_deps(p, spec, codec_empty()) else #invalidResource -> (p, -1);
+
+res_clone(p: ResPool, id: int) -> ResPool | #invalidResource =
+    if id < 0 || id >= p.rc.len || (p.rc[id] else #outOfBounds -> 0) <= 0 {
+        #invalidResource
+    } else {
+        p with { rc = codec_set_i(p.rc, id, (p.rc[id] else #outOfBounds -> 0) + 1) }
+    };
+
+local res_finalize_physical(p: ResPool, id: int) -> ResPool =
+    if (p.borrows[id] else #outOfBounds -> 0) != 0 || (p.phys_closed[id] else #outOfBounds -> 1) != 0 {
+        p
+    } else {
+        local fd_dec = p.is_fd[id] else #outOfBounds -> 0;
+        local sb = p.spill_bytes[id] else #outOfBounds -> 0;
+        local sp_dec = if sb > 0 { 1 } else { 0 };
+        local ord = if p.record_order { p.close_order.push(id) } else { p.close_order };
+        p with {
+            phys_closed = codec_set_i(p.phys_closed, id, 1),
+            open_resources = if p.open_resources > 0 { p.open_resources - 1 } else { 0 },
+            physical_close_count = p.physical_close_count + 1,
+            open_fds = if p.open_fds >= fd_dec { p.open_fds - fd_dec } else { 0 },
+            live_spill_files = if p.live_spill_files >= sp_dec { p.live_spill_files - sp_dec } else { 0 },
+            live_spill_bytes = if p.live_spill_bytes >= sb { p.live_spill_bytes - sb } else { 0 },
+            close_order = ord,
+        }
+    };
+
+// Idempotent `close_once` latch: physical close runs at most once.
+res_close_once(p: ResPool, id: int) -> (ResPool, bool) =
+    if id < 0 || id >= p.closed.len {
+        (p, false)
+    } else if (p.closed[id] else #outOfBounds -> 1) != 0 {
+        (p with { noop_close_count = p.noop_close_count + 1 }, false)
+    } else {
+        local p1 = p with { closed = codec_set_i(p.closed, id, 1) };
+        (res_finalize_physical(p1, id), true)
+    };
+
+// Re-entrant borrow guard: rejects already-closed handles; defers physical close until borrow count hits 0.
+res_begin_borrow(p: ResPool, id: int) -> ResPool | #resourceClosed =
+    if id < 0 || id >= p.closed.len || (p.closed[id] else #outOfBounds -> 1) != 0 {
+        #resourceClosed
+    } else {
+        p with { borrows = codec_set_i(p.borrows, id, (p.borrows[id] else #outOfBounds -> 0) + 1) }
+    };
+
+res_end_borrow(p: ResPool, id: int) -> ResPool =
+    if id < 0 || id >= p.borrows.len {
+        p
+    } else {
+        local nb = (p.borrows[id] else #outOfBounds -> 0) - 1;
+        local cnb = if nb < 0 { 0 } else { nb };
+        local p1 = p with { borrows = codec_set_i(p.borrows, id, cnb) };
+        if cnb == 0 && (p1.closed[id] else #outOfBounds -> 0) != 0 {
+            res_finalize_physical(p1, id)
+        } else {
+            p1
+        }
+    };
+
+// Non-closing by default (`on_error_closes == false`), preserving sibling/nested handles.
+res_notify_error(p: ResPool, id: int, err_code: int) -> (ResPool, bool) =
+    if id < 0 || id >= p.closed.len || (p.closed[id] else #outOfBounds -> 1) != 0 {
+        (p, false)
+    } else {
+        local p1 = p with { on_error_count = p.on_error_count + 1 };
+        if (p1.on_err_closes[id] else #outOfBounds -> 0) != 0 {
+            local cl = res_close_once(p1, id);
+            if cl[1] {
+                (cl[0] with { on_error_close_count = cl[0].on_error_close_count + 1 }, true)
+            } else {
+                (cl[0], false)
+            }
+        } else {
+            (p1, false)
+        }
+    };
+
+// Constant-stack iterative Perceus dependency-DAG release (`O(V + E)`, in-place `rc == 1` arrays).
+res_release(p: ResPool, id: int) -> ResPool =
+    if id < 0 || id >= p.rc.len {
+        p
+    } else if (p.rc[id] else #outOfBounds -> 0) <= 0 {
+        p
+    } else {
+        local tids = p.type_ids; local oec = p.on_err_closes; local isfd = p.is_fd; local spb = p.spill_bytes;
+        local rc0 = p.rc; local cl0 = p.closed; local pc0 = p.phys_closed; local brw = p.borrows;
+        local ds0 = p.dep_start; local dl0 = p.dep_len; local de0 = p.dep_edges;
+        local ic = p.init_count; local or0 = p.open_resources; local pcc0 = p.physical_close_count;
+        local ncc = p.noop_close_count; local oecnt = p.on_error_count; local oecl = p.on_error_close_count;
+        local ofd0 = p.open_fds; local lsf0 = p.live_spill_files; local lsb0 = p.live_spill_bytes;
+        local ord0 = p.close_order; local rec = p.record_order;
+        local cur_rc = rc0[id] else #outOfBounds -> 0;
+        if cur_rc > 1 {
+            ResPool(
+                type_ids: tids, on_err_closes: oec, is_fd: isfd, spill_bytes: spb,
+                rc: codec_set_i(rc0, id, cur_rc - 1), closed: cl0, phys_closed: pc0, borrows: brw,
+                dep_start: ds0, dep_len: dl0, dep_edges: de0, init_count: ic, open_resources: or0,
+                physical_close_count: pcc0, noop_close_count: ncc, on_error_count: oecnt,
+                on_error_close_count: oecl, open_fds: ofd0, live_spill_files: lsf0,
+                live_spill_bytes: lsb0, close_order: ord0, record_order: rec,
+            )
+        } else {
+            local fin = loop {
+                initial rc = codec_set_i(rc0, id, 0); initial cl = cl0; initial pc = pc0;
+                initial or_c = or0; initial pcc = pcc0; initial ofd = ofd0;
+                initial lsf = lsf0; initial lsb = lsb0; initial ord = ord0;
+                initial stk = [id]; initial sp = 1;
+                while sp > 0;
+                local nsp = sp - 1;
+                local nid = stk[nsp] else #outOfBounds -> -1;
+                local cl1 = if (cl[nid] else #outOfBounds -> 1) == 0 { codec_set_i(cl, nid, 1) } else { cl };
+                local do_fin = (brw[nid] else #outOfBounds -> 0) == 0 && (pc[nid] else #outOfBounds -> 1) == 0;
+                local fd_dec = if do_fin { isfd[nid] else #outOfBounds -> 0 } else { 0 };
+                local sb = if do_fin { spb[nid] else #outOfBounds -> 0 } else { 0 };
+                local sp_dec = if do_fin && sb > 0 { 1 } else { 0 };
+                local pc1 = if do_fin { codec_set_i(pc, nid, 1) } else { pc };
+                local ord1 = if do_fin && rec { ord.push(nid) } else { ord };
+                local ds = ds0[nid] else #outOfBounds -> 0;
+                local dl = dl0[nid] else #outOfBounds -> 0;
+                local push_st = loop {
+                    initial k = dl - 1; initial rca = rc; initial sa = stk; initial spa = nsp;
+                    while k >= 0;
+                    local dep = de0[ds + k] else #outOfBounds -> -1;
+                    local drc = rca[dep] else #outOfBounds -> 0;
+                    if drc > 1 {
+                        rca' = codec_set_i(rca, dep, drc - 1); sa' = sa; spa' = spa; k' = k - 1;
+                    } else if drc == 1 {
+                        rca' = codec_set_i(rca, dep, 0);
+                        sa' = if spa < sa.len { codec_set_i(sa, spa, dep) } else { sa.push(dep) };
+                        spa' = spa + 1; k' = k - 1;
+                    } else {
+                        rca' = rca; sa' = sa; spa' = spa; k' = k - 1;
+                    }
+                };
+                rc' = push_st.rca; cl' = cl1; pc' = pc1;
+                or_c' = if do_fin && or_c > 0 { or_c - 1 } else { or_c };
+                pcc' = if do_fin { pcc + 1 } else { pcc };
+                ofd' = if ofd >= fd_dec { ofd - fd_dec } else { 0 };
+                lsf' = if lsf >= sp_dec { lsf - sp_dec } else { 0 };
+                lsb' = if lsb >= sb { lsb - sb } else { 0 };
+                ord' = ord1; stk' = push_st.sa; sp' = push_st.spa;
+            };
+            ResPool(
+                type_ids: tids, on_err_closes: oec, is_fd: isfd, spill_bytes: spb,
+                rc: fin.rc, closed: fin.cl, phys_closed: fin.pc, borrows: brw,
+                dep_start: ds0, dep_len: dl0, dep_edges: de0, init_count: ic,
+                open_resources: fin.or_c, physical_close_count: fin.pcc, noop_close_count: ncc,
+                on_error_count: oecnt, on_error_close_count: oecl, open_fds: fin.ofd,
+                live_spill_files: fin.lsf, live_spill_bytes: fin.lsb,
+                close_order: fin.ord, record_order: rec,
+            )
+        }
+    };
+
+// Strictly O(1), zero-allocation resource & idempotency hot-path queries.
+res_is_closed_o1(p: ResPool, id: int) -> int =
+    if id < 0 || id >= p.closed.len { -1 } else { p.closed[id] else #outOfBounds -> -1 };
+
+res_idemp_close_noop_o1(p: ResPool, id: int) -> int =
+    if id < 0 || id >= p.closed.len { -1 } else if (p.closed[id] else #outOfBounds -> 0) != 0 { 1 } else { 0 };
+
+// --- `WriteIdempotencyPolicy` + `RetryPolicy` + `HedgePolicy` (exact mirror of `port_policy_retry.rs`) ---
+
+struct WriteIdempPolicy {
+    writes_external: bool,
+    idempotent_write: bool,
+    has_idempotency_key: bool,
+}
+
+res_policy_pure() -> WriteIdempPolicy =
+    WriteIdempPolicy(writes_external: false, idempotent_write: true, has_idempotency_key: false);
+
+res_policy_idempotent() -> WriteIdempPolicy =
+    WriteIdempPolicy(writes_external: true, idempotent_write: true, has_idempotency_key: false);
+
+res_policy_non_idempotent() -> WriteIdempPolicy =
+    WriteIdempPolicy(writes_external: true, idempotent_write: false, has_idempotency_key: false);
+
+res_policy_with_key(pol: WriteIdempPolicy) -> WriteIdempPolicy =
+    pol with { has_idempotency_key = true };
+
+res_policy_allows_retry_o1(pol: WriteIdempPolicy) -> int =
+    if !pol.writes_external || pol.idempotent_write || pol.has_idempotency_key { 1 } else { 0 };
+
+res_backoff_delay_ns(kind: int, base_ns: int, step_ns: int, max_ns: int, retry_idx: int) -> int =
+    if kind == BACKOFF_CONST() {
+        base_ns
+    } else if kind == BACKOFF_LINEAR() {
+        local raw = base_ns + step_ns * retry_idx;
+        if raw > max_ns { max_ns } else { raw }
+    } else {
+        local sh0 = if retry_idx < 0 { 0 } else if retry_idx > 30 { 30 } else { retry_idx };
+        local raw = base_ns * shl(1, sh0);
+        if raw > max_ns { max_ns } else { raw }
+    };
+
+struct RetryOut {
+    value: int,
+    attempts: int,
+    total_backoff_ns: int,
+    elapsed_ns: int,
+}
+
+// Deterministic `RetryPolicy::execute_checked`: fails closed on non-idempotent external writes
+// before attempt 0, enforces `deadline_ns` (>= 0) before/after every attempt and backoff.
+// `attempt_status[i]`: `0 = Ok`, `1 = RetryableErr`, `2 = NonRetryableErr`.
+res_retry_checked(
+    pol: WriteIdempPolicy,
+    max_retries: int,
+    backoff_kind: int,
+    base_ns: int,
+    step_ns: int,
+    max_ns: int,
+    start_ns: int,
+    deadline_ns: int,
+    attempt_durs: [int],
+    attempt_status: [int],
+    ok_val: int,
+) -> RetryOut | #nonIdempotentRetry | #timeout | #retryExhausted | #nonRetryableErr =
+    if res_policy_allows_retry_o1(pol) == 0 {
+        #nonIdempotentRetry
+    } else {
+        local st = loop {
+            initial att = 0; initial now = start_ns; initial bo = 0; initial done = false; initial err = 0;
+            while !done && err == 0;
+            if deadline_ns >= 0 && now >= deadline_ns {
+                err' = 1; att' = att; now' = now; bo' = bo; done' = false;
+            } else {
+                local dur = attempt_durs[att] else #outOfBounds -> 0;
+                local code = attempt_status[att] else #outOfBounds -> 2;
+                local after_op = now + dur;
+                if code == 0 {
+                    if deadline_ns >= 0 && after_op >= deadline_ns {
+                        err' = 1; att' = att; now' = after_op; bo' = bo; done' = false;
+                    } else {
+                        done' = true; err' = 0; att' = att + 1; now' = after_op; bo' = bo;
+                    }
+                } else if code != 1 {
+                    err' = 3; att' = att; now' = after_op; bo' = bo; done' = false;
+                } else if att >= max_retries {
+                    err' = 2; att' = att; now' = after_op; bo' = bo; done' = false;
+                } else {
+                    local dly = res_backoff_delay_ns(backoff_kind, base_ns, step_ns, max_ns, att);
+                    local nxt = after_op + dly;
+                    if deadline_ns >= 0 && nxt >= deadline_ns {
+                        err' = 1; att' = att; now' = nxt; bo' = bo; done' = false;
+                    } else {
+                        att' = att + 1; now' = nxt; bo' = bo + dly; done' = false; err' = 0;
+                    }
+                }
+            }
+        };
+        if st.err == 1 { #timeout } else if st.err == 2 { #retryExhausted }
+        else if st.err == 3 { #nonRetryableErr }
+        else { RetryOut(value: ok_val, attempts: st.att, total_backoff_ns: st.bo, elapsed_ns: st.now - start_ns) }
+    };
+
+struct HedgeOut {
+    value: int,
+    winner: int,
+    secondary_launched: bool,
+    cancelled_loser: bool,
+    elapsed_ns: int,
+}
+
+local res_hedge_check_dl(start_ns: int, elapsed_ns: int, deadline_ns: int) -> int | #timeout =
+    if deadline_ns >= 0 && start_ns + elapsed_ns >= deadline_ns { #timeout } else { elapsed_ns };
+
+local res_hedge_resolve_two(
+    start_ns: int, deadline_ns: int,
+    p_dur: int, p_ok: bool, p_val: int,
+    s_ok: bool, s_val: int, sec_fin: int,
+) -> HedgeOut | #timeout | #hedgeFailed =
+    if p_ok && s_ok {
+        local p_wins = p_dur <= sec_fin;
+        local el0 = if p_wins { p_dur } else { sec_fin };
+        match res_hedge_check_dl(start_ns, el0, deadline_ns) {
+            #timeout -> #timeout,
+            el -> HedgeOut(
+                value: if p_wins { p_val } else { s_val },
+                winner: if p_wins { HEDGE_WIN_PRIMARY() } else { HEDGE_WIN_SECONDARY() },
+                secondary_launched: true, cancelled_loser: true, elapsed_ns: el,
+            ),
+        }
+    } else if p_ok {
+        match res_hedge_check_dl(start_ns, p_dur, deadline_ns) {
+            #timeout -> #timeout,
+            el -> HedgeOut(
+                value: p_val, winner: HEDGE_WIN_PRIMARY(),
+                secondary_launched: true, cancelled_loser: sec_fin > p_dur, elapsed_ns: el,
+            ),
+        }
+    } else if s_ok {
+        match res_hedge_check_dl(start_ns, sec_fin, deadline_ns) {
+            #timeout -> #timeout,
+            el -> HedgeOut(
+                value: s_val, winner: HEDGE_WIN_SECONDARY(),
+                secondary_launched: true, cancelled_loser: p_dur > sec_fin, elapsed_ns: el,
+            ),
+        }
+    } else {
+        local el0 = if p_dur >= sec_fin { p_dur } else { sec_fin };
+        match res_hedge_check_dl(start_ns, el0, deadline_ns) {
+            #timeout -> #timeout,
+            _ -> #hedgeFailed,
+        }
+    };
+
+// Exact mirror of `HedgePolicy::execute_raced_checked` enforcing `deadline_ns` on ALL 4 branches.
+res_hedge_checked(
+    pol: WriteIdempPolicy,
+    hedge_after_ns: int,
+    start_ns: int,
+    deadline_ns: int,
+    p_dur_ns: int,
+    p_ok: bool,
+    p_retryable: bool,
+    p_val: int,
+    s_dur_ns: int,
+    s_ok: bool,
+    s_val: int,
+) -> HedgeOut | #invalidLimit | #nonIdempotentRetry | #timeout | #hedgeFailed =
+    if hedge_after_ns <= 0 {
+        #invalidLimit
+    } else if res_policy_allows_retry_o1(pol) == 0 {
+        #nonIdempotentRetry
+    } else if deadline_ns >= 0 && start_ns >= deadline_ns {
+        #timeout
+    } else if p_dur_ns <= hedge_after_ns && p_ok {
+        match res_hedge_check_dl(start_ns, p_dur_ns, deadline_ns) {
+            #timeout -> #timeout,
+            el -> HedgeOut(
+                value: p_val, winner: HEDGE_WIN_PRIMARY(),
+                secondary_launched: false, cancelled_loser: false, elapsed_ns: el,
+            ),
+        }
+    } else if p_dur_ns <= hedge_after_ns && !p_ok && !p_retryable {
+        match res_hedge_check_dl(start_ns, p_dur_ns, deadline_ns) {
+            #timeout -> #timeout,
+            _ -> #hedgeFailed,
+        }
+    } else {
+        local sec_off = if p_dur_ns <= hedge_after_ns { p_dur_ns } else { hedge_after_ns };
+        match res_hedge_check_dl(start_ns, sec_off, deadline_ns) {
+            #timeout -> #timeout,
+            _ -> res_hedge_resolve_two(start_ns, deadline_ns, p_dur_ns, p_ok, p_val, s_ok, s_val, sec_off + s_dur_ns),
+        }
+    };

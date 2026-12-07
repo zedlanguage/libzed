@@ -1,0 +1,238 @@
+// Zero-copy `VfsSlice` `.tar` container parser (ustar / GNU `'L'` / PAX
+// `'x'`/`'g'` / base-256) with zero payload copying (`libzed::vfs::tar_view`).
+// PortCaps = [] — zero ambient capabilities.
+
+import src.codec.archive_base.{archive_trim_nul};
+import src.codec.crc.{codec_append, codec_empty, codec_get_u8, codec_slice_bytes};
+import src.vfs.slice.{VfsSlice, vfs_normalize_vfs_path, vfs_path_hash, vfs_slice_from_bytes};
+import src.vfs.zip_view.{VFS_FMT_TAR, VfsEntryRec, VfsMount, vfs_build_mount};
+
+local vt_block_zero(data: [int], abs: int) -> bool =
+    loop {
+        initial i = 0; initial ok = true;
+        while i < 512 && ok;
+        ok' = codec_get_u8(data, abs + i) == 0; i' = i + 1;
+    }.ok;
+
+local vt_parse_num(data: [int], abs: int, len: int) -> int | #badTar =
+    if len <= 0 || abs + len > data.len { #badTar } else {
+        local b0 = codec_get_u8(data, abs);
+        if bitAnd(b0, 128) != 0 {
+            if b0 != 128 { #badTar } else {
+                local hi_end = if len > 7 { len - 7 } else { 1 };
+                local st = loop {
+                    initial i = 1; initial acc = 0; initial bad = false;
+                    while i < len && !bad;
+                    local b = codec_get_u8(data, abs + i);
+                    bad' = i < hi_end && b != 0; acc' = acc * 256 + b; i' = i + 1;
+                };
+                if st.bad || st.acc < 0 || st.acc > 4503599627370495 { #badTar } else { st.acc }
+            }
+        } else {
+            local st = loop {
+                initial i = 0; initial acc = 0; initial started = false; initial done = false; initial bad = false;
+                while i < len && !done && !bad;
+                local b = codec_get_u8(data, abs + i);
+                if b == 0 || b == 32 {
+                    done' = started; started' = started; acc' = acc; bad' = false;
+                } else if b >= 48 && b <= 55 {
+                    acc' = acc * 8 + (b - 48); started' = true; done' = false; bad' = false;
+                } else {
+                    bad' = true; started' = started; done' = false; acc' = acc;
+                };
+                i' = i + 1;
+            };
+            if st.bad { #badTar } else { st.acc }
+        }
+    };
+
+local vt_verify_csum(data: [int], abs: int) -> bool =
+    match vt_parse_num(data, abs + 148, 8) {
+        #badTar -> false,
+        want -> {
+            local sm = loop {
+                initial i = 0; initial u = 0; initial sg = 0;
+                while i < 512;
+                local b = if i >= 148 && i < 156 { 32 } else { codec_get_u8(data, abs + i) };
+                u' = u + b; sg' = sg + (if b >= 128 { b - 256 } else { b }); i' = i + 1;
+            };
+            want == sm.u || want == sm.sg
+        },
+    };
+
+// Strictly O(1), zero-allocation TAR header sniff (`len >= 512` + valid 512-byte checksum).
+vfs_tar_header_valid(s: VfsSlice) -> bool =
+    s.len >= 512 && !vt_block_zero(s.data, s.offset) && vt_verify_csum(s.data, s.offset);
+
+local vt_parse_pax(data: [int], abs: int, len: int) -> ([int], int) | #badTar = {
+    local end = abs + len;
+    local st = loop {
+        initial p = abs; initial path = codec_empty(); initial sz = -1; initial bad = false;
+        while p < end && !bad;
+        local sp = loop {
+            initial i = p; initial acc = 0; initial dig = 0; initial done = false; initial err = false;
+            while i < end && !done && !err;
+            local b = codec_get_u8(data, i);
+            if b == 32 { done' = true; err' = dig == 0; acc' = acc; dig' = dig; i' = i + 1; }
+            else if b >= 48 && b <= 57 && acc <= 100000000 { acc' = acc * 10 + (b - 48); dig' = dig + 1; done' = false; err' = false; i' = i + 1; }
+            else { err' = true; done' = false; acc' = 0; dig' = dig; i' = i + 1; }
+        };
+        local rend = p + sp.acc;
+        if sp.err || !sp.done || sp.acc <= 0 || rend > end || sp.i >= rend - 1 || codec_get_u8(data, rend - 1) != 10 {
+            bad' = true; p' = end; path' = path; sz' = sz;
+        } else {
+            local ve = rend - 1;
+            local is_p = sp.i + 5 <= ve && codec_get_u8(data, sp.i) == 112 && codec_get_u8(data, sp.i + 1) == 97
+                && codec_get_u8(data, sp.i + 2) == 116 && codec_get_u8(data, sp.i + 3) == 104 && codec_get_u8(data, sp.i + 4) == 61;
+            local is_s = sp.i + 5 <= ve && codec_get_u8(data, sp.i) == 115 && codec_get_u8(data, sp.i + 1) == 105
+                && codec_get_u8(data, sp.i + 2) == 122 && codec_get_u8(data, sp.i + 3) == 101 && codec_get_u8(data, sp.i + 4) == 61;
+            if is_s {
+                local ds = loop {
+                    initial k = sp.i + 5; initial a = 0; initial e = sp.i + 5 >= ve;
+                    while k < ve && !e;
+                    local d = codec_get_u8(data, k) - 48;
+                    e' = d < 0 || d > 9 || a > 450359962737049; a' = a * 10 + d; k' = k + 1;
+                };
+                bad' = ds.e; p' = if ds.e { end } else { rend }; path' = path; sz' = if ds.e { sz } else { ds.a };
+            } else {
+                bad' = false; p' = rend; sz' = sz;
+                path' = if is_p { codec_slice_bytes(data, sp.i + 5, ve - (sp.i + 5)) } else { path };
+            }
+        }
+    };
+    if st.bad { #badTar } else { (st.path, st.sz) }
+};
+
+local vt_ustar_name(data: [int], abs: int) -> [int] = {
+    local name = archive_trim_nul(data, abs, 100);
+    local is_u = codec_get_u8(data, abs + 257) == 117 && codec_get_u8(data, abs + 258) == 115
+        && codec_get_u8(data, abs + 259) == 116 && codec_get_u8(data, abs + 260) == 97
+        && codec_get_u8(data, abs + 261) == 114;
+    if !is_u { name } else {
+        local pref = archive_trim_nul(data, abs + 345, 155);
+        if pref.len == 0 { name } else { codec_append(pref.push(47), name) }
+    }
+};
+
+struct VtScan {
+    pos: int,
+    recs: [VfsEntryRec],
+    next_path: [int],
+    next_size: int,
+    glob_path: [int],
+    glob_size: int,
+    done: bool,
+    err: int,
+}
+
+local vt_step_meta(cur: VtScan, s: VfsSlice, tf: int, hsz: int) -> VtScan = {
+    local pad = ((hsz + 511) div 512) * 512;
+    local ds = cur.pos + 512;
+    if hsz > 1048576 { cur with { err = 4 } }
+    else if ds + pad > s.len { cur with { err = 1 } }
+    else if tf == 76 { cur with { pos = ds + pad, next_path = archive_trim_nul(s.data, s.offset + ds, hsz) } }
+    else {
+        match vt_parse_pax(s.data, s.offset + ds, hsz) {
+            #badTar -> cur with { err = 1 },
+            px -> if tf == 120 {
+                cur with {
+                    pos = ds + pad,
+                    next_path = if px[0].len > 0 { px[0] } else { cur.next_path },
+                    next_size = if px[1] >= 0 { px[1] } else { cur.next_size },
+                }
+            } else {
+                cur with {
+                    pos = ds + pad,
+                    glob_path = if px[0].len > 0 { px[0] } else { cur.glob_path },
+                    glob_size = if px[1] >= 0 { px[1] } else { cur.glob_size },
+                }
+            },
+        }
+    }
+};
+
+local vt_step_entry(cur: VtScan, s: VfsSlice, abs: int, tf: int, hsz: int, max_entries: int) -> VtScan = {
+    local sz = if cur.next_size >= 0 { cur.next_size } else if cur.glob_size >= 0 { cur.glob_size } else { hsz };
+    local pad = ((sz + 511) div 512) * 512;
+    local ds = cur.pos + 512;
+    if ds + pad > s.len { cur with { err = 1 } } else {
+        local raw_p = if cur.next_path.len > 0 { cur.next_path }
+            else if cur.glob_path.len > 0 { cur.glob_path }
+            else { vt_ustar_name(s.data, abs) };
+        local is_dir = tf == 53 || (raw_p.len > 0 && codec_get_u8(raw_p, raw_p.len - 1) == 47);
+        local tp = if is_dir && raw_p.len > 1 && codec_get_u8(raw_p, raw_p.len - 1) == 47 {
+            raw_p.slice(0, raw_p.len - 1)
+        } else { raw_p };
+        match vfs_normalize_vfs_path(tp) {
+            #unsafeArchivePath -> cur with { err = 3 },
+            norm -> if norm.len == 0 {
+                if is_dir {
+                    cur with { pos = ds + pad, next_path = codec_empty(), next_size = -1 }
+                } else {
+                    cur with { err = 3 }
+                }
+            } else if cur.recs.len >= max_entries {
+                cur with { err = 4 }
+            } else if tf == 0 || tf == 48 || tf == 53 {
+                local rec = VfsEntryRec(
+                    path: norm, path_hash: vfs_path_hash(norm), is_dir: is_dir, is_stored: true,
+                    method: 0, flags: 0, crc32: 0, has_crc: false,
+                    data_offset: ds, comp_size: if is_dir { 0 } else { sz }, uncomp_size: if is_dir { 0 } else { sz },
+                );
+                cur with { pos = ds + pad, recs = cur.recs.push(rec), next_path = codec_empty(), next_size = -1 }
+            } else {
+                cur with { pos = ds + pad, next_path = codec_empty(), next_size = -1 }
+            },
+        }
+    }
+};
+
+local vt_step(cur: VtScan, s: VfsSlice, max_entries: int) -> VtScan =
+    if cur.pos == s.len {
+        if cur.next_path.len > 0 || cur.next_size >= 0 { cur with { err = 1 } } else { cur with { done = true } }
+    } else if cur.pos + 512 > s.len {
+        cur with { err = 1 }
+    } else if vt_block_zero(s.data, s.offset + cur.pos) {
+        if cur.next_path.len > 0 || cur.next_size >= 0 { cur with { err = 1 } } else { cur with { done = true } }
+    } else if !vt_verify_csum(s.data, s.offset + cur.pos) {
+        cur with { err = 2 }
+    } else {
+        local abs = s.offset + cur.pos;
+        match vt_parse_num(s.data, abs + 124, 12) {
+            #badTar -> cur with { err = 1 },
+            hsz -> {
+                local tf = codec_get_u8(s.data, abs + 156);
+                if tf == 76 || tf == 120 || tf == 103 {
+                    vt_step_meta(cur, s, tf, hsz)
+                } else {
+                    vt_step_entry(cur, s, abs, tf, hsz, max_entries)
+                }
+            },
+        }
+    };
+
+vfs_mount_tar(
+    s: VfsSlice, max_entries: int,
+) -> VfsMount | #badTar | #corruptChecksum | #unsafeArchivePath | #limitExceeded =
+    if s.len == 0 { #badTar } else {
+        local empty_r: [VfsEntryRec] = [];
+        local init_s = VtScan(
+            pos: 0, recs: empty_r, next_path: codec_empty(), next_size: -1,
+            glob_path: codec_empty(), glob_size: -1, done: false, err: 0,
+        );
+        local fin = loop {
+            initial cur = init_s;
+            while !cur.done && cur.err == 0;
+            cur' = vt_step(cur, s, max_entries);
+        }.cur;
+        if fin.err == 1 { #badTar } else if fin.err == 2 { #corruptChecksum }
+        else if fin.err == 3 { #unsafeArchivePath } else if fin.err == 4 { #limitExceeded }
+        else {
+            match vfs_build_mount(VFS_FMT_TAR(), s, fin.recs) { #duplicatePath -> #badTar, m -> m }
+        }
+    };
+
+vfs_mount_tar_bytes(
+    data: [int], max_entries: int,
+) -> VfsMount | #badTar | #corruptChecksum | #unsafeArchivePath | #limitExceeded =
+    vfs_mount_tar(vfs_slice_from_bytes(data), max_entries);
