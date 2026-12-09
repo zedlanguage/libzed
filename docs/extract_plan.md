@@ -93,6 +93,7 @@ onto `libzed` bootstrap (`R8-00`) and push-down (`R9-00`) packages:
 | `docs/reference_software.md` Category | Reference System | Architectural Requirements Covered | Target `libzed` Package(s) |
 |---|---|---|---|
 | **Numerical Computing, Tensors & Automatic Differentiation** | **FrankenTorch** (`https://frankentorch.com/`) | Core tensor metadata, hierarchical `(Shape, Stride)` views, right-aligned broadcasting, GF(2) bank-conflict-free swizzles, zero-copy slicing, Deterministic Autograd Contract (DAC) with `jvp`/`vjp`/`hvp`, Griewank-Walther binomial Revolve & online `Theta` checkpointing, `#notDifferentiable` kink propagation, reproducible keyed PRNG (`SplitMix64`), opt-in quantization/precision descriptors, and lossless framed binary tensor/checkpoint codecs | `R9-00`: `src/math/tensor_ad.zed`, `src/sys/cache.zed`; `R8-00`: `src/math/num.zed`, `src/core/hash.zed`, `src/codec/base.zed`, `src/sys/parallel.zed` |
+| **Graph Algorithms & Network Analysis** | **FrankenNetworkX** (`https://franken-networkx.com/`) | Flat CSR and persistent adjacency graphs, deterministic traversal and tie-break ordering (`PMap`/`PSet`), Dijkstra/Bellman-Ford shortest paths, Tarjan SCC, Bourdoncle WTO, PageRank/centrality, max-flow/matching, typed `#atom` failure semantics, deterministic multi-core parallelism, and lossless graph serialization | `R8-00`: `src/algo/graph.zed`, `src/core/ds.zed`, `src/core/hash.zed`, `src/sys/parallel.zed`, `src/codec/base.zed`; `R9-00`: `src/algo/fixpoint.zed`, `src/algo/diff_patch.zed` |
 
 ---
 
