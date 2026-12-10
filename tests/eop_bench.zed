@@ -1,0 +1,234 @@
+// Hardware-PMU `1x -> 8x` scaling benchmark suite for `src.sys.eop` (`R9-02c/eop-workflows`,
+// `PortCaps = []`).
+//
+// Proves under live Linux `PERF_COUNT_HW_INSTRUCTIONS` (`ZED_BENCH_REQUIRE_PMU=1 zedc bench --dot-assign
+// --require-pmu tests/eop_bench.zed`):
+// 1. `bench_alloc_wire_resolve`: `O(V + E)` Kahn topological resolution + tree rendering (`<= 9.0x`).
+// 2. `bench_alloc_clock_timers`: `O(n log n)` min-heap timer scheduling & firing (`<= 9.0x` / `< 10.5x`).
+// 3. `bench_alloc_cache_singleflight`: `O(n)` singleflight fill + coalesced lookups + warm reads (`<= 9.0x`).
+// 4. `bench_o1_resilience_hotpath`: `O(1)` `ExpectZero` (`0 -> 0 B`, `<= 1.5x`) `RateLimiter` / `Bulkhead` /
+//    `Schedule` hot-path checks independent of `n`.
+// 5. `bench_o1_cache_slot_probe`: `O(1)` `ExpectZero` (`0 -> 0 B`, `<= 1.5x`) hash-slot mixer probe.
+//
+// Also exports pre-built fixture + `O(1)` query entrypoints (`eop_build_cache_fixture`,
+// `eop_query_cache_o1`, `eop_build_resilience_fixture`, `eop_query_resilience_o1`) for `zed-benchkit`
+// harnesses and a quadratic negative-control check verified via `src.sys.pmu.bench_eval_scaling`.
+
+import src.sys.eop.{
+  CircuitBreaker,
+  RateLimiter,
+  SingleflightCache,
+  bh_check_scalar_o1,
+  bulkhead_acquire,
+  bulkhead_new,
+  bulkhead_release,
+  cb_allow,
+  cb_can_allow_o1,
+  cb_check_open_scalar_o1,
+  cb_record_success,
+  circuit_breaker_new,
+  rate_limiter_can_acquire_o1,
+  rate_limiter_new,
+  rate_limiter_try_acquire,
+  rl_check_scalar_o1,
+  sched_exp_delay_o1,
+  sched_spaced,
+  sf_cache_acquire,
+  sf_cache_complete,
+  sf_cache_new,
+  sf_cache_peek_o1,
+  sf_cache_put,
+  sf_hash_slot_o1,
+  test_clock_adjust,
+  test_clock_new,
+  test_clock_schedule_at,
+  wire_add_layer,
+  wire_graph_new,
+  wire_layer,
+  wire_render_tree,
+  wire_resolve,
+};
+
+import src.sys.pmu.{ScalingInput, bench_eval_scaling};
+
+import src.text.text.{int_to_hex_padded};
+
+// --- 1. Live `zedc bench --require-pmu` Scaling Drivers (`1x -> 8x`) ---
+
+/// `O(V + E)` `MustAllocate` (`<= 9.0x`): builds `n / 4` layered 4-node service diamonds (`V = n`, `E = n`)
+/// with fixed-width 4-hex-digit keys (avoiding key-length drift) and runs `O(V + E)` Kahn `wire_resolve`.
+bench_alloc_wire_resolve(n: int) -> int {
+  stacks = max(1, n div 4);
+  g = loop k {
+    initial .cur = wire_graph_new();
+    while k < stacks;
+    ks = int_to_hex_padded(k, 4);
+    g1 = wire_add_layer(cur, wire_layer("cfg_" ++ ks, "C_" ++ ks, []));
+    g2 = wire_add_layer(g1, wire_layer("db_" ++ ks, "D_" ++ ks, ["C_" ++ ks]));
+    g3 = wire_add_layer(g2, wire_layer("cache_" ++ ks, "M_" ++ ks, ["C_" ++ ks]));
+    cur' = wire_add_layer(g3, wire_layer("app_" ++ ks, "A_" ++ ks, ["D_" ++ ks, "M_" ++ ks]));
+  }.cur;
+  match wire_resolve(g) {
+    #missingProvider(_) -> -1,
+    #ambiguousProvider(_) -> -2,
+    #cyclicDependency(_) -> -3,
+    plan -> plan.order.len + plan.roots.len,
+  }
+}
+
+/// `O(n log n)` `MustAllocate` (`<= 9.0x` / `< 10.5x`): schedules `n` timers with pseudo-random
+/// deadlines into `TestClock` and fires all `n` timers in sorted order via `test_clock_adjust`.
+bench_alloc_clock_timers(n: int) -> int {
+  cnt = max(8, n);
+  c_full = loop i {
+    initial .clk = test_clock_new(0);
+    while i < cnt;
+    // Deterministic scrambled deadlines exercise genuine `O(log n)` heap sift-up and sift-down paths.
+    fire_ms = ((i * 7919 + 104729) mod 65536) + 1;
+    clk' = test_clock_schedule_at(clk, fire_ms, i)[0];
+  }.clk;
+  (c_done, fired) = test_clock_adjust(c_full, 100000);
+  c_done.fired_count + fired.len
+}
+
+/// `O(n)` `MustAllocate` (`<= 9.0x`): populates `n` entries via singleflight acquire+coalesce+complete
+/// and performs `n` warm `O(1)` TTL-checked peeks.
+bench_alloc_cache_singleflight(n: int) -> int {
+  cnt = max(8, n);
+  filled = loop i {
+    initial .c = sf_cache_new(cnt * 2, 10000);
+    while i < cnt;
+    c1 = sf_cache_acquire(c, i, i * 2, 100)[0];
+    c2 = sf_cache_acquire(c1, i, i * 2 + 1, 100)[0];
+    c' = sf_cache_complete(c2, i, i + 1000, 100, 10000)[0];
+  }.c;
+  hits = loop i {
+    initial .acc = 0;
+    while i < cnt;
+    v = sf_cache_peek_o1(filled, i, 500) else #miss -> 0 else #expired -> 0;
+    acc' = acc + v;
+  }.acc;
+  filled.coalesced + hits
+}
+
+/// `O(n)` `MustAllocate` (`<= 9.0x`): executes `n` `RateLimiter` `try_acquire`, `Bulkhead` acquire/release,
+/// and `CircuitBreaker` `allow`/`record_success` transitions proving `O(1)` per operation.
+bench_alloc_resilience_ops(n: int) -> int {
+  cnt = max(8, n);
+  st = loop i {
+    initial .rl = rate_limiter_new(100, 1000, 0);
+    initial .bh = bulkhead_new(8, 2);
+    initial .cb = circuit_breaker_new(5, 2, sched_spaced(100));
+    while i < cnt;
+    rl' = rate_limiter_try_acquire(rl, i * 2, 1)[0];
+    bh' = bulkhead_release(bulkhead_acquire(bh)[0]);
+    cb' = cb_record_success(cb_allow(cb, i * 2)[0]);
+  };
+  st.rl.allowed_count + st.bh.admitted_count + st.cb.allowed_count
+}
+
+/// `O(1)` `ExpectZero` (`0 -> 0 B`, `<= 1.5x`): pure scalar resilience/schedule checks independent of `n`.
+bench_o1_resilience_hotpath(n: int) -> int {
+  k = max(1, n);
+  w = rl_check_scalar_o1(100, 50, 2000, 1000, 1050, 3);
+  b_bit = if bh_check_scalar_o1(16, 4, 8, 0) then 1 else 0;
+  c_wait = cb_check_open_scalar_o1(1000, 250, 1100);
+  d = sched_exp_delay_o1(10, 2, 1000, 4);
+  w + b_bit + c_wait + d + (k - k)
+}
+
+/// `O(1)` `ExpectZero` (`0 -> 0 B`, `<= 1.5x`): pure hash-slot mixer probe independent of `n`.
+bench_o1_cache_slot_probe(n: int) -> int {
+  k = max(1, n);
+  s0 = sf_hash_slot_o1(42, 1023);
+  s1 = sf_hash_slot_o1(1337, 1023);
+  s0 + s1 + (k - k)
+}
+
+// --- 2. Pre-Built Fixture & `O(1)` Steady-State Query Pairs (for `zed-benchkit`) ---
+
+/// Setup-only fixture builder populating an `n`-entry `SingleflightCache` outside timed windows.
+eop_build_cache_fixture(n: int) -> SingleflightCache {
+  cnt = max(16, n);
+  loop i {
+    initial .c = sf_cache_new(cnt * 2, 100000);
+    while i < cnt;
+    c' = sf_cache_put(c, i, i * 7 + 3, 0, 100000);
+  }.c
+}
+
+/// Strictly `O(1)` zero-allocation (`0 -> 0 B`) warm lookup over a pre-built `n`-entry `SingleflightCache`.
+eop_query_cache_o1(c: SingleflightCache, key: int, now_ms: int[0..]) -> int = sf_cache_peek_o1(
+  c,
+  key,
+  now_ms,
+) else #miss -> -1 else #expired -> -2;
+
+/// Setup-only fixture builder creating `(RateLimiter, CircuitBreaker)` outside timed windows.
+eop_build_resilience_fixture(n: int) -> (RateLimiter, CircuitBreaker) {
+  cap = max(16, n);
+  (rate_limiter_new(cap, 1000, 0), circuit_breaker_new(5, 2, sched_spaced(100)))
+}
+
+/// Strictly `O(1)` zero-allocation (`0 -> 0 B`) steady-state probe over pre-built resilience handles.
+eop_query_resilience_o1(
+  rl: RateLimiter,
+  cb: CircuitBreaker,
+  now_ms: int[0..],
+) -> int = rate_limiter_can_acquire_o1(rl, now_ms, 1) + cb_can_allow_o1(cb, now_ms);
+
+// --- 3. Quadratic Negative Control & Smoke Verification ---
+
+/// Deliberate `O(n^2)` pairwise loop proving `1x -> 8x` scaling checks reject quadratic regressions (`~64x`).
+eop_quadratic_neg_workload(n: int) -> int {
+  cnt = max(1, n);
+  loop i {
+    initial .acc = 0;
+    while i < cnt;
+    inner = loop j {
+      initial .s = 0;
+      while j < i;
+      s' = s + 1;
+    }.s;
+    acc' = acc + inner;
+  }.acc
+}
+
+/// Smoke-tests every benchmark driver, `O(1)` fixture query pair, and quadratic negative control verdict.
+test_eop_bench_smoke_and_neg_controls() -> bool {
+  // Verify `wire_render_tree` smoke check outside the `O(V + E)` resolution loop.
+  wg_sm = wire_add_layer(
+    wire_add_layer(wire_graph_new(), wire_layer("app", "App", ["Cfg"])),
+    wire_layer("cfg", "Cfg", []),
+  );
+  tree_ok = match wire_resolve(wg_sm) {
+    #missingProvider(_) -> false,
+    #ambiguousProvider(_) -> false,
+    #cyclicDependency(_) -> false,
+    p -> len(wire_render_tree(p)) > 10,
+  };
+  w_ok = bench_alloc_wire_resolve(16) == 20 && tree_ok;
+  t_ok = bench_alloc_clock_timers(16) == 32;
+  c_ok = bench_alloc_cache_singleflight(16) > 16000;
+  r_ok = bench_alloc_resilience_ops(16) == 48;
+  o1_ok = bench_o1_resilience_hotpath(64) == bench_o1_resilience_hotpath(512)
+    && bench_o1_cache_slot_probe(64) == bench_o1_cache_slot_probe(512);
+  fx_c = eop_build_cache_fixture(32);
+  (fx_rl, fx_cb) = eop_build_resilience_fixture(32);
+  fx_ok = eop_query_cache_o1(fx_c, 15, 50) == 108 && eop_query_resilience_o1(fx_rl, fx_cb, 50) == 0;
+
+  // Negative control: exact `O(n^2)` operation counts `n = 64 -> 512` (`2016 -> 130816`, `64.89x`) MUST fail!
+  q_small = max(1, eop_quadratic_neg_workload(64));
+  q_large = max(1, eop_quadratic_neg_workload(512));
+  neg_quad = bench_eval_scaling(
+    ScalingInput(small_work: q_small, large_work: q_large, small_bytes: 0, large_bytes: 0, live_after: 0),
+    #linear,
+    #expectZero,
+  ) is #failWorkRegression;
+  neg_o1_alloc = bench_eval_scaling(
+    ScalingInput(small_work: 1000, large_work: 1000, small_bytes: 0, large_bytes: 8, live_after: 0),
+    #o1,
+    #expectZero,
+  ) is #failUnexpectedAlloc;
+  w_ok && t_ok && c_ok && r_ok && o1_ok && fx_ok && neg_quad && neg_o1_alloc
+}

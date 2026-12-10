@@ -1,0 +1,424 @@
+// Zero-bloat Effect-Oriented Programming (EOP) workflow & resilience SDK public facade (`libzed::sys::eop`,
+// `PortCaps = []`).
+//
+// Re-exports all pure EOP types and combinators across six modular submodules:
+// - `src.sys.eop.schedule`: composable `Schedule` algebra (`once`, `forever`, `recurs`, `spaced`,
+//   `exponential`, `jittered`, `and_then`, `both`/`intersect`, `either`/`union`, `while_output`).
+// - `src.sys.eop.workflow`: deferred `() -> int | EopError` workflow combinators (`retry_with`,
+//   `repeat_with`, `timeout_check`, `timed`, `or_else`, `or_else_fail`, `tap_error`,
+//   `collect_all_successes`).
+// - `src.sys.eop.resilience`: shareable `RateLimiter`, `Bulkhead`, and `CircuitBreaker` state machines.
+// - `src.sys.eop.cache`: singleflight / thundering-herd-proof bounded-LRU TTL `SingleflightCache`.
+// - `src.sys.eop.wire`: `O(V + E)` acyclic `WireGraph` dependency assembler & typed config binding.
+// - `src.sys.eop.test_clock`: deterministic `TestClock`, `TestRandom`, and composable `TestAspect`s.
+
+import src.sys.eop.cache as eop_cache;
+
+import src.sys.eop.resilience as eop_res;
+
+import src.sys.eop.schedule as eop_sched;
+
+import src.sys.eop.test_clock as eop_tc;
+
+import src.sys.eop.wire as eop_wire;
+
+import src.sys.eop.workflow as eop_wf;
+
+// --- 1. Schedule Algebra Types & Combinators ---
+
+/// Closed discriminator for flat-arena `Schedule` combinator nodes.
+type SchedKind = eop_sched.SchedKind;
+
+/// Single node inside a flat-arena `Schedule` tree.
+type SchedNode = eop_sched.SchedNode;
+
+/// Pure immutable composable schedule represented as a flat node arena.
+type Schedule = eop_sched.Schedule;
+
+/// Result of advancing a `Schedule` by one recurrence step.
+type SchedStep = eop_sched.SchedStep;
+
+/// Fires exactly once with `0 ms` delay.
+sched_once = eop_sched.sched_once;
+
+/// Fires indefinitely with `0 ms` delay.
+sched_forever = eop_sched.sched_forever;
+
+/// Fires up to `n` recurrences with `0 ms` delay.
+sched_recurs = eop_sched.sched_recurs;
+
+/// Fires indefinitely with constant `ms` delay.
+sched_spaced = eop_sched.sched_spaced;
+
+/// Fires indefinitely with overflow-safe capped exponential backoff.
+sched_exponential = eop_sched.sched_exponential;
+
+/// Applies deterministic `SplitMix64` jitter (`+-pct%`) to a base schedule.
+sched_jittered = eop_sched.sched_jittered;
+
+/// Runs `first` until `#stop`, then seamlessly continues with `second`.
+sched_and_then = eop_sched.sched_and_then;
+
+/// Intersects two schedules (`&&`), continuing iff both continue with `max(d1, d2)`.
+sched_both = eop_sched.sched_both;
+
+/// Alias for `sched_both` (`&&` intersection).
+sched_intersect = eop_sched.sched_intersect;
+
+/// Unions two schedules (`||`), continuing if either continues with `min(d1, d2)`.
+sched_either = eop_sched.sched_either;
+
+/// Alias for `sched_either` (`||` union).
+sched_union = eop_sched.sched_union;
+
+/// Continues a schedule while emitted delay `<= max_delay_ms`.
+sched_while_output = eop_sched.sched_while_output;
+
+/// Continues a schedule while `elapsed_ms + delay_ms <= max_elapsed_ms`.
+sched_while_elapsed = eop_sched.sched_while_elapsed;
+
+/// Returns the node count of a `Schedule` arena.
+sched_node_count = eop_sched.sched_node_count;
+
+/// Strictly `O(1)` zero-allocation capped exponential delay helper.
+sched_exp_delay_o1 = eop_sched.sched_exp_delay_o1;
+
+/// Advances a `Schedule` by one step at `(attempt, elapsed_ms)`.
+sched_step = eop_sched.sched_step;
+
+/// Advances a `Schedule` and filters emitted delay through predicate `pred`.
+sched_step_while = eop_sched.sched_step_while;
+
+/// Collects up to `max_steps` scheduled delays in milliseconds.
+sched_collect_delays = eop_sched.sched_collect_delays;
+
+// --- 2. Deferred Workflow Combinator Types & Operations ---
+
+/// Canonical EOP workflow failure atoms.
+type EopError = eop_wf.EopError;
+
+/// Plain deferred workflow thunk `() -> int | EopError`.
+type WorkflowThunk = eop_wf.WorkflowThunk;
+
+/// Attempt-indexed deferred workflow thunk `int[0..] -> int | EopError`.
+type AttemptThunk = eop_wf.AttemptThunk;
+
+/// Effect idempotency contract (`#pureRead | #idempotentWrite | #nonIdempotentWrite`).
+type EffectContract = eop_wf.EffectContract;
+
+/// Result summary returned by `retry_with` and `repeat_with`.
+type WorkflowRun = eop_wf.WorkflowRun;
+
+/// Result pairing a workflow value with measured elapsed duration in milliseconds.
+type TimedResult = eop_wf.TimedResult;
+
+/// Partitioned `(successes, failures)` result of `collect_all_successes`.
+type CollectOutcome = eop_wf.CollectOutcome;
+
+/// Returns `true` iff an `EffectContract` certifies retry/hedge (`!writesExternal || idempotentWrite`).
+contract_allows_retry = eop_wf.contract_allows_retry;
+
+/// Retries an idempotent deferred `WorkflowThunk` according to a `Schedule`.
+retry_with = eop_wf.retry_with;
+
+/// Contract-gated retry failing closed with `#notIdempotent` on `#nonIdempotentWrite`.
+retry_with_contract = eop_wf.retry_with_contract;
+
+/// Contract-gated retry over an attempt-indexed `AttemptThunk`.
+retry_attempts = eop_wf.retry_attempts;
+
+/// Repeats a deferred `WorkflowThunk` while it succeeds and `Schedule` continues.
+repeat_with = eop_wf.repeat_with;
+
+/// Repeats an attempt-indexed `AttemptThunk` while it succeeds and `Schedule` continues.
+repeat_attempts = eop_wf.repeat_attempts;
+
+/// Fails closed with `#timeout` before invoking `action` when `elapsed_ms >= budget_ms`.
+timeout_check = eop_wf.timeout_check;
+
+/// Measures `action()` duration between two clock reads supplied by `now_ms`.
+timed = eop_wf.timed;
+
+/// Runs `primary()` or falls back to `fallback()` on any `EopError`.
+or_else = eop_wf.or_else;
+
+/// Replaces any `EopError` from `action()` with `err_atom`.
+or_else_fail = eop_wf.or_else_fail;
+
+/// Observes any `EopError` from `action()` via `on_err` without altering the outcome.
+tap_error = eop_wf.tap_error;
+
+/// Pure observable `tap_error` returning `(outcome, tapped_code)`.
+tap_error_observe = eop_wf.tap_error_observe;
+
+/// Partial-success `O(n)` fan-out collecting `(successes, failures)` over `[WorkflowThunk]`.
+collect_all_successes = eop_wf.collect_all_successes;
+
+/// Maps raw C/FFI status code + value into `int | EopError`.
+ffi_attempt = eop_wf.ffi_attempt;
+
+// --- 3. Shareable Resilience State Machines ---
+
+/// Admission verdict emitted by `rate_limiter_try_acquire`.
+type RateLimitDecision = eop_res.RateLimitDecision;
+
+/// Exact integer token-bucket rate limiter.
+type RateLimiter = eop_res.RateLimiter;
+
+/// Admission verdict emitted by `bulkhead_acquire`.
+type BulkheadDecision = eop_res.BulkheadDecision;
+
+/// Bounded concurrency bulkhead with optional wait queue.
+type Bulkhead = eop_res.Bulkhead;
+
+/// Observable lifecycle state of a `CircuitBreaker`.
+type BreakerState = eop_res.BreakerState;
+
+/// Admission verdict emitted by `cb_allow`.
+type BreakerDecision = eop_res.BreakerDecision;
+
+/// Sliding-window circuit breaker with `Schedule` reset backoff.
+type CircuitBreaker = eop_res.CircuitBreaker;
+
+/// Creates a full `RateLimiter` with `(capacity, refill_per_sec, start_ms)`.
+rate_limiter_new = eop_res.rate_limiter_new;
+
+/// Returns whole available tokens at `now_ms` in `O(1)`.
+rate_limiter_available = eop_res.rate_limiter_available;
+
+/// Strictly `O(1)` zero-allocation scalar token-bucket readiness check.
+rl_check_scalar_o1 = eop_res.rl_check_scalar_o1;
+
+/// Strictly `O(1)` zero-allocation rate-limiter probe (`0` = allowed, else `retry_after_ms`).
+rate_limiter_can_acquire_o1 = eop_res.rate_limiter_can_acquire_o1;
+
+/// Consumes `cost` tokens at `now_ms`, returning `(next_limiter, RateLimitDecision)`.
+rate_limiter_try_acquire = eop_res.rate_limiter_try_acquire;
+
+/// Creates an idle `Bulkhead` with `(max_in_flight, max_queued)`.
+bulkhead_new = eop_res.bulkhead_new;
+
+/// Strictly `O(1)` zero-allocation scalar bulkhead check.
+bh_check_scalar_o1 = eop_res.bh_check_scalar_o1;
+
+/// Strictly `O(1)` zero-allocation bulkhead capacity check.
+bulkhead_can_admit_o1 = eop_res.bulkhead_can_admit_o1;
+
+/// Acquires an active or queued slot on `Bulkhead`.
+bulkhead_acquire = eop_res.bulkhead_acquire;
+
+/// Releases an active slot on `Bulkhead`, promoting any queued waiter.
+bulkhead_release = eop_res.bulkhead_release;
+
+/// Creates a `#closed` `CircuitBreaker` with consecutive threshold and reset `Schedule`.
+circuit_breaker_new = eop_res.circuit_breaker_new;
+
+/// Configures sliding-window failure-rate parameters and half-open probes on a `CircuitBreaker`.
+circuit_breaker_with_window = eop_res.circuit_breaker_with_window;
+
+/// Returns the observable `BreakerState` of a `CircuitBreaker`.
+cb_state = eop_res.cb_state;
+
+/// Returns current sliding-window failure percentage (`0..=100`).
+cb_failure_rate_pct = eop_res.cb_failure_rate_pct;
+
+/// Strictly `O(1)` zero-allocation scalar circuit-breaker cooldown check.
+cb_check_open_scalar_o1 = eop_res.cb_check_open_scalar_o1;
+
+/// Strictly `O(1)` zero-allocation circuit-breaker admission probe.
+cb_can_allow_o1 = eop_res.cb_can_allow_o1;
+
+/// Checks call admission at `now_ms` and transitions `#open -> #halfOpen` on elapsed backoff.
+cb_allow = eop_res.cb_allow;
+
+/// Records a successful call outcome on a `CircuitBreaker`.
+cb_record_success = eop_res.cb_record_success;
+
+/// Records a failed call outcome at `now_ms`, tripping `#open` when threshold/rate triggers.
+cb_record_failure = eop_res.cb_record_failure;
+
+// --- 4. Singleflight / Thundering-Herd-Proof TTL Cache ---
+
+/// Acquisition verdict returned by `sf_cache_acquire`.
+type CacheAcquire = eop_cache.CacheAcquire;
+
+/// Bounded-capacity TTL LRU cache with singleflight request coalescing.
+type SingleflightCache = eop_cache.SingleflightCache;
+
+/// Strictly `O(1)` zero-allocation hash-slot mixer.
+sf_hash_slot_o1 = eop_cache.sf_hash_slot_o1;
+
+/// Creates an empty `SingleflightCache` bounded to `max_entries` with `default_ttl_ms`.
+sf_cache_new = eop_cache.sf_cache_new;
+
+/// Strictly `O(1)` zero-allocation TTL-checked cache peek.
+sf_cache_peek_o1 = eop_cache.sf_cache_peek_o1;
+
+/// Inserts or updates `(key, value)` with TTL and `O(1)` LRU eviction.
+sf_cache_put = eop_cache.sf_cache_put;
+
+/// Acquires `key` with singleflight coalescing (`#hit | #fetchLeader | #coalesced`).
+sf_cache_acquire = eop_cache.sf_cache_acquire;
+
+/// Completes a singleflight fetch, caching `value` and returning all coalesced waiter IDs.
+sf_cache_complete = eop_cache.sf_cache_complete;
+
+/// Aborts an active singleflight fetch without caching failure and returns waiter IDs.
+sf_cache_fail_flight = eop_cache.sf_cache_fail_flight;
+
+/// Returns `true` iff `key` has an active singleflight fetch in flight.
+sf_cache_in_flight = eop_cache.sf_cache_in_flight;
+
+/// Returns the number of callers coalesced on `key`'s active flight.
+sf_cache_waiter_count = eop_cache.sf_cache_waiter_count;
+
+/// Singleflight read-through invoking `loader()` strictly on `#fetchLeader`.
+sf_cache_get_or_load = eop_cache.sf_cache_get_or_load;
+
+// --- 5. Declarative `WireGraph` Assembler & Typed Config Binding ---
+
+/// Declarative provider layer specification (`name`, `provides`, `requires`).
+type LayerSpec = eop_wire.LayerSpec;
+
+/// Acyclic service dependency graph builder.
+type WireGraph = eop_wire.WireGraph;
+
+/// Dependency wiring diagnostic (`#missingProvider | #ambiguousProvider | #cyclicDependency`).
+type WireError = eop_wire.WireError;
+
+/// Verified topological initialization plan and dependency tree data.
+type WirePlan = eop_wire.WirePlan;
+
+/// Schema field kind (`#cfgStr | #cfgBool | #cfgInt(min_val, max_val)`).
+type ConfigFieldKind = eop_wire.ConfigFieldKind;
+
+/// Schema entry for one external configuration key.
+type ConfigFieldSpec = eop_wire.ConfigFieldSpec;
+
+/// Bound typed configuration value.
+type ConfigValue = eop_wire.ConfigValue;
+
+/// Fail-closed configuration binding diagnostic.
+type ConfigError = eop_wire.ConfigError;
+
+/// Verified typed configuration map.
+type BoundConfig = eop_wire.BoundConfig;
+
+/// Constructs a `LayerSpec` with `(name, provides, requires)`.
+wire_layer = eop_wire.wire_layer;
+
+/// Creates an empty `WireGraph`.
+wire_graph_new = eop_wire.wire_graph_new;
+
+/// Registers a `LayerSpec` provider in a `WireGraph`.
+wire_add_layer = eop_wire.wire_add_layer;
+
+/// Resolves a `WireGraph` in `O(V + E)` via FIFO Kahn topological sort.
+wire_resolve = eop_wire.wire_resolve;
+
+/// Renders a deterministic `O(V + E)` ASCII dependency tree for a `WirePlan`.
+wire_render_tree = eop_wire.wire_render_tree;
+
+/// Constructs a `ConfigFieldSpec` for external config validation.
+cfg_field = eop_wire.cfg_field;
+
+/// Builds a raw key-value config map from `(key, value)` pairs.
+parse_config_env = eop_wire.parse_config_env;
+
+/// Parses `"KEY=VALUE"` lines into a raw key-value config map.
+parse_config_lines = eop_wire.parse_config_lines;
+
+/// Validates and binds external config map against `[ConfigFieldSpec]`.
+bind_config = eop_wire.bind_config;
+
+/// Reads a bound `Utf8String` field from `BoundConfig`.
+cfg_get_str = eop_wire.cfg_get_str;
+
+/// Reads a bound `int` field from `BoundConfig`.
+cfg_get_int = eop_wire.cfg_get_int;
+
+/// Reads a bound `bool` field from `BoundConfig`.
+cfg_get_bool = eop_wire.cfg_get_bool;
+
+// --- 6. Deterministic `TestClock`, `TestRandom`, & `TestAspect`s ---
+
+/// Fired timer notification emitted by `test_clock_adjust`.
+type TimerEntry = eop_tc.TimerEntry;
+
+/// Result of hanging-clock detection (`#progressing | #idle | #clockHang`).
+type HangCheck = eop_tc.HangCheck;
+
+/// Deterministic programmable virtual clock backed by a stable radix-sorted timer queue.
+type TestClock = eop_tc.TestClock;
+
+/// Deterministic `SplitMix64` PRNG with hostile constant-output mode.
+type TestRandom = eop_tc.TestRandom;
+
+/// Composable test execution aspect descriptor.
+type TestAspect = eop_tc.TestAspect;
+
+/// Folded configuration built from `[TestAspect]`.
+type TestRunConfig = eop_tc.TestRunConfig;
+
+/// Execution outcome returned by `test_aspect_run`.
+type TestAspectOutcome = eop_tc.TestAspectOutcome;
+
+/// Creates a `TestClock` initialized at `start_ms`.
+test_clock_new = eop_tc.test_clock_new;
+
+/// Returns current virtual timestamp in milliseconds.
+test_clock_now = eop_tc.test_clock_now;
+
+/// Returns count of pending timers in `TestClock`.
+test_clock_pending = eop_tc.test_clock_pending;
+
+/// Peeks earliest scheduled timer timestamp or `#none`.
+test_clock_peek_next_ms = eop_tc.test_clock_peek_next_ms;
+
+/// Schedules a timer at absolute timestamp `fire_at_ms` in `O(log n)`.
+test_clock_schedule_at = eop_tc.test_clock_schedule_at;
+
+/// Schedules a timer `delay_ms` after `now_ms` in `O(log n)`.
+test_clock_schedule_after = eop_tc.test_clock_schedule_after;
+
+/// Advances virtual time instantaneously by `delta_ms` and fires due timers in order.
+test_clock_adjust = eop_tc.test_clock_adjust;
+
+/// Registers a blocked waiter for hang detection.
+test_clock_add_waiter = eop_tc.test_clock_add_waiter;
+
+/// Releases a blocked waiter.
+test_clock_release_waiter = eop_tc.test_clock_release_waiter;
+
+/// Detects hanging tests with blocked waiters and zero advanceable timers.
+test_clock_detect_hang = eop_tc.test_clock_detect_hang;
+
+/// Computes a simulated backwards wall-clock timestamp.
+test_clock_hostile_backwards = eop_tc.test_clock_hostile_backwards;
+
+/// Initializes a seeded `SplitMix64` `TestRandom`.
+test_random_new = eop_tc.test_random_new;
+
+/// Initializes a hostile constant-output `TestRandom`.
+test_random_const = eop_tc.test_random_const;
+
+/// Draws the next raw integer from `TestRandom`.
+test_random_next_int = eop_tc.test_random_next_int;
+
+/// Draws the next integer uniformly in `[lo, hi_excl)`.
+test_random_next_range = eop_tc.test_random_next_range;
+
+/// Derives an independent child `TestRandom` stream.
+test_random_split = eop_tc.test_random_split;
+
+/// Default `TestRunConfig`.
+test_aspect_defaults = eop_tc.test_aspect_defaults;
+
+/// Applies a single `TestAspect` to `TestRunConfig`.
+test_aspect_apply = eop_tc.test_aspect_apply;
+
+/// Folds `[TestAspect]` left-to-right into a `TestRunConfig`.
+test_aspects_compose = eop_tc.test_aspects_compose;
+
+/// Executes a test body under composed `TestAspect`s deterministically.
+test_aspect_run = eop_tc.test_aspect_run;

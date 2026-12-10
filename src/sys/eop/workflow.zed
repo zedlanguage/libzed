@@ -1,0 +1,260 @@
+// Deferred Effect-Oriented Programming workflow combinators over plain `() -> T | E` thunks
+// (`libzed::sys::eop::workflow`, `PortCaps = []`).
+//
+// Zero monadic wrapper ceremony: workflows are ordinary Zed thunks (`WorkflowThunk` / `AttemptThunk`)
+// composed with `Schedule` retries/repeats, deadline timeout checks, timing instrumentation, fallback
+// recovery (`or_else`, `or_else_fail`), non-intrusive error tapping (`tap_error`), and `O(n)`
+// partial-success fan-out (`collect_all_successes`). Retry combinators explicitly document and
+// enforce idempotent-action contracts (`EffectContract`).
+
+import src.sys.eop.schedule.{Schedule, sched_step};
+
+// --- Closed EOP Failure Union & Deferred Thunk Aliases ---
+
+/// Canonical EOP workflow failure atoms across retry, timeout, resilience, and FFI boundaries.
+type EopError = #timeout
+  | #notIdempotent
+  | #retryExhausted
+  | #rateLimited(retry_after_ms: int[0..])
+  | #bulkheadFull
+  | #circuitOpen(retry_after_ms: int[0..])
+  | #cancelled
+  | #err(msg: Utf8String);
+
+/// Plain deferred workflow thunk returning an integer payload or a typed `EopError` atom.
+type WorkflowThunk = () -> int | EopError;
+
+/// Attempt-indexed deferred thunk (`attempt: int[0..] -> int | EopError`) for pure deterministic tests.
+type AttemptThunk = int[0..] -> int | EopError;
+
+/// Effect idempotency contract certifying retry/hedge combinators (`!writesExternal || idempotentWrite`).
+type EffectContract = #pureRead | #idempotentWrite | #nonIdempotentWrite;
+
+/// Result summary returned by `retry_with` and `repeat_with` on success.
+struct WorkflowRun { value: int, attempts: int[1..], elapsed_ms: int[0..] }
+
+/// Result pairing a workflow value with its measured elapsed duration in milliseconds.
+struct TimedResult { value: int, duration_ms: int[0..] }
+
+/// Partitioned result of `collect_all_successes` preserving input order for both buckets.
+struct CollectOutcome { successes: [int], failures: [EopError] }
+
+// --- Idempotency Contract & Classification Helpers ---
+
+/// Returns `true` iff `contract` certifies automatic retry/hedge (`#pureRead` or `#idempotentWrite`).
+///
+/// `#nonIdempotentWrite` fails closed (`false`) to preserve Zed's `0 != 1` / `1 == 2` law.
+contract_allows_retry(contract: EffectContract) -> bool = match contract {
+  #pureRead -> true,
+  #idempotentWrite -> true,
+  #nonIdempotentWrite -> false,
+};
+
+/// Returns `true` iff `err` may be retried (fatal `#notIdempotent` and `#cancelled` abort immediately).
+local is_retryable_err(err: EopError) -> bool = match err {
+  #notIdempotent -> false,
+  #cancelled -> false,
+  _ -> true,
+};
+
+/// Unreachable fallback thunk for bounds-checked array indexing inside `collect_all_successes`.
+local oob_workflow_thunk() -> int | EopError = #err(msg: "oob");
+
+/// Classifies one `int | EopError` outcome into `(ok, val, err)` so loops can inspect outcomes uniformly.
+local split_outcome(res: int | EopError) -> (bool, int, EopError) = match res {
+  #timeout -> (false, 0, #timeout),
+  #notIdempotent -> (false, 0, #notIdempotent),
+  #retryExhausted -> (false, 0, #retryExhausted),
+  #rateLimited(ms) -> (false, 0, #rateLimited(retry_after_ms: ms)),
+  #bulkheadFull -> (false, 0, #bulkheadFull),
+  #circuitOpen(ms) -> (false, 0, #circuitOpen(retry_after_ms: ms)),
+  #cancelled -> (false, 0, #cancelled),
+  #err(m) -> (false, 0, #err(msg: m)),
+  v -> (true, v, #retryExhausted),
+};
+
+// --- Retry & Repeat Workflow Combinators ---
+
+/// Retries an **idempotent** deferred `action` according to `schedule`, advancing time via `clock_step`.
+///
+/// **Contract:** Callers MUST ensure `action` is pure or satisfies `idempotentWrite` (`1 == 2`);
+/// non-idempotent side-effecting actions MUST use `retry_with_contract` (which fails closed with
+/// `#notIdempotent`) and must never be retried blindly.
+retry_with(schedule: Schedule, action: WorkflowThunk, clock_step: int[0..] -> int[0..]) -> WorkflowRun
+  | EopError = retry_attempts(schedule, #idempotentWrite, _attempt -> action(), clock_step);
+
+/// Contract-gated retry over a plain `WorkflowThunk`: fails closed immediately with `#notIdempotent`
+/// when `contract` is `#nonIdempotentWrite`, without executing any retry attempt.
+retry_with_contract(
+  schedule: Schedule,
+  contract: EffectContract,
+  action: WorkflowThunk,
+  clock_step: int[0..] -> int[0..],
+) -> WorkflowRun | EopError = if !contract_allows_retry(contract) { #notIdempotent } else {
+  retry_with(schedule, action, clock_step)
+};
+
+/// Contract-gated retry over an attempt-indexed thunk (`attempt -> int | EopError`).
+///
+/// Fails closed immediately with `#notIdempotent` if `contract` is `#nonIdempotentWrite`; otherwise
+/// invokes `action(attempt)` starting at `attempt = 0`, stepping `schedule` and `clock_step(delay_ms)`
+/// between retryable failures until success or `#stop`.
+retry_attempts(
+  schedule: Schedule,
+  contract: EffectContract,
+  action: AttemptThunk,
+  clock_step: int[0..] -> int[0..],
+) -> WorkflowRun | EopError = if !contract_allows_retry(contract) { #notIdempotent } else {
+  st = loop {
+    initial attempt: int[0..] = 0;
+    initial cur_sched = schedule;
+    initial .elapsed: int[0..] = 0;
+    initial .ok = false;
+    initial .val = 0;
+    initial .last_err: EopError = #retryExhausted;
+    initial .runs: int[1..] = 1;
+    initial done = false;
+    while !done;
+    sp = split_outcome(action(attempt));
+    if sp[0] {
+      ok' = true;
+      val' = sp[1];
+      runs' = attempt + 1;
+      done' = true;
+    } else if !is_retryable_err(sp[2]) {
+      last_err' = sp[2];
+      runs' = attempt + 1;
+      done' = true;
+    } else {
+      match sched_step(cur_sched, attempt, elapsed) {
+        #stop -> {
+          last_err' = sp[2];
+          runs' = attempt + 1;
+          done' = true;
+        },
+        #continue(delay_ms, next) -> {
+          waited = clock_step(delay_ms);
+          elapsed' = elapsed + waited;
+          cur_sched' = next;
+          attempt' = attempt + 1;
+        },
+      };
+    };
+  };
+  if st.ok { WorkflowRun(value: st.val, attempts: st.runs, elapsed_ms: st.elapsed) } else { st.last_err }
+};
+
+/// Repeats `action` while it succeeds and `schedule` emits `#continue`, advancing via `clock_step`.
+///
+/// Runs `action()` at least once (`attempt = 0`); aborts immediately on the first `EopError`.
+repeat_with(schedule: Schedule, action: WorkflowThunk, clock_step: int[0..] -> int[0..]) -> WorkflowRun
+  | EopError = repeat_attempts(schedule, _attempt -> action(), clock_step);
+
+/// Repeats an attempt-indexed thunk (`attempt -> int | EopError`) while it succeeds and `schedule`
+/// continues, returning the final `WorkflowRun` (last value, total executions, total elapsed ms).
+repeat_attempts(schedule: Schedule, action: AttemptThunk, clock_step: int[0..] -> int[0..]) -> WorkflowRun
+  | EopError {
+  st = loop {
+    initial attempt: int[0..] = 0;
+    initial cur_sched = schedule;
+    initial .elapsed: int[0..] = 0;
+    initial .failed = false;
+    initial .val = 0;
+    initial .err: EopError = #retryExhausted;
+    initial .runs: int[1..] = 1;
+    initial done = false;
+    while !done;
+    sp = split_outcome(action(attempt));
+    if !sp[0] {
+      failed' = true;
+      err' = sp[2];
+      runs' = attempt + 1;
+      done' = true;
+    } else {
+      match sched_step(cur_sched, attempt, elapsed) {
+        #stop -> {
+          val' = sp[1];
+          runs' = attempt + 1;
+          done' = true;
+        },
+        #continue(delay_ms, next) -> {
+          waited = clock_step(delay_ms);
+          val' = sp[1];
+          elapsed' = elapsed + waited;
+          cur_sched' = next;
+          attempt' = attempt + 1;
+        },
+      };
+    };
+  };
+  if st.failed { st.err } else { WorkflowRun(value: st.val, attempts: st.runs, elapsed_ms: st.elapsed) }
+}
+
+// --- Timeout, Timing, Recovery, Error Tapping, & Fan-Out Combinators ---
+
+/// Fails closed with `#timeout` before invoking `action` whenever `elapsed_ms >= budget_ms`.
+timeout_check(budget_ms: int[0..], elapsed_ms: int[0..], action: WorkflowThunk) -> int
+  | EopError = if elapsed_ms >= budget_ms { #timeout } else { action() };
+
+/// Measures `action()` between two clock reads (`start_ms`, `end_ms`) supplied by `now_ms`.
+///
+/// Backwards clock readings saturate safely at `0 ms` duration.
+timed(now_ms: () -> int[0..], action: WorkflowThunk) -> TimedResult | EopError {
+  t0 = now_ms();
+  res = action();
+  t1 = now_ms();
+  dur = max(0, t1 - t0);
+  sp = split_outcome(res);
+  if sp[0] { TimedResult(value: sp[1], duration_ms: dur) } else { sp[2] }
+}
+
+/// Evaluates `primary()`; returns its value without invoking `fallback`, or falls back to `fallback()`.
+or_else(primary: WorkflowThunk, fallback: WorkflowThunk) -> int | EopError {
+  sp = split_outcome(primary());
+  if sp[0] { sp[1] } else { fallback() }
+}
+
+/// Evaluates `action()`, replacing any `EopError` with the caller-supplied error atom `err_atom`.
+or_else_fail(action: WorkflowThunk, err_atom: EopError) -> int | EopError {
+  sp = split_outcome(action());
+  if sp[0] { sp[1] } else { err_atom }
+}
+
+/// Invokes `on_err(err)` for observation when `action()` fails while preserving the original outcome.
+tap_error(action: WorkflowThunk, on_err: EopError -> int) -> int | EopError {
+  sp = split_outcome(action());
+  if sp[0] { sp[1] } else {
+    _ = on_err(sp[2]);
+    sp[2]
+  }
+}
+
+/// Pure observable variant of `tap_error` returning `(outcome, tapped_code)` (`0` when `action` succeeds).
+tap_error_observe(action: WorkflowThunk, on_err: EopError -> int) -> (int | EopError, int) {
+  sp = split_outcome(action());
+  if sp[0] { (sp[1], 0) } else { (sp[2], on_err(sp[2])) }
+}
+
+/// Evaluates every deferred action in `actions` in a single `O(n)` pass, partitioning results into
+/// `(successes, failures)` in input order without aborting on partial failures.
+collect_all_successes(actions: [WorkflowThunk]) -> CollectOutcome {
+  st = loop i {
+    initial .oks: [int] = [];
+    initial .errs: [EopError] = [];
+    while i < actions.len;
+    act: WorkflowThunk = actions[i] else #outOfBounds -> oob_workflow_thunk;
+    sp = split_outcome(act());
+    if sp[0] {
+      oks' = oks.push(sp[1]);
+    } else {
+      errs' = errs.push(sp[2]);
+    };
+  };
+  CollectOutcome(successes: st.oks, failures: st.errs)
+}
+
+/// Maps a raw C/FFI status code (`0` = ok, `-1` = `#timeout`, other non-zero = `#err(err_msg)`)
+/// into a typed Zed failure-atom union (`int | EopError`).
+ffi_attempt(status_code: int, value: int, err_msg: Utf8String) -> int | EopError = if status_code == 0 {
+  value
+} else if status_code == -1 { #timeout } else { #err(msg: err_msg) };

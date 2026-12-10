@@ -1,0 +1,452 @@
+// Declarative acyclic service dependency-graph assembler (`WireGraph`/`LayerSpec`) and typed
+// external configuration binder (`libzed::sys::eop::wire`, `PortCaps = []`).
+//
+// Provides:
+// - `O(V + E)` FIFO Kahn topological dependency resolution with fail-closed diagnostics for
+//   `#missingProvider(key)`, `#ambiguousProvider(key)`, and `#cyclicDependency(path)` (shortest
+//   directed dependency cycle extracted via `src.algo.graph.shortest_cycle`).
+// - Deterministic `O(V + E)` iterative ASCII dependency-tree visualization (`wire_render_tree`) with
+//   shared-node deduplication so diamond DAGs never expand exponentially.
+// - Typed external configuration parsing (`parse_config_env`, `parse_config_lines`) and schema-driven
+//   binding (`bind_config`) supporting required/default, string, boolean, and bounded-integer fields.
+
+import src.algo.graph.{digraph_from_edges, shortest_cycle};
+
+import src.core.ds.{fill_bools};
+
+import src.sys.fs.paths.{fs_str_to_u8};
+
+import src.text.text.{ascii_u8_to_str, dec_u8_to_int, join_str, repeat_str, u8_index_of, u8_trim_ascii};
+
+// --- 1. Declarative Service Dependency Graph (`WireGraph` / `LayerSpec`) ---
+
+/// Declarative provider specification naming the service key it `provides` and keys it `requires`.
+struct LayerSpec { name: Utf8String, provides: Utf8String, requires: [Utf8String] }
+
+/// Acyclic service dependency graph accumulating `LayerSpec` registrations with duplicate detection.
+struct WireGraph {
+  local _tag: #wireGraph = #wireGraph,
+  layers: [LayerSpec],
+  provider_of: Utf8String ->? int,
+  ambiguous_keys: [Utf8String],
+}
+
+/// Compile-time/build-time dependency wiring failure diagnostics.
+type WireError = #missingProvider(key: Utf8String)
+  | #ambiguousProvider(key: Utf8String)
+  | #cyclicDependency(path: [Utf8String]);
+
+/// Verified topological initialization plan and CSR dependency adjacency produced by `wire_resolve`.
+struct WirePlan {
+  order: [int],
+  layer_names: [Utf8String],
+  provides_keys: [Utf8String],
+  roots: [int],
+  dep_offsets: [int],
+  dep_targets: [int],
+}
+
+/// Bounds-checked in-place `int` array update preserving Perceus `RC = 1` reuse.
+local w_set_i(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Bounds-checked in-place `bool` array update preserving Perceus `RC = 1` reuse.
+local w_set_b(xs: [bool], idx: int, val: bool) -> [bool] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Empty fallback `LayerSpec` for unreachable `#outOfBounds` arms.
+local empty_layer() -> LayerSpec = LayerSpec(name: "", provides: "", requires: []);
+
+/// Constructs a `LayerSpec` providing `provides` and depending on `requires`.
+wire_layer(name: Utf8String, provides: Utf8String, requires: [Utf8String]) -> LayerSpec = LayerSpec(
+  name:,
+  provides:,
+  requires:,
+);
+
+/// Creates an empty `WireGraph`.
+wire_graph_new() -> WireGraph = WireGraph(layers: [], provider_of: Map(), ambiguous_keys: []);
+
+/// Registers `spec` in `g` (`O(1)` amortized); duplicate `provides` keys trigger `#ambiguousProvider`.
+///
+/// Structural guard ensures `g` is passed owned so Perceus mutates `layers`/`provider_of` at `RC = 1`.
+wire_add_layer(g: WireGraph, spec: LayerSpec) -> WireGraph = if len(spec.provides) == 0 { g } else {
+  layers = g.layers;
+  prov = g.provider_of;
+  amb = g.ambiguous_keys;
+  id = layers.len;
+  key = spec.provides;
+  next_layers = layers.push(spec);
+  if prov.contains(key) {
+    WireGraph(layers: next_layers, provider_of: prov, ambiguous_keys: amb.push(key))
+  } else { WireGraph(layers: next_layers, provider_of: prov.set(key, id), ambiguous_keys: amb) }
+};
+
+/// Resolves every `requires` key into flat dependency edges (`O(V + E)`), failing on missing providers.
+///
+/// Computes `indeg[v] = layer.requires.len` directly via `.push` (zero random `.set` updates).
+local wire_build_edges(g: WireGraph) -> (
+  [int],
+  [int],
+  [int],
+  [int],
+  [int],
+) | #missingProvider(key: Utf8String) {
+  n = g.layers.len;
+  st = loop v {
+    initial .fwd_srcs: [int] = [];
+    initial .fwd_dsts: [int] = [];
+    initial .indeg: [int] = [];
+    initial .dep_offs: [int] = [0];
+    initial .dep_tgts: [int] = [];
+    initial .has_miss = false;
+    initial .miss_key = "";
+    while v < n && !has_miss;
+    layer = g.layers[v] else #outOfBounds -> empty_layer();
+    inner = loop j {
+      initial .fs = fwd_srcs;
+      initial .fd = fwd_dsts;
+      initial .dt = dep_tgts;
+      initial .hm = false;
+      initial .mk = "";
+      while j < layer.requires.len && !hm;
+      req = layer.requires[j] else #outOfBounds -> "";
+      match g.provider_of.get(req) {
+        #notFound -> {
+          hm' = true;
+          mk' = req;
+        },
+        u -> {
+          // Edge `u -> v` means provider `u` must initialize before dependent `v`.
+          fs' = fs.push(u);
+          fd' = fd.push(v);
+          dt' = dt.push(u);
+        },
+      };
+    };
+    fwd_srcs' = inner.fs;
+    fwd_dsts' = inner.fd;
+    indeg' = indeg.push(layer.requires.len);
+    dep_tgts' = inner.dt;
+    dep_offs' = dep_offs.push(inner.dt.len);
+    has_miss' = inner.hm;
+    miss_key' = inner.mk;
+  };
+  if st.has_miss { #missingProvider(key: st.miss_key) } else {
+    (st.fwd_srcs, st.fwd_dsts, st.indeg, st.dep_offs, st.dep_tgts)
+  }
+}
+
+/// Runs strictly `O(V + E)` FIFO Kahn topological sort over CSR forward edges `(offsets, targets)`.
+local wire_kahn_order(n: int[0..], offsets: [int], targets: [int], indeg0: [int]) -> [int] {
+  seed_q = loop u {
+    initial .q: [int] = [];
+    while u < n;
+    if (indeg0[u] else #outOfBounds -> 1) == 0 {
+      q' = q.push(u);
+    };
+  }.q;
+  loop {
+    initial q = seed_q;
+    initial head = 0;
+    initial deg = indeg0;
+    initial .order: [int] = [];
+    while head < q.len;
+    u = q[head] else #outOfBounds -> 0;
+    lo = offsets[u] else #outOfBounds -> 0;
+    hi = offsets[u + 1] else #outOfBounds -> lo;
+    rel = loop {
+      initial ei = lo;
+      initial .qq = q;
+      initial .dd = deg;
+      while ei < hi;
+      v = targets[ei] else #outOfBounds -> -1;
+      if v >= 0 && v < n {
+        dv = (dd[v] else #outOfBounds -> 1) - 1;
+        dd' = w_set_i(dd, v, dv);
+        if dv == 0 {
+          qq' = qq.push(v);
+        };
+      };
+      ei' = ei + 1;
+    };
+    q' = rel.qq;
+    deg' = rel.dd;
+    order' = order.push(u);
+    head' = head + 1;
+  }.order
+}
+
+/// Extracts the canonical shortest dependency cycle (`[A, B, ..., A]`) in `O(V + E)` when cyclic.
+local wire_cycle_names(g: WireGraph, req_srcs: [int], req_dsts: [int]) -> [Utf8String] {
+  n = g.layers.len;
+  // Reverse `provider -> dependent` into `dependent -> provider` so path reads "A requires B requires A".
+  dep_g = digraph_from_edges(n, req_srcs, req_dsts);
+  cyc = shortest_cycle(dep_g);
+  names = loop i {
+    initial .out: [Utf8String] = [];
+    while i < cyc.len;
+    idx = cyc[i] else #outOfBounds -> 0;
+    nm = (g.layers[idx] else #outOfBounds -> empty_layer()).name;
+    out' = out.push(nm);
+  }.out;
+  if names.len > 0 { names.push(names[0] else #outOfBounds -> "") } else { names }
+}
+
+/// Resolves `g` in `O(V + E)` via FIFO Kahn topological sort, diagnosing missing, ambiguous, or cyclic
+/// providers before returning the verified `WirePlan`.
+wire_resolve(g: WireGraph) -> WirePlan | WireError = if g.ambiguous_keys.len > 0 {
+  #ambiguousProvider(key: g.ambiguous_keys[0] else #outOfBounds -> "")
+} else {
+  match wire_build_edges(g) {
+    #missingProvider(key) -> #missingProvider(key:),
+    edges -> {
+      n = g.layers.len;
+      fwd = digraph_from_edges(n, edges[0], edges[1]);
+      order = wire_kahn_order(n, fwd.offsets, fwd.targets, edges[2]);
+      if order.len < n {
+        #cyclicDependency(path: wire_cycle_names(g, edges[1], edges[0]))
+      } else {
+        meta = loop i {
+          initial .names: [Utf8String] = [];
+          initial .provs: [Utf8String] = [];
+          initial .roots: [int] = [];
+          while i < n;
+          ly = g.layers[i] else #outOfBounds -> empty_layer();
+          names' = names.push(ly.name);
+          provs' = provs.push(ly.provides);
+          // A layer is a top-level root iff its CSR outgoing dependent slice is empty.
+          lo = fwd.offsets[i] else #outOfBounds -> 0;
+          hi = fwd.offsets[i + 1] else #outOfBounds -> lo;
+          if lo == hi {
+            roots' = roots.push(i);
+          };
+        };
+        WirePlan(
+          order:,
+          layer_names: meta.names,
+          provides_keys: meta.provs,
+          roots: meta.roots,
+          dep_offsets: edges[3],
+          dep_targets: edges[4],
+        )
+      }
+    },
+  }
+};
+
+/// Renders a deterministic `O(V + E)` ASCII dependency tree for `plan` (deduplicating shared diamond nodes).
+wire_render_tree(plan: WirePlan) -> Utf8String {
+  n = plan.layer_names.len;
+  if n == 0 { "" } else {
+    // Seed iterative DFS stack with top-level roots in reverse order so root 0 prints first.
+    init_st = loop i {
+      initial .s_node: [int] = [];
+      initial .s_depth: [int] = [];
+      while i < plan.roots.len;
+      ri = plan.roots.len - 1 - i;
+      r = plan.roots[ri] else #outOfBounds -> 0;
+      s_node' = s_node.push(r);
+      s_depth' = s_depth.push(0);
+    };
+    lines = loop {
+      initial sn = init_st.s_node;
+      initial sd = init_st.s_depth;
+      initial expanded = fill_bools(n, false);
+      initial .out: [Utf8String] = [];
+      while sn.len > 0;
+      pn: ([int], int) = match sn.pop() { #empty -> ([], 0), p -> p };
+      pd: ([int], int) = match sd.pop() { #empty -> ([], 0), p -> p };
+      u = pn[1];
+      depth = pd[1];
+      nm = plan.layer_names[u] else #outOfBounds -> "";
+      pk = plan.provides_keys[u] else #outOfBounds -> "";
+      prefix = if depth == 0 then "" else repeat_str("  ", depth - 1) ++ "|- ";
+      seen = expanded[u] else #outOfBounds -> false;
+      if seen {
+        out' = out.push(prefix ++ nm ++ " (" ++ pk ++ ") [shared]");
+        sn' = pn[0];
+        sd' = pd[0];
+      } else {
+        out' = out.push(prefix ++ nm ++ " (" ++ pk ++ ")");
+        expanded' = w_set_b(expanded, u, true);
+        lo = plan.dep_offsets[u] else #outOfBounds -> 0;
+        hi = plan.dep_offsets[u + 1] else #outOfBounds -> lo;
+        pushed = loop {
+          initial ei = hi - 1;
+          initial .nsn = pn[0];
+          initial .nsd = pd[0];
+          while ei >= lo;
+          dep = plan.dep_targets[ei] else #outOfBounds -> 0;
+          nsn' = nsn.push(dep);
+          nsd' = nsd.push(depth + 1);
+          ei' = ei - 1;
+        };
+        sn' = pushed.nsn;
+        sd' = pushed.nsd;
+      };
+    }.out;
+    join_str(lines, "\n")
+  }
+}
+
+// --- 2. Typed External Configuration Parsing & Schema Binding ---
+
+/// Expected typed value domain for a configuration field.
+type ConfigFieldKind = #cfgStr | #cfgBool | #cfgInt(min_val: int, max_val: int);
+
+/// Declarative schema entry for one external configuration key.
+struct ConfigFieldSpec { key: Utf8String, kind: ConfigFieldKind, required: bool, default_val: Utf8String }
+
+/// Constructs a `ConfigFieldSpec` for external configuration schema validation.
+cfg_field(
+  key: Utf8String,
+  kind: ConfigFieldKind,
+  required: bool,
+  default_val: Utf8String,
+) -> ConfigFieldSpec = ConfigFieldSpec(key:, kind:, required:, default_val:);
+
+/// Typed bound configuration value.
+type ConfigValue = #strVal(v: Utf8String) | #boolVal(v: bool) | #intVal(v: int);
+
+/// Fail-closed configuration binding errors.
+type ConfigError = #missingConfig(key: Utf8String)
+  | #invalidBool(key: Utf8String, raw: Utf8String)
+  | #invalidInt(key: Utf8String, raw: Utf8String)
+  | #intOutOfRange(key: Utf8String, val: int, min_val: int, max_val: int);
+
+/// Verified typed configuration map produced by `bind_config`.
+struct BoundConfig {
+  local _tag: #boundConfig = #boundConfig,
+  values: Utf8String ->? ConfigValue,
+  bound_count: int[0..],
+}
+
+/// Builds a raw key-value configuration map from `(key, value)` pairs (`O(n)`).
+parse_config_env(pairs: [(Utf8String, Utf8String)]) -> Utf8String ->? Utf8String = loop i {
+  initial .m: Utf8String ->? Utf8String = Map();
+  while i < pairs.len;
+  p = pairs[i] else #outOfBounds -> ("", "");
+  if len(p[0]) > 0 {
+    m' = m.set(p[0], p[1]);
+  };
+}.m;
+
+/// Parses `"KEY=VALUE"` lines into a raw key-value map, trimming ASCII whitespace and ignoring blanks/`#`.
+parse_config_lines(lines: [Utf8String]) -> Utf8String ->? Utf8String = loop i {
+  initial .m: Utf8String ->? Utf8String = Map();
+  while i < lines.len;
+  raw_line = lines[i] else #outOfBounds -> "";
+  bs = u8_trim_ascii(fs_str_to_u8(raw_line));
+  if bs.len > 0 && (bs[0] else #outOfBounds -> 0) != 35 {
+    // Split on first `'='` (`61`); skip malformed lines lacking a non-empty key.
+    eq_pos = u8_index_of(bs, 61) else #notFound -> -1;
+    if eq_pos > 0 {
+      k_bs = u8_trim_ascii(bs.slice(0, eq_pos));
+      v_bs = u8_trim_ascii(bs.slice(eq_pos + 1, bs.len));
+      if k_bs.len > 0 {
+        m' = m.set(ascii_u8_to_str(k_bs), ascii_u8_to_str(v_bs));
+      };
+    };
+  };
+}.m;
+
+/// Parses a raw string value against `spec.kind`, enforcing exact bool and bounded-int constraints.
+local parse_config_field(
+  spec: ConfigFieldSpec,
+  raw: Utf8String,
+) -> ConfigValue | ConfigError = match spec.kind {
+  #cfgStr -> #strVal(v: raw),
+  #cfgBool -> if raw == "true" || raw == "1" || raw == "yes" { #boolVal(v: true) } else if raw == "false"
+    || raw == "0"
+    || raw == "no" { #boolVal(v: false) } else { #invalidBool(key: spec.key, raw:) },
+  #cfgInt(min_val, max_val) -> match dec_u8_to_int(fs_str_to_u8(raw)) {
+    #invalidInt -> #invalidInt(key: spec.key, raw:),
+    v -> if v < min_val || v > max_val {
+      #intOutOfRange(key: spec.key, val: v, min_val:, max_val:)
+    } else { #intVal(v:) },
+  },
+};
+
+/// Unreachable empty `ConfigFieldSpec` placeholder.
+local empty_cfg_spec() -> ConfigFieldSpec = ConfigFieldSpec(
+  key: "",
+  kind: #cfgStr,
+  required: false,
+  default_val: "",
+);
+
+/// Binds and validates every `ConfigFieldSpec` in `specs` against raw map `env` (`O(specs.len)`).
+bind_config(specs: [ConfigFieldSpec], env: Utf8String ->? Utf8String) -> BoundConfig | ConfigError {
+  st = loop i {
+    initial .vals: Utf8String ->? ConfigValue = Map();
+    initial .cnt: int[0..] = 0;
+    initial .has_err = false;
+    initial .err: ConfigError = #missingConfig(key: "");
+    while i < specs.len && !has_err;
+    sp = specs[i] else #outOfBounds -> empty_cfg_spec();
+    raw_res = match env.get(sp.key) {
+      #notFound -> if sp.required { #missingConfig(key: sp.key) } else { sp.default_val },
+      v -> v,
+    };
+    match raw_res {
+      #missingConfig(k) -> {
+        has_err' = true;
+        err' = #missingConfig(key: k);
+      },
+      raw_s -> match parse_config_field(sp, raw_s) {
+        #missingConfig(k) -> {
+          has_err' = true;
+          err' = #missingConfig(key: k);
+        },
+        #invalidBool(k, r) -> {
+          has_err' = true;
+          err' = #invalidBool(key: k, raw: r);
+        },
+        #invalidInt(k, r) -> {
+          has_err' = true;
+          err' = #invalidInt(key: k, raw: r);
+        },
+        #intOutOfRange(k, v, lo, hi) -> {
+          has_err' = true;
+          err' = #intOutOfRange(key: k, val: v, min_val: lo, max_val: hi);
+        },
+        parsed -> {
+          vals' = vals.set(sp.key, parsed);
+          cnt' = cnt + 1;
+        },
+      },
+    };
+  };
+  if st.has_err { st.err } else { BoundConfig(values: st.vals, bound_count: st.cnt) }
+}
+
+/// Reads a bound string value for `key`, failing closed with `#notFound` or `#typeMismatch`.
+cfg_get_str(
+  cfg: BoundConfig,
+  key: Utf8String,
+) -> Utf8String | #notFound | #typeMismatch = match cfg.values.get(key) {
+  #notFound -> #notFound,
+  #strVal(v) -> v,
+  _ -> #typeMismatch,
+};
+
+/// Reads a bound integer value for `key`, failing closed with `#notFound` or `#typeMismatch`.
+cfg_get_int(cfg: BoundConfig, key: Utf8String) -> int | #notFound | #typeMismatch = match cfg.values.get(
+  key,
+) {
+  #notFound -> #notFound,
+  #intVal(v) -> v,
+  _ -> #typeMismatch,
+};
+
+/// Reads a bound boolean value for `key`, failing closed with `#notFound` or `#typeMismatch`.
+cfg_get_bool(cfg: BoundConfig, key: Utf8String) -> bool | #notFound | #typeMismatch = match cfg.values.get(
+  key,
+) {
+  #notFound -> #notFound,
+  #boolVal(v) -> v,
+  _ -> #typeMismatch,
+};

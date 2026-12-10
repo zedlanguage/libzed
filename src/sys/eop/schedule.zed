@@ -1,0 +1,473 @@
+// Composable deterministic retry/repeat `Schedule` algebra (`libzed::sys::eop::schedule`,
+// `PortCaps = []`).
+//
+// Stores schedule combinator trees in a flat `[SchedNode]` arena so every `sched_step` runs
+// strictly iteratively in `O(size)` time and `O(depth)` explicit stack space with zero unbounded
+// recursion and zero mutable ambient state. Jitter is deterministic over `SplitMix64` from
+// `src.core.hash`; exponential backoff uses overflow-safe bounded multiplication capped at
+// `max_ms`.
+
+import src.core.ds.{fill_bools, fill_ints};
+
+import src.core.hash.{SplitMix64, prng_new, prng_next};
+
+// --- Core Schedule Types ---
+
+/// Closed discriminator for flat-arena `Schedule` combinator nodes.
+type SchedKind = #once
+  | #forever
+  | #recurs
+  | #spaced
+  | #exponential
+  | #jittered
+  | #andThen
+  | #both
+  | #either
+  | #whileOutput
+  | #whileElapsed;
+
+/// Single node inside a flat-arena `Schedule` tree.
+///
+/// Child indices `left` / `right` are `-1` for leaf nodes and strictly `< self_idx` for combinators,
+/// guaranteeing an acyclic tree with bounded depth.
+struct SchedNode {
+  kind: SchedKind,
+  p0: int[0..],
+  p1: int[0..],
+  p2: int[0..],
+  left: int,
+  right: int,
+  phase: int[0..=1],
+  base_attempt: int[0..],
+  step_count: int[0..],
+}
+
+/// Pure immutable composable schedule represented as a flat node arena rooted at `root`.
+struct Schedule { local _tag: #schedule = #schedule, nodes: [SchedNode], root: int[0..] }
+
+/// Result of advancing a `Schedule` by one recurrence step.
+type SchedStep = #continue(delay_ms: int[0..], next: Schedule) | #stop;
+
+// --- Perceus RC=1 In-Place Arena Helpers ---
+
+/// Bounds-checked in-place `SchedNode` update preserving Perceus `RC = 1` reuse.
+local set_node(xs: [SchedNode], idx: int, val: SchedNode) -> [SchedNode] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Bounds-checked in-place `int` update preserving Perceus `RC = 1` reuse.
+local set_int(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Bounds-checked in-place `bool` update preserving Perceus `RC = 1` reuse.
+local set_bool(xs: [bool], idx: int, val: bool) -> [bool] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Default leaf sentinel node used strictly in unreachable `#outOfBounds` fallback arms.
+local fallback_node() -> SchedNode = SchedNode(
+  kind: #once,
+  p0: 0,
+  p1: 0,
+  p2: 0,
+  left: -1,
+  right: -1,
+  phase: 0,
+  base_attempt: 0,
+  step_count: 0,
+);
+
+/// Wraps a single leaf `SchedNode` as a 1-node `Schedule`.
+local leaf_sched(kind: SchedKind, p0: int[0..], p1: int[0..], p2: int[0..]) -> Schedule = Schedule(
+  nodes: [
+    SchedNode(kind:, p0:, p1:, p2:, left: -1, right: -1, phase: 0, base_attempt: 0, step_count: 0),
+  ],
+  root: 0,
+);
+
+/// Appends one unary combinator node referencing `base.root` in `O(1)` amortized.
+local unary_sched(base: Schedule, kind: SchedKind, p0: int[0..], p1: int[0..]) -> Schedule {
+  new_idx = base.nodes.len;
+  node = SchedNode(
+    kind:,
+    p0:,
+    p1:,
+    p2: 0,
+    left: base.root,
+    right: -1,
+    phase: 0,
+    base_attempt: 0,
+    step_count: 0,
+  );
+  Schedule(nodes: base.nodes.push(node), root: new_idx)
+}
+
+/// Merges arenas of `a` and `b` (shifting `b`'s child links by `a.nodes.len`) and appends a binary node.
+local binary_sched(a: Schedule, b: Schedule, kind: SchedKind) -> Schedule {
+  off = a.nodes.len;
+  merged = loop i {
+    initial .out = a.nodes;
+    while i < b.nodes.len;
+    bn = b.nodes[i] else #outOfBounds -> fallback_node();
+    nl = if bn.left >= 0 then bn.left + off else -1;
+    nr = if bn.right >= 0 then bn.right + off else -1;
+    out' = out.push(bn with { left = nl, right = nr });
+  }.out;
+  new_idx = merged.len;
+  comb = SchedNode(
+    kind:,
+    p0: 0,
+    p1: 0,
+    p2: 0,
+    left: a.root,
+    right: b.root + off,
+    phase: 0,
+    base_attempt: 0,
+    step_count: 0,
+  );
+  Schedule(nodes: merged.push(comb), root: new_idx)
+}
+
+// --- Public Schedule Constructors & Combinators ---
+
+/// Fires exactly once with `0 ms` delay (`attempt 0 -> #continue(0, next)`, then `#stop`).
+sched_once() -> Schedule = leaf_sched(#once, 1, 0, 0);
+
+/// Fires indefinitely with `0 ms` delay on every step.
+sched_forever() -> Schedule = leaf_sched(#forever, 0, 0, 0);
+
+/// Fires up to `n` times (`0..<n`) with `0 ms` delay, stopping once `n` recurrences are reached.
+sched_recurs(n: int[0..]) -> Schedule = leaf_sched(#recurs, n, 0, 0);
+
+/// Fires indefinitely with a constant delay of `ms` milliseconds between steps.
+sched_spaced(ms: int[0..]) -> Schedule = leaf_sched(#spaced, ms, 0, 0);
+
+/// Fires indefinitely with capped exponential backoff `min(max_ms, base_ms * factor^attempt)`.
+///
+/// Multiplication terminates early upon reaching `max_ms` so huge attempt counts never overflow.
+sched_exponential(base_ms: int[0..], factor: int[1..], max_ms: int[0..]) -> Schedule = leaf_sched(
+  #exponential,
+  base_ms,
+  factor,
+  max_ms,
+);
+
+/// Applies deterministic `SplitMix64` jitter of `+-pct%` (`0..=100`) to delays emitted by `base`.
+sched_jittered(base: Schedule, seed: int, pct: int[0..=100]) -> Schedule {
+  rng = prng_new(seed);
+  unary_sched(base, #jittered, pct, max(0, rng.state))
+}
+
+/// Runs `first` until it returns `#stop`, then seamlessly continues with `second`.
+sched_and_then(first: Schedule, second: Schedule) -> Schedule = binary_sched(first, second, #andThen);
+
+/// Intersects `a` and `b` (`&&`): continues iff BOTH continue, emitting `max(delay_a, delay_b)`.
+sched_both(a: Schedule, b: Schedule) -> Schedule = binary_sched(a, b, #both);
+
+/// Alias for `sched_both` (`&&` schedule intersection).
+sched_intersect(a: Schedule, b: Schedule) -> Schedule = binary_sched(a, b, #both);
+
+/// Unions `a` and `b` (`||`): continues if EITHER continues, emitting `min(delay_a, delay_b)` when both run.
+sched_either(a: Schedule, b: Schedule) -> Schedule = binary_sched(a, b, #either);
+
+/// Alias for `sched_either` (`||` schedule union).
+sched_union(a: Schedule, b: Schedule) -> Schedule = binary_sched(a, b, #either);
+
+/// Continues `base` only while the emitted delay satisfies `delay_ms <= max_delay_ms`.
+sched_while_output(base: Schedule, max_delay_ms: int[0..]) -> Schedule = unary_sched(
+  base,
+  #whileOutput,
+  max_delay_ms,
+  0,
+);
+
+/// Continues `base` only while `elapsed_ms + delay_ms <= max_elapsed_ms`.
+sched_while_elapsed(base: Schedule, max_elapsed_ms: int[0..]) -> Schedule = unary_sched(
+  base,
+  #whileElapsed,
+  max_elapsed_ms,
+  0,
+);
+
+/// Returns the number of nodes in the flat schedule arena (useful for inspection & bounds tests).
+sched_node_count(sched: Schedule) -> int[0..] = sched.nodes.len;
+
+// --- Overflow-Safe `O(1)` / Bounded Delay Math ---
+
+/// Tail-recursive zero-allocation exponential backoff multiplier capped at `max_ms`.
+local sched_exp_rec(
+  cur: int[0..],
+  factor: int[1..],
+  max_ms: int[0..],
+  rem: int[0..],
+) -> int[0..] = if rem <= 0 || cur >= max_ms { cur } else {
+  nxt = cur * factor;
+  sched_exp_rec(if nxt >= max_ms then max_ms else nxt, factor, max_ms, rem - 1)
+};
+
+/// Computes overflow-safe capped exponential delay `min(max_ms, base_ms * factor^attempt)` in `O(1)`
+/// zero-allocation scalar arithmetic (exits early as soon as `cur >= max_ms`).
+sched_exp_delay_o1(
+  base_ms: int[0..],
+  factor: int[1..],
+  max_ms: int[0..],
+  attempt: int[0..],
+) -> int[0..] = if base_ms == 0 || max_ms == 0 { 0 } else if base_ms >= max_ms { max_ms } else if factor
+  <= 1 { min(base_ms, max_ms) } else {
+  // At most 64 doublings can exceed any 64-bit `max_ms`; early exit avoids any BigInt overflow.
+  sched_exp_rec(base_ms, factor, max_ms, min(attempt, 64))
+};
+
+/// Applies deterministic `SplitMix64` jitter `+-pct%` to `delay_ms`, returning `(next_state, jittered_ms)`.
+local apply_jitter_step(delay_ms: int[0..], pct: int[0..=100], state: int[0..]) -> (int[0..], int[0..]) {
+  draw = prng_next(SplitMix64(state:));
+  next_st = max(0, draw[0].state);
+  if delay_ms == 0 || pct == 0 { (next_st, delay_ms) } else {
+    lo = delay_ms * (100 - pct) div 100;
+    hi = delay_ms * (100 + pct) div 100;
+    span = hi - lo + 1;
+    off = if span <= 1 then 0 else draw[1] mod span;
+    (next_st, max(0, lo + off))
+  }
+}
+
+/// Evaluates a single leaf node at effective attempt index `eff`, returning `(cont, delay, next_node)`.
+local eval_leaf_node(node: SchedNode, eff: int[0..]) -> (bool, int[0..], SchedNode) = match node.kind {
+  #once -> if eff < 1 { (true, 0, node with { step_count = eff + 1 }) } else { (false, 0, node) },
+  #forever -> (true, 0, node with { step_count = eff + 1 }),
+  #recurs -> if eff < node.p0 { (true, 0, node with { step_count = eff + 1 }) } else { (false, 0, node) },
+  #spaced -> (true, node.p0, node with { step_count = eff + 1 }),
+  #exponential -> {
+    d = sched_exp_delay_o1(node.p0, max(1, node.p1), node.p2, eff);
+    (true, d, node with { step_count = eff + 1 })
+  },
+  _ -> (false, 0, node),
+};
+
+// --- Strictly Iterative Explicit-Stack Schedule Stepper ---
+
+/// Encodes a stack work item: `idx * 4 + op` (`0=enter`, `1=combine`, `2=andThenCheck`, `3=bothCheck`).
+local push_op(st: [int], idx: int, op: int[0..=3]) -> [int] = st.push(idx * 4 + op);
+
+/// Combines child evaluation results during phase 1 of `sched_step` for unary and binary nodes.
+local combine_sched_node(
+  idx: int,
+  nd: SchedNode,
+  elapsed_ms: int[0..],
+  nodes: [SchedNode],
+  r_cont: [bool],
+  r_delay: [int],
+) -> ([SchedNode], [bool], [int]) = match nd.kind {
+  #jittered -> {
+    lc = r_cont[nd.left] else #outOfBounds -> false;
+    if !lc { (nodes, set_bool(r_cont, idx, false), r_delay) } else {
+      ld = max(0, r_delay[nd.left] else #outOfBounds -> 0);
+      pct = min(nd.p0, 100);
+      jit = apply_jitter_step(ld, pct, nd.p1);
+      (
+        set_node(nodes, idx, nd with { p1 = jit[0] }),
+        set_bool(r_cont, idx, true),
+        set_int(r_delay, idx, jit[1]),
+      )
+    }
+  },
+  #whileOutput -> {
+    lc = r_cont[nd.left] else #outOfBounds -> false;
+    ld = max(0, r_delay[nd.left] else #outOfBounds -> 0);
+    ok = lc && ld <= nd.p0;
+    (nodes, set_bool(r_cont, idx, ok), set_int(r_delay, idx, if ok then ld else 0))
+  },
+  #whileElapsed -> {
+    lc = r_cont[nd.left] else #outOfBounds -> false;
+    ld = max(0, r_delay[nd.left] else #outOfBounds -> 0);
+    ok = lc && elapsed_ms + ld <= nd.p0;
+    (nodes, set_bool(r_cont, idx, ok), set_int(r_delay, idx, if ok then ld else 0))
+  },
+  #andThen -> {
+    rc = r_cont[nd.right] else #outOfBounds -> false;
+    rd = max(0, r_delay[nd.right] else #outOfBounds -> 0);
+    (nodes, set_bool(r_cont, idx, rc), set_int(r_delay, idx, if rc then rd else 0))
+  },
+  #both -> {
+    lc = r_cont[nd.left] else #outOfBounds -> false;
+    rc = r_cont[nd.right] else #outOfBounds -> false;
+    ok = lc && rc;
+    ld = max(0, r_delay[nd.left] else #outOfBounds -> 0);
+    rd = max(0, r_delay[nd.right] else #outOfBounds -> 0);
+    (nodes, set_bool(r_cont, idx, ok), set_int(r_delay, idx, if ok then max(ld, rd) else 0))
+  },
+  #either -> {
+    lc = r_cont[nd.left] else #outOfBounds -> false;
+    rc = r_cont[nd.right] else #outOfBounds -> false;
+    ld = max(0, r_delay[nd.left] else #outOfBounds -> 0);
+    rd = max(0, r_delay[nd.right] else #outOfBounds -> 0);
+    ok = lc || rc;
+    d = if lc && rc then min(ld, rd) else if lc then ld else if rc then rd else 0;
+    (nodes, set_bool(r_cont, idx, ok), set_int(r_delay, idx, d))
+  },
+  _ -> (nodes, set_bool(r_cont, idx, false), r_delay),
+};
+
+/// Enters node `idx` during phase 0 of `sched_step`: evaluates leaves directly or pushes child ops.
+local enter_sched_node(
+  idx: int,
+  nd: SchedNode,
+  cur_att: int[0..],
+  rest_stack: [int],
+  nodes: [SchedNode],
+  r_cont: [bool],
+  r_delay: [int],
+  att_map: [int],
+) -> ([int], [SchedNode], [bool], [int], [int]) = match nd.kind {
+  (#once | #forever | #recurs | #spaced | #exponential) -> {
+    eff = max(nd.step_count, cur_att);
+    ev = eval_leaf_node(nd, eff);
+    (
+      rest_stack,
+      set_node(nodes, idx, ev[2]),
+      set_bool(r_cont, idx, ev[0]),
+      set_int(r_delay, idx, ev[1]),
+      att_map,
+    )
+  },
+  (#jittered | #whileOutput | #whileElapsed) -> (
+    push_op(push_op(rest_stack, idx, 1), nd.left, 0),
+    nodes,
+    r_cont,
+    r_delay,
+    set_int(att_map, nd.left, cur_att),
+  ),
+  #andThen -> if nd.phase == 1 {
+    ra = sat_sub(cur_att, nd.base_attempt);
+    (
+      push_op(push_op(rest_stack, idx, 1), nd.right, 0),
+      nodes,
+      r_cont,
+      r_delay,
+      set_int(att_map, nd.right, ra),
+    )
+  } else {
+    (
+      push_op(push_op(rest_stack, idx, 2), nd.left, 0),
+      nodes,
+      r_cont,
+      r_delay,
+      set_int(att_map, nd.left, cur_att),
+    )
+  },
+  #both -> (
+    push_op(push_op(rest_stack, idx, 3), nd.left, 0),
+    nodes,
+    r_cont,
+    r_delay,
+    set_int(att_map, nd.left, cur_att),
+  ),
+  #either -> {
+    a1 = set_int(att_map, nd.left, cur_att);
+    (
+      push_op(push_op(push_op(rest_stack, idx, 1), nd.right, 0), nd.left, 0),
+      nodes,
+      r_cont,
+      r_delay,
+      set_int(a1, nd.right, cur_att),
+    )
+  },
+};
+
+/// Advances `sched` by one recurrence step at `(attempt, elapsed_ms)` using an explicit iterative stack.
+///
+/// Returns `#continue(delay_ms:, next:)` with updated per-node state (counters, `andThen` phase, and
+/// `SplitMix64` jitter state), or `#stop` once the schedule terminates.
+sched_step(sched: Schedule, attempt: int[0..], elapsed_ms: int[0..]) -> SchedStep = if sched.nodes.len == 0
+  || sched.root >= sched.nodes.len { #stop } else {
+  n = sched.nodes.len;
+  st = loop {
+    initial .nodes = sched.nodes;
+    initial .r_cont = fill_bools(n, false);
+    initial .r_delay = fill_ints(n, 0);
+    // Per-node effective attempt passed downward (`andThen` shifts the right subtree's base).
+    initial att_map = fill_ints(n, attempt);
+    initial stack: [int] = push_op([], sched.root, 0);
+    while stack.len > 0;
+    popped = match stack.pop() { #empty -> ([], 0), p -> p };
+    top = popped[1];
+    idx = top div 4;
+    op = top mod 4;
+    nd = nodes[idx] else #outOfBounds -> fallback_node();
+    cur_att = max(0, att_map[idx] else #outOfBounds -> attempt);
+    if op == 0 {
+      res = enter_sched_node(idx, nd, cur_att, popped[0], nodes, r_cont, r_delay, att_map);
+      stack' = res[0];
+      nodes' = res[1];
+      r_cont' = res[2];
+      r_delay' = res[3];
+      att_map' = res[4];
+    } else if op == 2 {
+      // Phase 2 (`#andThen` left completed): keep left if continuing, else flip to right phase.
+      lc = r_cont[nd.left] else #outOfBounds -> false;
+      if lc {
+        r_cont' = set_bool(r_cont, idx, true);
+        r_delay' = set_int(r_delay, idx, r_delay[nd.left] else #outOfBounds -> 0);
+        stack' = popped[0];
+      } else {
+        nodes' = set_node(nodes, idx, nd with { phase = 1, base_attempt = cur_att });
+        stack' = push_op(push_op(popped[0], idx, 1), nd.right, 0);
+        att_map' = set_int(att_map, nd.right, 0);
+      };
+    } else if op == 3 {
+      // Phase 3 (`#both` left completed): short-circuit `#stop`, else step right child.
+      lc = r_cont[nd.left] else #outOfBounds -> false;
+      if !lc {
+        r_cont' = set_bool(r_cont, idx, false);
+        r_delay' = set_int(r_delay, idx, 0);
+        stack' = popped[0];
+      } else {
+        stack' = push_op(push_op(popped[0], idx, 1), nd.right, 0);
+        att_map' = set_int(att_map, nd.right, cur_att);
+      };
+    } else {
+      comb = combine_sched_node(idx, nd, elapsed_ms, nodes, r_cont, r_delay);
+      stack' = popped[0];
+      nodes' = comb[0];
+      r_cont' = comb[1];
+      r_delay' = comb[2];
+    };
+  };
+  root_ok = st.r_cont[sched.root] else #outOfBounds -> false;
+  if !root_ok { #stop } else {
+    root_d = max(0, st.r_delay[sched.root] else #outOfBounds -> 0);
+    #continue(delay_ms: root_d, next: Schedule(nodes: st.nodes, root: sched.root))
+  }
+};
+
+/// Advances `sched` and filters the emitted delay through arbitrary predicate `pred(delay_ms)`.
+///
+/// Stops immediately if `sched` stops or if `pred(delay_ms)` returns `false`.
+sched_step_while(
+  sched: Schedule,
+  attempt: int[0..],
+  elapsed_ms: int[0..],
+  pred: int[0..] -> bool,
+) -> SchedStep = match sched_step(sched, attempt, elapsed_ms) {
+  #stop -> #stop,
+  #continue(delay_ms, next) -> if pred(delay_ms) { #continue(delay_ms:, next:) } else { #stop },
+};
+
+/// Collects up to `max_steps` consecutive scheduled delays in milliseconds (useful for dry-runs/tests).
+sched_collect_delays(sched: Schedule, max_steps: int[0..]) -> [int] = loop i {
+  initial cur = sched;
+  initial elapsed: int[0..] = 0;
+  initial .out: [int] = [];
+  while i < max_steps;
+  match sched_step(cur, i, elapsed) {
+    #stop -> {
+      break;
+    },
+    #continue(delay_ms, next) -> {
+      out' = out.push(delay_ms);
+      elapsed' = elapsed + delay_ms;
+      cur' = next;
+    },
+  };
+}.out;

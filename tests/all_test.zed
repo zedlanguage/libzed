@@ -24,6 +24,22 @@ import src.math.num.{broadcast_shapes, rat_add, rat_from_int, rat_new, shape_new
 
 import src.sys.cli.{CommandSpec, FlagSpec, cli_has_flag, parse_cli};
 
+import src.sys.eop.{
+  rate_limiter_new,
+  rate_limiter_try_acquire,
+  sched_both,
+  sched_collect_delays,
+  sched_exponential,
+  sched_recurs,
+  test_clock_adjust,
+  test_clock_new,
+  test_clock_schedule_after,
+  wire_add_layer,
+  wire_graph_new,
+  wire_layer,
+  wire_resolve,
+};
+
 import src.sys.fs.{fs_cap_new, stage_commit, stage_new, stage_write, vfs_new, vfs_read};
 
 import src.sys.parallel.{reduce_tree_add, schedule_dag_waves};
@@ -166,11 +182,28 @@ local check_sys_io_and_log() -> bool {
         #mustAllocate,
       ),
     );
+  // EOP workflows smoke check (`Schedule`, `RateLimiter`, `WireGraph`, `TestClock`).
+  eop_delays = sched_collect_delays(sched_both(sched_exponential(10, 2, 50), sched_recurs(3)), 5);
+  (_, eop_rl_dec) = rate_limiter_try_acquire(rate_limiter_new(2, 10, 0), 0, 1);
+  eop_wg = wire_add_layer(
+    wire_add_layer(wire_graph_new(), wire_layer("app", "App", ["Cfg"])),
+    wire_layer("cfg", "Cfg", []),
+  );
+  eop_wire_ok = match wire_resolve(eop_wg) {
+    #missingProvider(_) -> false,
+    #ambiguousProvider(_) -> false,
+    #cyclicDependency(_) -> false,
+    p -> p.order.len == 2,
+  };
+  (eop_c1, _) = test_clock_schedule_after(test_clock_new(0), 500, 1);
+  (_, eop_fired) = test_clock_adjust(eop_c1, 500);
+  eop_ok = eop_delays.len == 3 && eop_rl_dec is #allowed && eop_wire_ok && eop_fired.len == 1;
   fs_ok
     && (env_lookup(env, "PATH") else #notFound -> "") == "/nonexistent"
     && exit_ok() == 0
     && log_sink_len(sink) == 1
     && pmu_ok
+    && eop_ok
 }
 
 /// End-to-end integration test verifying all 14 core `libzed` bootstrap modules together.
