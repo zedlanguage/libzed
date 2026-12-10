@@ -1,0 +1,181 @@
+// 60-bit word-packed bitset kernels (`libzed::core::ds::bitset`, `PortCaps = []`).
+//
+// Stores 60 bits per integer word so every single-bit mask (`1 << 0..=59`) and the full-word
+// mask (`2^60 - 1`) fit strictly inside an unboxed signed 64-bit integer with zero BigInt
+// allocation. All `.set` mutations use an empty-array unreachable arm (`-> []`) after bounds
+// validation so Perceus keeps `RC = 1` and updates the word array in-place in `O(1)`.
+
+/// Full 60-bit mask (`2^60 - 1`) covering bit positions `0..=59` within one word.
+bs_word_mask() -> int = 1152921504606846975;
+
+/// Computes the single-bit mask `1 << (offset mod 60)` for a non-negative bit `offset`.
+bs_word_bit(offset: int[0..]) -> int {
+  // Remainder `s` lies strictly in `0..=59`, keeping `shl(1, s)` unboxed.
+  s = offset mod 60;
+  shl(1, s)
+}
+
+/// Counts the number of set bits in the low 60 bits of word `w` via Brian Kernighan's loop.
+///
+/// Each iteration clears the lowest set bit (`x & (x - 1)`), executing in `O(popcount(w))` steps
+/// with at most 60 iterations.
+bs_word_popcount(w: int) -> int[0..=60] = min(
+  max(
+    loop {
+      // Mask `w` to 60 bits first so negative inputs cannot loop indefinitely.
+      initial x = bitAnd(w, bs_word_mask());
+      initial .acc = 0;
+      while x > 0;
+      // Clearing the lowest 1-bit strictly reduces `x` toward zero.
+      x' = bitAnd(x, x - 1);
+      acc' = acc + 1;
+    }.acc,
+    0,
+  ),
+  60,
+);
+
+/// Extends `words` with zero words until `words.len >= need_words`.
+///
+/// Returns `words` untouched when its length already meets or exceeds `need_words`.
+bs_grow_words(words: [int], need_words: int[0..]) -> [int] = if words.len >= need_words { words } else {
+  loop {
+    // Append zeroed 60-bit words until the requested word index is addressable.
+    initial .ws = words;
+    while ws.len < need_words;
+    ws' = ws.push(0);
+  }.ws
+};
+
+/// Sets bit `idx` inside `words`, growing the backing array if `idx div 60 >= words.len`.
+///
+/// Negative indices are ignored and return `words` unchanged.
+bs_words_set(words: [int], idx: int) -> [int] = if idx < 0 { words } else {
+  // Locate target 60-bit word and grow backing storage before reading/mutating.
+  wi = idx div 60;
+  grown = bs_grow_words(words, wi + 1);
+  cur = grown[wi] else #outOfBounds -> 0;
+  next_w = bitOr(cur, bs_word_bit(idx));
+  // `wi < grown.len` holds by construction; `-> []` preserves unique `RC = 1` reuse.
+  grown.set(wi, next_w) else #outOfBounds -> []
+};
+
+/// Clears bit `idx` inside `words` without shrinking the backing array.
+///
+/// Out-of-range or negative indices return `words` unchanged in `O(1)` time.
+bs_words_clear(words: [int], idx: int) -> [int] = if idx < 0 { words } else {
+  wi = idx div 60;
+  if wi >= words.len { words } else {
+    // Compute 60-bit bitwise complement of the target bit mask via XOR with `2^60 - 1`.
+    cur = words[wi] else #outOfBounds -> 0;
+    mask = bitXor(bs_word_mask(), bs_word_bit(idx));
+    next_w = bitAnd(cur, mask);
+    // `0 <= wi < words.len` was checked above; `-> []` avoids `RC = 2` cloning.
+    words.set(wi, next_w) else #outOfBounds -> []
+  }
+};
+
+/// Tests whether bit `idx` is set in `words` in strictly `O(1)` time and zero heap allocations.
+bs_words_test(words: [int], idx: int) -> bool = if idx < 0 { false } else {
+  wi = idx div 60;
+  if wi >= words.len { false } else {
+    // Read the containing word directly and mask out bit `idx mod 60`.
+    cur = words[wi] else #outOfBounds -> 0;
+    bitAnd(cur, bs_word_bit(idx)) != 0
+  }
+};
+
+/// Returns the total population count across all 60-bit words in `words` (`O(W + popcount)`).
+bs_words_count(words: [int]) -> int[0..] = max(
+  0,
+  loop {
+    // Accumulate Kernighan popcounts across each 60-bit word.
+    initial i = 0;
+    initial .acc = 0;
+    while i < words.len;
+    w = words[i] else #outOfBounds -> 0;
+    acc' = acc + bs_word_popcount(w);
+    i' = i + 1;
+  }.acc,
+);
+
+/// Returns `true` iff every word in `words` is zero (`O(W)` early-exit scan).
+bs_words_is_empty(words: [int]) -> bool = loop {
+  // Stop on the first non-zero word so populated bitsets exit quickly.
+  initial i = 0;
+  initial .empty = true;
+  while i < words.len && empty;
+  w = words[i] else #outOfBounds -> 0;
+  empty' = w == 0;
+  i' = i + 1;
+}.empty;
+
+/// Computes the bitwise union (`a | b`) over word arrays of possibly different lengths (`O(max W)`).
+bs_words_union(a: [int], b: [int]) -> [int] {
+  // Words beyond the shorter array implicitly contribute `0`.
+  nw = max(a.len, b.len);
+  loop {
+    initial i = 0;
+    initial .out = [];
+    while i < nw;
+    wa = a[i] else #outOfBounds -> 0;
+    wb = b[i] else #outOfBounds -> 0;
+    out' = out.push(bitOr(wa, wb));
+    i' = i + 1;
+  }.out
+}
+
+/// Computes the bitwise intersection (`a & b`) truncated to `min(a.len, b.len)` words (`O(min W)`).
+bs_words_inter(a: [int], b: [int]) -> [int] {
+  // Bits beyond the shorter word array are always zero in the intersection.
+  nw = min(a.len, b.len);
+  loop {
+    initial i = 0;
+    initial .out = [];
+    while i < nw;
+    wa = a[i] else #outOfBounds -> 0;
+    wb = b[i] else #outOfBounds -> 0;
+    out' = out.push(bitAnd(wa, wb));
+    i' = i + 1;
+  }.out
+}
+
+/// Computes the bitwise set difference (`a & ~b`) across all words of `a` (`O(a.len)`).
+bs_words_diff(a: [int], b: [int]) -> [int] {
+  nw = a.len;
+  mask = bs_word_mask();
+  loop {
+    initial i = 0;
+    initial .out = [];
+    while i < nw;
+    wa = a[i] else #outOfBounds -> 0;
+    wb = b[i] else #outOfBounds -> 0;
+    // XOR with the 60-bit full mask inverts `wb` cleanly inside unboxed `0..=2^60-1`.
+    out' = out.push(bitAnd(wa, bitXor(mask, wb)));
+    i' = i + 1;
+  }.out
+}
+
+/// Collects every set bit position in `words` in deterministic ascending order (`O(W + bits)`).
+bs_words_ones(words: [int]) -> [int] = loop {
+  initial wi = 0;
+  initial .out = [];
+  while wi < words.len;
+  w = words[wi] else #outOfBounds -> 0;
+  // Skip zero words in `O(1)` before scanning individual bit lanes `0..=59`.
+  next_out = if w == 0 { out } else {
+    base = wi * 60;
+    loop {
+      // Shift `x` right one bit per step; exit early once all remaining upper bits are zero.
+      initial b = 0;
+      initial x = w;
+      initial .acc = out;
+      while x > 0 && b < 60;
+      acc' = if bitAnd(x, 1) != 0 { acc.push(base + b) } else { acc };
+      x' = shr(x, 1);
+      b' = b + 1;
+    }.acc
+  };
+  out' = next_out;
+  wi' = wi + 1;
+}.out;

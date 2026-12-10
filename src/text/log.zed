@@ -1,180 +1,311 @@
-// Capability-safe structured logging with explicit logical clock, monotonic sequence IDs,
-// `O(1)` level filtering, and plain / JSON formatters (`libzed::text::log`, `PortCaps = [stdio, clock]`).
-// Manifest grant: `src.text.log: stdio, clock`. Zero global logger state.
+// Capability-safe structured logging with explicit logical clock, monotonic sequence IDs, `O(1)` level
+// filtering, plain / JSON formatters, and capability-checked OS clock, log, and stdio ports
+// (`libzed::text::log`, `PortCaps = [stdio, clock, log]`).
+//
+// Manifest grant: `src.text.log: stdio, clock, log`. Zero global logger state: pure replayable code threads
+// an immutable `LogSink`, while live OS entrypoints separate clock stamping (`clock`), structured sink writes
+// (`log`), and explicit passed-in `MainArgs` stdio pushes (`stdio`).
 
 import src.codec.base.{
-    JsonWriter,
-    json_begin_obj,
-    json_end_obj,
-    json_field_int,
-    json_field_key,
-    json_field_str,
-    json_finish,
-    json_new,
+  JsonWriter,
+  json_begin_obj,
+  json_end_obj,
+  json_field_int,
+  json_field_key,
+  json_field_str,
+  json_finish,
+  json_new,
 };
+
 import src.text.text.{int_to_dec, join_str};
 
 // --- Log Levels & O(1) Threshold Filtering ---
 
+/// Ordered severity levels for structured log records (`#off` suppresses all output).
 type LogLevel = #trace | #debug | #info | #warn | #error | #off;
 
-log_level_rank(lv: LogLevel) -> int = match lv {
-    #trace -> 0,
-    #debug -> 1,
-    #info -> 2,
-    #warn -> 3,
-    #error -> 4,
-    #off -> 5,
+/// Maps each `LogLevel` to its numeric rank (`0=trace .. 4=error, 5=off`).
+log_level_rank(lv: LogLevel) -> int[0..=5] = match lv {
+  #trace -> 0,
+  #debug -> 1,
+  #info -> 2,
+  #warn -> 3,
+  #error -> 4,
+  #off -> 5,
 };
 
+/// Maps each `LogLevel` to its canonical uppercase display label.
 log_level_name(lv: LogLevel) -> Utf8String = match lv {
-    #trace -> "TRACE",
-    #debug -> "DEBUG",
-    #info -> "INFO",
-    #warn -> "WARN",
-    #error -> "ERROR",
-    #off -> "OFF",
+  #trace -> "TRACE",
+  #debug -> "DEBUG",
+  #info -> "INFO",
+  #warn -> "WARN",
+  #error -> "ERROR",
+  #off -> "OFF",
 };
 
-log_enabled(min_level: LogLevel, msg_level: LogLevel) -> bool = {
-    local mr = log_level_rank(min_level);
-    local lr = log_level_rank(msg_level);
-    mr < 5 && lr < 5 && lr >= mr
-};
+/// Constant-time `O(1)` level filter: returns `true` iff neither `min_level` nor `msg_level` is `#off` and
+/// `msg_level` is at least as severe as `min_level`.
+log_enabled(min_level: LogLevel, msg_level: LogLevel) -> bool {
+  mr = log_level_rank(min_level);
+  lr = log_level_rank(msg_level);
+  mr < 5 && lr < 5 && lr >= mr
+} test { (#info, #debug) -> false, (#info, #warn) -> true, (#off, #error) -> false }
 
 // --- Immutable Structured Log Record & Bounded Deterministic Sink ---
 
-struct LogField {
-    key: Utf8String,
-    val: Utf8String,
-}
+/// Key/value metadata pair attached to a structured `LogRecord`.
+struct LogField { key: Utf8String, val: Utf8String }
 
+/// Immutable structured log entry stamped with monotonic `seq` and logical `timestamp_ns`.
 struct LogRecord {
-    seq: int,
-    timestamp_ns: int,
-    level: LogLevel,
-    target: Utf8String,
-    message: Utf8String,
-    fields: [LogField],
+  seq: int,
+  timestamp_ns: int,
+  level: LogLevel,
+  target: Utf8String,
+  message: Utf8String,
+  fields: [LogField],
 }
 
 /// Bounded deterministic log ring buffer threading an explicit logical nanosecond clock.
 struct LogSink {
-    local _tag: #logSink = #logSink,
-    min_level: LogLevel,
-    next_seq: int,
-    clock_ns: int,
-    clock_step_ns: int,
-    max_records: int,
-    records: [LogRecord],
-    dropped: int,
+  local _tag: #logSink = #logSink,
+  min_level: LogLevel,
+  next_seq: int,
+  clock_ns: int,
+  clock_step_ns: int,
+  max_records: int,
+  records: [LogRecord],
+  dropped: int,
 }
 
-log_sink_new(min_level: LogLevel, start_ns: int, step_ns: int, max_records: int) -> LogSink =
-    LogSink(
-        min_level: min_level,
-        next_seq: 0,
-        clock_ns: if start_ns < 0 { 0 } else { start_ns },
-        clock_step_ns: if step_ns < 0 { 0 } else { step_ns },
-        max_records: if max_records < 0 { 0 } else { max_records },
-        records: [],
-        dropped: 0,
-    );
+/// Creates a new deterministic `LogSink`, clamping negative timestamps, clock steps, and capacity bounds
+/// safely to `0`.
+log_sink_new(min_level: LogLevel, start_ns: int, step_ns: int, max_records: int) -> LogSink = LogSink(
+  min_level:,
+  next_seq: 0,
+  clock_ns: max(0, start_ns),
+  clock_step_ns: max(0, step_ns),
+  max_records: max(0, max_records),
+  records: [],
+  dropped: 0,
+);
 
+/// Returns the number of records currently retained in `s`'s bounded ring buffer.
 log_sink_len(s: LogSink) -> int = s.records.len;
+
+/// Returns the cumulative count of emitted records dropped due to `max_records` capacity.
 log_sink_dropped(s: LogSink) -> int = s.dropped;
 
-/// Emits a structured record into `sink` (advancing `next_seq`/`clock_ns`, dropping oldest at
-/// `max_records`) or returns `sink` untouched in `O(1)` when `level` is below `min_level`.
+/// Emits a structured record into `sink` (advancing `next_seq`/`clock_ns` and evicting the oldest entry once
+/// `max_records` is reached), or returns `sink` untouched in `O(1)` when `level` is suppressed by
+/// `sink.min_level`.
 log_emit(
-    sink: LogSink,
-    level: LogLevel,
-    target: Utf8String,
-    message: Utf8String,
-    fields: [LogField],
-) -> LogSink =
-    if !log_enabled(sink.min_level, level) {
-        sink
-    } else if sink.max_records == 0 {
-        sink with {
-            next_seq = sink.next_seq + 1,
-            clock_ns = sink.clock_ns + sink.clock_step_ns,
-            dropped = sink.dropped + 1,
-        }
-    } else {
-        local rec = LogRecord(
-            seq: sink.next_seq,
-            timestamp_ns: sink.clock_ns,
-            level: level,
-            target: target,
-            message: message,
-            fields: fields,
-        );
-        local at_cap = sink.records.len >= sink.max_records;
-        local next_recs = if at_cap {
-            sink.records.slice(1, sink.records.len).push(rec)
-        } else {
-            sink.records.push(rec)
-        };
-        sink with {
-            next_seq = sink.next_seq + 1,
-            clock_ns = sink.clock_ns + sink.clock_step_ns,
-            records = next_recs,
-            dropped = if at_cap { sink.dropped + 1 } else { sink.dropped },
-        }
-    };
+  sink: LogSink,
+  level: LogLevel,
+  target: Utf8String,
+  message: Utf8String,
+  fields: [LogField],
+) -> LogSink = if !log_enabled(sink.min_level, level) {
+  // Suppressed level: zero allocations and clock/sequence stay unchanged.
+  sink
+} else if sink.max_records == 0 {
+  // Zero-capacity sink still advances sequence/clock and accounts for the drop.
+  sink with {
+    next_seq = sink.next_seq + 1,
+    clock_ns = sink.clock_ns + sink.clock_step_ns,
+    dropped = sink.dropped + 1,
+  }
+} else {
+  rec = LogRecord(seq: sink.next_seq, timestamp_ns: sink.clock_ns, level:, target:, message:, fields:);
+  // Evict the oldest entry from the front when the bounded ring is full.
+  at_cap = sink.records.len >= sink.max_records;
+  next_recs = if at_cap { sink.records.slice(1, sink.records.len).push(rec) } else { sink.records.push(rec) };
+  sink with {
+    next_seq = sink.next_seq + 1,
+    clock_ns = sink.clock_ns + sink.clock_step_ns,
+    records = next_recs,
+    dropped = if at_cap { sink.dropped + 1 } else { sink.dropped },
+  }
+};
 
 // --- Deterministic Plain & JSON Record Formatters ---
 
-format_log_plain(rec: LogRecord) -> Utf8String = {
-    local head = "["
-        ++ int_to_dec(rec.timestamp_ns)
-        ++ "ns #"
-        ++ int_to_dec(rec.seq)
-        ++ " "
-        ++ log_level_name(rec.level)
-        ++ " "
-        ++ rec.target
-        ++ "] "
-        ++ rec.message;
-    if rec.fields.len == 0 {
-        head
-    } else {
-        local kv = loop {
-            initial i = 0;
-            initial out = [];
-            while i < rec.fields.len;
-            local f = rec.fields[i] else #outOfBounds -> LogField(key: "", val: "");
-            out' = out.push(f.key ++ "=" ++ f.val);
-            i' = i + 1;
-        }.out;
-        head ++ " {" ++ join_str(kv, ", ") ++ "}"
-    }
+/// Renders `rec` as a deterministic single-line human-readable log entry:
+/// `[<ts>ns #<seq> <LEVEL> <target>] <message> {k1=v1, ...}`.
+format_log_plain(rec: LogRecord) -> Utf8String {
+  head = "["
+    ++ int_to_dec(rec.timestamp_ns)
+    ++ "ns #"
+    ++ int_to_dec(rec.seq)
+    ++ " "
+    ++ log_level_name(rec.level)
+    ++ " "
+    ++ rec.target
+    ++ "] "
+    ++ rec.message;
+  if rec.fields.len == 0 { head } else {
+    // Format every `key=val` pair into an array, then combine via balanced `join_str`.
+    kv = loop {
+      initial i = 0;
+      initial .out: [Utf8String] = [];
+      while i < rec.fields.len;
+      f = rec.fields[i] else #outOfBounds -> LogField(key: "", val: "");
+      out' = out.push(f.key ++ "=" ++ f.val);
+      i' = i + 1;
+    }.out;
+    head ++ " {" ++ join_str(kv, ", ") ++ "}"
+  }
+}
+
+/// Renders `rec` as a deterministic JSON object with nested `"fields"` object.
+format_log_json(rec: LogRecord) -> Utf8String {
+  w1 = json_begin_obj(json_new());
+  w2 = json_field_int(w1, "seq", rec.seq);
+  w3 = json_field_int(w2, "ts_ns", rec.timestamp_ns);
+  w4 = json_field_str(w3, "level", log_level_name(rec.level));
+  w5 = json_field_str(w4, "target", rec.target);
+  w6 = json_field_str(w5, "msg", rec.message);
+  w7 = json_begin_obj(json_field_key(w6, "fields"));
+  // Append every structured key/value pair inside the nested `"fields"` JSON object.
+  w8 = loop {
+    initial i = 0;
+    initial .cur = w7;
+    while i < rec.fields.len;
+    f = rec.fields[i] else #outOfBounds -> LogField(key: "", val: "");
+    cur' = json_field_str(cur, f.key, f.val);
+    i' = i + 1;
+  }.cur;
+  json_finish(json_end_obj(json_end_obj(w8)))
+}
+
+// --- Capability-Checked OS Clock, Log Sink, & Stdio Port Entrypoints ---
+
+/// Failure atoms returned by OS clock queries (`clockNow`, `now`, `wallTime`).
+type OsClockError = #permissionDenied | #intOverflow | #ioError | #timeout;
+
+/// Failure atoms returned by OS structured log port writes (`logWrite`).
+type OsLogError = #permissionDenied | #ioError | #timeout;
+
+/// Paired wall-clock and monotonic nanosecond timestamps from the OS clock port.
+struct OsClockSample { wall_ns: int, monotonic_ns: int }
+
+/// Reads atomic `(wall_ns, monotonic_ns)` from the OS clock port (`clockNow`).
+os_clock_now() -> OsClockSample | OsClockError = match clockNow() {
+  #permissionDenied -> #permissionDenied,
+  #intOverflow -> #intOverflow,
+  #ioError -> #ioError,
+  #timeout -> #timeout,
+  (wall_ns, monotonic_ns) -> OsClockSample(wall_ns:, monotonic_ns:),
 };
 
-format_log_json(rec: LogRecord) -> Utf8String = {
-    local w1 = json_begin_obj(json_new());
-    local w2 = json_field_int(w1, "seq", rec.seq);
-    local w3 = json_field_int(w2, "ts_ns", rec.timestamp_ns);
-    local w4 = json_field_str(w3, "level", log_level_name(rec.level));
-    local w5 = json_field_str(w4, "target", rec.target);
-    local w6 = json_field_str(w5, "msg", rec.message);
-    local w7 = json_begin_obj(json_field_key(w6, "fields"));
-    local w8 = loop {
-        initial i = 0;
-        initial cur = w7;
-        while i < rec.fields.len;
-        local f = rec.fields[i] else #outOfBounds -> LogField(key: "", val: "");
-        cur' = json_field_str(cur, f.key, f.val);
-        i' = i + 1;
-    }.cur;
-    json_finish(json_end_obj(json_end_obj(w8)))
+/// Reads monotonic nanoseconds from the OS clock port (`now`).
+os_clock_monotonic_ns() -> int | OsClockError = now();
+
+/// Reads Unix-epoch wall-clock nanoseconds from the OS clock port (`wallTime`).
+os_clock_wall_ns() -> int | OsClockError = wallTime();
+
+/// Reads both `wallTime()` and `now()` linearly on the `clock` port in one session.
+os_clock_read_both() -> OsClockSample | OsClockError {
+  w = wallTime() else #permissionDenied -> -1 else #intOverflow -> -2 else #ioError -> -3 else #timeout -> -4;
+  m = now() else #permissionDenied -> -1 else #intOverflow -> -2 else #ioError -> -3 else #timeout -> -4;
+  if w == -1 || m == -1 { #permissionDenied } else if w == -2 || m == -2 { #intOverflow } else if w == -3
+    || m == -3 { #ioError } else if w == -4 || m == -4 { #timeout } else {
+    OsClockSample(wall_ns: w, monotonic_ns: m)
+  }
+}
+
+/// Stamps a structured `LogRecord` with the live OS wall clock (`wallTime`) and updates `sink`'s bounded ring
+/// buffer, returning `#suppressed` in `O(1)` without querying the clock when `level` is below
+/// `sink.min_level`.
+os_log_stamp_record(
+  sink: LogSink,
+  level: LogLevel,
+  target: Utf8String,
+  message: Utf8String,
+  fields: [LogField],
+) -> (LogSink, LogRecord) | #suppressed | OsClockError = if !log_enabled(sink.min_level, level) {
+  #suppressed
+} else {
+  match wallTime() {
+    #permissionDenied -> #permissionDenied,
+    #intOverflow -> #intOverflow,
+    #ioError -> #ioError,
+    #timeout -> #timeout,
+    ts_ns -> {
+      rec = LogRecord(seq: sink.next_seq, timestamp_ns: ts_ns, level:, target:, message:, fields:);
+      at_cap = sink.max_records > 0 && sink.records.len >= sink.max_records;
+      next_recs = if sink.max_records == 0 { sink.records } else if at_cap {
+        sink.records.slice(1, sink.records.len).push(rec)
+      } else { sink.records.push(rec) };
+      next_dropped = if sink.max_records == 0 || at_cap { sink.dropped + 1 } else { sink.dropped };
+      next_sink = sink with {
+        next_seq = sink.next_seq + 1,
+        clock_ns = ts_ns,
+        records = next_recs,
+        dropped = next_dropped,
+      };
+      (next_sink, rec)
+    },
+  }
 };
 
-// Level-threshold filtering smoke table.
-local _log_enabled_smoke(min_lv: LogLevel, msg_lv: LogLevel) -> bool = log_enabled(min_lv, msg_lv)
-test {
-    (#info, #debug) -> false,
-    (#info, #warn) -> true,
-    (#off, #error) -> false,
+/// Writes one pre-formatted line to the OS structured log port (`logWrite`).
+os_log_write_line(line: Utf8String) -> #ok | OsLogError = logWrite(line);
+
+/// Formats `rec` in plain single-line form and emits it to the OS log port (`logWrite`).
+os_log_write_plain(rec: LogRecord) -> #ok | OsLogError = logWrite(format_log_plain(rec));
+
+/// Formats `rec` as deterministic RFC 8259 JSON and emits it to the OS log port (`logWrite`).
+os_log_write_json(rec: LogRecord) -> #ok | OsLogError = logWrite(format_log_json(rec));
+
+/// Formats a batch of `LogRecord`s in `O(N)` via balanced `join_str` and emits them in one `logWrite` call
+/// (returns `#ok` without touching the OS log port if `recs` is empty).
+os_log_write_batch(recs: [LogRecord], as_json: bool) -> #ok | OsLogError = if recs.len == 0 { #ok } else {
+  lines = loop i {
+    initial .out: [Utf8String] = [];
+    while i < recs.len;
+    r = recs[i]
+      else #outOfBounds -> LogRecord(
+        seq: 0,
+        timestamp_ns: 0,
+        level: #off,
+        target: "",
+        message: "",
+        fields: [],
+      );
+    line = if as_json { format_log_json(r) } else { format_log_plain(r) };
+    out' = out.push(line);
+  }.out;
+  logWrite(join_str(lines, "\n"))
+};
+
+/// Pushes one pre-formatted `line` followed by `"\n"` to the explicitly passed `m.stdout` capability.
+os_log_stdout_line(m: MainArgs, line: Utf8String) {
+  m.stdout <- line ++ "\n";
+}
+
+/// Pushes one pre-formatted `line` followed by `"\n"` to the explicitly passed `m.stderr` capability.
+os_log_stderr_line(m: MainArgs, line: Utf8String) {
+  m.stderr <- line ++ "\n";
+}
+
+/// Pushes plain-formatted `rec` followed by `"\n"` to the explicitly passed `m.stdout` capability.
+os_log_stdout_plain(m: MainArgs, rec: LogRecord) {
+  m.stdout <- format_log_plain(rec) ++ "\n";
+}
+
+/// Pushes JSON-formatted `rec` followed by `"\n"` to the explicitly passed `m.stdout` capability.
+os_log_stdout_json(m: MainArgs, rec: LogRecord) {
+  m.stdout <- format_log_json(rec) ++ "\n";
+}
+
+/// Pushes plain-formatted `rec` followed by `"\n"` to the explicitly passed `m.stderr` capability.
+os_log_stderr_plain(m: MainArgs, rec: LogRecord) {
+  m.stderr <- format_log_plain(rec) ++ "\n";
+}
+
+/// Pushes JSON-formatted `rec` followed by `"\n"` to the explicitly passed `m.stderr` capability.
+os_log_stderr_json(m: MainArgs, rec: LogRecord) {
+  m.stderr <- format_log_json(rec) ++ "\n";
 }

@@ -1,0 +1,302 @@
+// bzip2 block metadata & Huffman table decoders (`libzed::codec::bzip2_dec::tables`).
+//
+// Parses the 16x16 active-symbol bitmap (`seq`), Perceus-safe `RC = 1` MTF list manipulation,
+// unary-coded MTF group selectors, and delta-coded canonical Huffman tables (`2..=6` groups).
+// Pure (`PortCaps = []`), zero I/O, zero cycle with `src.codec.bzip2_dec`.
+
+import src.codec.bzip2_dec.bits.{bz_br_bits_raw, bz_build_huff_raw};
+
+import src.codec.crc.{codec_empty, codec_set_i};
+
+/// Appends active byte indices from one 16-bit sub-group bitmap `gm` (`group_idx * 16 + j`).
+///
+/// Scans bits from MSB (`j = 0`) to LSB (`j = 15`), pushing each present byte value in ascending
+/// order so the resulting active alphabet `seq` is strictly sorted.
+local bz_append_in_use_group(seq: [int], group_idx: int, gm: int) -> [int] = loop {
+  initial j = 0;
+  initial .acc = seq;
+  while j < 16;
+  // Bit `15 - j` is the MSB-first presence flag for byte value `group_idx * 16 + j`.
+  sj = max(0, 15 - j);
+  if bitAnd(shr(gm, sj), 1) != 0 {
+    acc' = acc.push(group_idx * 16 + j);
+  };
+  j' = j + 1;
+}.acc;
+
+/// Decodes the 16-bit super-bitmap and per-group 16-bit active-byte bitmaps (`in_use`).
+///
+/// The bzip2 byte alphabet `0..=255` is partitioned into 16 groups of 16 bytes; only non-empty
+/// groups emit a 16-bit detail mask. Rejects empty alphabets (`seq.len == 0`) with `#badBzip2`.
+bz_read_in_use_raw(data: [int], pos: int, buf: int, cnt: int) -> (int, int, int, [int])
+  | #badBzip2 = // Read the 16-bit group-presence bitmap (`mask16`) first.
+match bz_br_bits_raw(data, pos, buf, cnt, 16) {
+  #badBzip2 -> #badBzip2,
+  p16 -> {
+    mask16 = p16[3];
+    // For each set bit `i` in `mask16`, read its 16-bit byte mask and append active bytes.
+    st = loop {
+      initial i = 0;
+      initial .p = p16[0];
+      initial .b = p16[1];
+      initial .c = p16[2];
+      initial .seq = codec_empty();
+      initial .err = false;
+      while i < 16 && !err;
+      sh = max(0, 15 - i);
+      if bitAnd(shr(mask16, sh), 1) != 0 {
+        match bz_br_bits_raw(data, p, b, c, 16) {
+          #badBzip2 -> {
+            err' = true;
+          },
+          gp -> {
+            seq' = bz_append_in_use_group(seq, i, gp[3]);
+            p' = gp[0];
+            b' = gp[1];
+            c' = gp[2];
+          },
+        }
+      };
+      i' = i + 1;
+    };
+    // A valid bzip2 block must declare at least one active byte symbol.
+    if st.err || st.seq.len == 0 { #badBzip2 } else { (st.p, st.b, st.c, st.seq) }
+  },
+};
+
+/// Moves the element at `idx` to index `0`, shifting elements `0..<idx` right by one slot.
+///
+/// Guards bounds up front and uses an empty-array unreachable arm (`-> []`) on the final `.set`
+/// so Perceus preserves `RC = 1` in-place mutation without cloning `arr`.
+bz_mtf_move_front(arr: [int], idx: int[0..]) -> [int] = if idx <= 0 || idx >= arr.len {
+  // Index 0 is already at the front; out-of-range indices leave `arr` untouched.
+  arr
+} else {
+  val = arr[idx] else #outOfBounds -> 0;
+  // Shift elements `0..idx-1` right by one position from back to front in-place.
+  shifted = loop {
+    initial k = idx;
+    initial .a = arr;
+    while k > 0;
+    a' = codec_set_i(a, k, a[k - 1] else #outOfBounds -> 0);
+    k' = k - 1;
+  }.a;
+  // Index `0` is strictly in bounds (`arr.len > idx > 0`); `-> []` avoids retaining `arr`.
+  shifted.set(0, val) else #outOfBounds -> []
+};
+
+/// Reads one unary-coded MTF index (`1` repeated `j` times followed by `0`) bounded by `n_groups`.
+///
+/// Rejects unary runs reaching or exceeding `n_groups` and truncated streams with `#badBzip2`.
+local bz_read_unary_selector(data: [int], pos: int, buf: int, cnt: int, n_groups: int) -> (int, int, int, int)
+  | #badBzip2 {
+  // Count leading `1` bits until the terminating `0` bit or `n_groups` overflow.
+  st = loop {
+    initial .p = pos;
+    initial .b = buf;
+    initial .c = cnt;
+    initial .j = 0;
+    initial done = false;
+    initial .bad = false;
+    while !done && !bad;
+    match bz_br_bits_raw(data, p, b, c, 1) {
+      #badBzip2 -> {
+        bad' = true;
+      },
+      bit -> {
+        p' = bit[0];
+        b' = bit[1];
+        c' = bit[2];
+        if bit[3] == 1 {
+          // Increment selector depth; reject immediately if it reaches `n_groups`.
+          j' = j + 1;
+          bad' = j + 1 >= n_groups;
+        } else {
+          // Zero bit terminates the unary codeword cleanly.
+          done' = true;
+        }
+      },
+    }
+  };
+  if st.bad { #badBzip2 } else { (st.p, st.b, st.c, st.j) }
+}
+
+/// Decodes `n_sel` unary+MTF Huffman table selectors (`0..<n_groups`) from the bitstream.
+///
+/// Each selector entry chooses which of the `n_groups` canonical tables decodes a 50-symbol chunk.
+bz_read_selectors_raw(data: [int], pos: int, buf: int, cnt: int, n_groups: int, n_sel: int) -> (
+  int,
+  int,
+  int,
+  [int],
+)
+  | #badBzip2 {
+  // Initialize the MTF selector permutation `[0, 1, ..., n_groups - 1]`.
+  init_mtf = loop {
+    initial i = 0;
+    initial .out = codec_empty();
+    while i < n_groups;
+    out' = out.push(i);
+    i' = i + 1;
+  }.out;
+  // Decode each unary MTF index and promote the chosen table id to the front of `mtf`.
+  st = loop {
+    initial i = 0;
+    initial .p = pos;
+    initial .b = buf;
+    initial .c = cnt;
+    initial mtf = init_mtf;
+    initial .sels = codec_empty();
+    initial .err = false;
+    while i < n_sel && !err;
+    match bz_read_unary_selector(data, p, b, c, n_groups) {
+      #badBzip2 -> {
+        err' = true;
+      },
+      u -> {
+        idx = u[3];
+        chosen = mtf[idx] else #outOfBounds -> 0;
+        mtf' = if idx >= 0 { bz_mtf_move_front(mtf, idx) } else { mtf };
+        sels' = sels.push(chosen);
+        p' = u[0];
+        b' = u[1];
+        c' = u[2];
+      },
+    };
+    i' = i + 1;
+  };
+  if st.err { #badBzip2 } else { (st.p, st.b, st.c, st.sels) }
+}
+
+/// Reads delta adjustments (`0` stop, `10` -> `+1`, `11` -> `-1`) to compute the next code length.
+///
+/// Rejects intermediate or final code lengths outside `1..=20` with `#badBzip2`.
+local bz_read_delta_len(data: [int], pos: int, buf: int, cnt: int, cur_len: int) -> (int, int, int, int)
+  | #badBzip2 {
+  // Repeat two-bit delta adjustments until a `0` stop bit commits the current length `l`.
+  st = loop {
+    initial .p = pos;
+    initial .b = buf;
+    initial .c = cnt;
+    initial .l = cur_len;
+    initial done = false;
+    initial .bad = false;
+    while !done && !bad;
+    match bz_br_bits_raw(data, p, b, c, 1) {
+      #badBzip2 -> {
+        bad' = true;
+      },
+      b1 -> if b1[3] == 0 {
+        // Leading `0` terminates delta adjustments for this symbol.
+        p' = b1[0];
+        b' = b1[1];
+        c' = b1[2];
+        done' = true;
+      } else {
+        // Leading `1`: second bit `0` increments length, `1` decrements length.
+        match bz_br_bits_raw(data, b1[0], b1[1], b1[2], 1) {
+          #badBzip2 -> {
+            bad' = true;
+          },
+          b2 -> {
+            nl = if b2[3] == 0 { l + 1 } else { l - 1 };
+            p' = b2[0];
+            b' = b2[1];
+            c' = b2[2];
+            l' = nl;
+            bad' = nl < 1 || nl > 20;
+          },
+        }
+      },
+    }
+  };
+  if st.bad { #badBzip2 } else { (st.p, st.b, st.c, st.l) }
+}
+
+/// Decodes one delta-coded Huffman table (`alpha_size` symbols) and builds its canonical decoder.
+///
+/// Reads a 5-bit starting length (`1..=20`) followed by `alpha_size` delta-encoded lengths.
+local bz_read_one_table_raw(data: [int], pos: int, buf: int, cnt: int, alpha_size: int[0..]) -> (
+  int,
+  int,
+  int,
+  [int],
+  [int],
+  int,
+)
+  | #badBzip2 = // Every bzip2 Huffman table begins with a 5-bit initial code length (`1..=20`).
+match bz_br_bits_raw(data, pos, buf, cnt, 5) {
+  #badBzip2 -> #badBzip2,
+  p0 -> if p0[3] < 1 || p0[3] > 20 { #badBzip2 } else {
+    // Collect delta-coded lengths for all `alpha_size` symbols (`RUNA, RUNB, MTF..., EOB`).
+    st = loop {
+      initial i = 0;
+      initial .p = p0[0];
+      initial .b = p0[1];
+      initial .c = p0[2];
+      initial cl = p0[3];
+      initial .lens = codec_empty();
+      initial .err = false;
+      while i < alpha_size && !err;
+      match bz_read_delta_len(data, p, b, c, cl) {
+        #badBzip2 -> {
+          err' = true;
+        },
+        d -> {
+          p' = d[0];
+          b' = d[1];
+          c' = d[2];
+          cl' = d[3];
+          lens' = lens.push(d[3]);
+        },
+      };
+      i' = i + 1;
+    };
+    if st.err { #badBzip2 } else {
+      // Construct and Kraft-validate the canonical table for this selector group.
+      match bz_build_huff_raw(st.lens) { #badBzip2 -> #badBzip2, h -> (st.p, st.b, st.c, h[0], h[1], h[2]) }
+    }
+  },
+};
+
+/// Decodes all `n_groups` (`2..=6`) canonical Huffman tables into parallel `(counts, syms, max)`.
+///
+/// Parallel arrays keep the submodule strictly cycle-free without referencing facade `BzHuff`.
+bz_read_tables_raw(data: [int], pos: int, buf: int, cnt: int, n_groups: int, alpha_size: int[0..]) -> (
+  int,
+  int,
+  int,
+  [[int]],
+  [[int]],
+  [int],
+)
+  | #badBzip2 {
+  empty_2d: [[int]] = [];
+  // Decode tables `0 ..< n_groups` sequentially from the bitstream.
+  st = loop {
+    initial g = 0;
+    initial .p = pos;
+    initial .b = buf;
+    initial .c = cnt;
+    initial .all_counts = empty_2d;
+    initial .all_syms = empty_2d;
+    initial .all_max = codec_empty();
+    initial .err = false;
+    while g < n_groups && !err;
+    match bz_read_one_table_raw(data, p, b, c, alpha_size) {
+      #badBzip2 -> {
+        err' = true;
+      },
+      res -> {
+        p' = res[0];
+        b' = res[1];
+        c' = res[2];
+        all_counts' = all_counts.push(res[3]);
+        all_syms' = all_syms.push(res[4]);
+        all_max' = all_max.push(res[5]);
+      },
+    };
+    g' = g + 1;
+  };
+  if st.err { #badBzip2 } else { (st.p, st.b, st.c, st.all_counts, st.all_syms, st.all_max) }
+}

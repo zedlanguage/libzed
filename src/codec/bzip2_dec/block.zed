@@ -1,0 +1,216 @@
+// bzip2 block framing and stream loop decoder (`libzed::codec::bzip2_dec::block`).
+//
+// Coordinates block header parsing (block CRC-32, randomized bit rejection, 24-bit `orig_ptr`,
+// active-byte bitmap, selector & Huffman table counts), per-block MSB CRC-32 verification, and
+// stream-level block (`0x314159265359`) vs EOS (`0x177245385090`) dispatch with rolling combined
+// CRC-32 checks. Pure (`PortCaps = []`), zero I/O, zero cycle with `src.codec.bzip2_dec`.
+
+import src.codec.bzip2_dec.bits.{bz_br_align_byte_pos_raw, bz_br_bits_raw, bz_br_u32_raw};
+
+import src.codec.bzip2_dec.bwt.{bz_decode_block_syms_raw, bz_inv_bwt_and_rle1};
+
+import src.codec.bzip2_dec.tables.{bz_read_in_use_raw, bz_read_selectors_raw, bz_read_tables_raw};
+
+import src.codec.crc.{codec_append, crc32_msb};
+
+/// Decodes selectors, Huffman tables, block symbols, inverse BWT/RLE1, and verifies block CRC-32.
+///
+/// Returns `(next_pos, next_buf, next_cnt, decoded_bytes, block_crc)` on success.
+local bz_decode_block_body_raw(
+  data: [int],
+  pos: int,
+  buf: int,
+  cnt: int,
+  n_groups: int,
+  n_sel: int,
+  seq: [int],
+  orig: int,
+  want_crc: int,
+  blim: int[0..],
+  max_out: int,
+) -> (int, int, int, [int], int) | #badBzip2 | #corruptChecksum | #limitExceeded {
+  // Stage 1: decode unary+MTF selectors assigning each 50-symbol chunk to a Huffman table.
+  match bz_read_selectors_raw(data, pos, buf, cnt, n_groups, n_sel) {
+    #badBzip2 -> #badBzip2,
+    psel -> {
+      // Stage 2: decode `n_groups` canonical Huffman tables over `seq.len + 2` symbols.
+      alpha = seq.len + 2;
+      match bz_read_tables_raw(data, psel[0], psel[1], psel[2], n_groups, alpha) {
+        #badBzip2 -> #badBzip2,
+        ptbl -> {
+          // Stage 3: decode Huffman symbols + RUNA/RUNB + MTF into BWT bytes.
+          match bz_decode_block_syms_raw(
+            data,
+            ptbl[0],
+            ptbl[1],
+            ptbl[2],
+            seq,
+            psel[3],
+            ptbl[3],
+            ptbl[4],
+            ptbl[5],
+            blim,
+          ) {
+            #badBzip2 -> #badBzip2,
+            #limitExceeded -> #limitExceeded,
+            pdec -> {
+              // Stage 4: run inverse BWT + RLE1 and verify per-block MSB CRC-32.
+              match bz_inv_bwt_and_rle1(pdec[3], pdec[4], orig, max_out) {
+                #badBzip2 -> #badBzip2,
+                #limitExceeded -> #limitExceeded,
+                raw -> if crc32_msb(raw) != want_crc { #corruptChecksum } else {
+                  (pdec[0], pdec[1], pdec[2], raw, want_crc)
+                },
+              }
+            },
+          }
+        },
+      }
+    },
+  }
+}
+
+/// Parses a bzip2 block header (CRC-32, randomized bit, `orig_ptr`, active bitmap, group counts).
+///
+/// Validates `randomized == 0`, `n_groups` in `2..=6`, and `n_sel >= 1` before decoding the body.
+local bz_decode_one_block_raw(
+  data: [int],
+  pos: int,
+  buf: int,
+  cnt: int,
+  block_limit: int[0..],
+  max_out: int,
+) -> (int, int, int, [int], int) | #badBzip2 | #corruptChecksum | #limitExceeded {
+  // Read 32-bit block MSB CRC-32, 1-bit randomized flag, and 24-bit BWT `orig_ptr`.
+  match bz_br_u32_raw(data, pos, buf, cnt) {
+    #badBzip2 -> #badBzip2,
+    pcrc -> match bz_br_bits_raw(data, pcrc[0], pcrc[1], pcrc[2], 1) {
+      #badBzip2 -> #badBzip2,
+      prand -> if prand[3] != 0 {
+        // Deprecated randomized blocks (`rand == 1`) are rejected fail-closed.
+        #badBzip2
+      } else {
+        match bz_br_bits_raw(data, prand[0], prand[1], prand[2], 24) {
+          #badBzip2 -> #badBzip2,
+          porig -> {
+            // Read 16x16 active-byte bitmap, 3-bit table count, and 15-bit selectors.
+            match bz_read_in_use_raw(data, porig[0], porig[1], porig[2]) {
+              #badBzip2 -> #badBzip2,
+              pseq -> match bz_br_bits_raw(data, pseq[0], pseq[1], pseq[2], 3) {
+                #badBzip2 -> #badBzip2,
+                png -> match bz_br_bits_raw(data, png[0], png[1], png[2], 15) {
+                  #badBzip2 -> #badBzip2,
+                  pns -> if png[3] < 2 || png[3] > 6 || pns[3] < 1 {
+                    // Spec bounds: `2..=6` Huffman tables and `>= 1` selector.
+                    #badBzip2
+                  } else {
+                    bz_decode_block_body_raw(
+                      data,
+                      pns[0],
+                      pns[1],
+                      pns[2],
+                      png[3],
+                      pns[3],
+                      pseq[3],
+                      porig[3],
+                      pcrc[3],
+                      block_limit,
+                      max_out,
+                    )
+                  },
+                },
+              },
+            }
+          },
+        }
+      },
+    },
+  }
+}
+
+/// Decodes one 48-bit magic-delimited frame inside a bzip2 stream (either a data block or EOS).
+///
+/// Returns `(pos, buf, cnt, acc, ccrc, done, err)` where `err` is `0 = ok`, `1 = #badBzip2`,
+/// `2 = #corruptChecksum`, `3 = #limitExceeded`.
+local bz_step_stream_raw(
+  data: [int],
+  p: int,
+  b: int,
+  c: int,
+  blim: int[0..],
+  acc: [int],
+  ccrc: int,
+  max_out: int,
+  max_ratio: int,
+) -> (int, int, int, [int], int, bool, int) {
+  // Read the 48-bit block-or-EOS signature as two consecutive 24-bit big-endian words.
+  match bz_br_bits_raw(data, p, b, c, 24) {
+    #badBzip2 -> (p, b, c, acc, ccrc, false, 1),
+    mh -> match bz_br_bits_raw(data, mh[0], mh[1], mh[2], 24) {
+      #badBzip2 -> (p, b, c, acc, ccrc, false, 1),
+      ml -> if mh[3] == 3227993 && ml[3] == 2511705 {
+        // Compressed data block (`0x314159265359`, hex digits of pi).
+        match bz_decode_one_block_raw(data, ml[0], ml[1], ml[2], blim, max_out - acc.len) {
+          #badBzip2 -> (p, b, c, acc, ccrc, false, 1),
+          #corruptChecksum -> (p, b, c, acc, ccrc, false, 2),
+          #limitExceeded -> (p, b, c, acc, ccrc, false, 3),
+          blk -> {
+            // Update rolling combined stream CRC: `rotl32(ccrc, 1) ^ block_crc`.
+            rot = bitOr(bitAnd(shl(ccrc, 1), 4294967295), shr(ccrc, 31));
+            nxt_acc = codec_append(acc, blk[3]);
+            // Enforce anti-bomb expansion ratio after each decoded block.
+            over = max_ratio > 0 && nxt_acc.len > 256 && nxt_acc.len > data.len * max_ratio;
+            if over { (blk[0], blk[1], blk[2], acc, bitXor(rot, blk[4]), false, 3) } else {
+              (blk[0], blk[1], blk[2], nxt_acc, bitXor(rot, blk[4]), false, 0)
+            }
+          },
+        }
+      } else if mh[3] == 1536581 && ml[3] == 3690640 {
+        // End-of-stream marker (`0x177245385090`, hex digits of sqrt(pi)) + 32-bit CRC.
+        match bz_br_u32_raw(data, ml[0], ml[1], ml[2]) {
+          #badBzip2 -> (p, b, c, acc, ccrc, false, 1),
+          sc -> if sc[3] != ccrc { (sc[0], sc[1], sc[2], acc, ccrc, false, 2) } else {
+            (sc[0], sc[1], sc[2], acc, ccrc, true, 0)
+          },
+        }
+      } else {
+        // Unknown 48-bit magic signature fails closed immediately.
+        (p, b, c, acc, ccrc, false, 1)
+      },
+    },
+  }
+}
+
+/// Decodes one bzip2 stream body starting right after `BZh<level>` until EOS magic + combined CRC.
+///
+/// Returns `(aligned_next_pos, accumulated_output, err_code)` where `err_code` is `0 = ok`,
+/// `1 = #badBzip2`, `2 = #corruptChecksum`, `3 = #limitExceeded`.
+bz_decode_stream_raw(
+  data: [int],
+  start: int,
+  blim: int[0..],
+  out_in: [int],
+  max_out: int,
+  max_ratio: int,
+) -> (int, [int], int) {
+  // Advance one block or EOS frame per iteration until stream completion or failure.
+  stream = loop {
+    initial .p = start;
+    initial b = 0;
+    initial .c = 0;
+    initial .acc = out_in;
+    initial ccrc = 0;
+    initial s_done = false;
+    initial .s_err = 0;
+    while !s_done && s_err == 0;
+    step = bz_step_stream_raw(data, p, b, c, blim, acc, ccrc, max_out, max_ratio);
+    p' = step[0];
+    b' = step[1];
+    c' = step[2];
+    acc' = step[3];
+    ccrc' = step[4];
+    s_done' = step[5];
+    s_err' = step[6];
+  };
+  (bz_br_align_byte_pos_raw(stream.p, stream.c), stream.acc, stream.s_err)
+}

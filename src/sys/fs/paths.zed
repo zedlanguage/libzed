@@ -1,0 +1,177 @@
+// Pure lexical POSIX byte-path normalization, traversal rejection, segment-boundary prefix matching, and
+// injective hex key encoding (`src.sys.fs.paths`, `PortCaps = []`).
+//
+// Imported by the capability-bearing `src.sys.fs` facade. Uses prelude `byte_to_hex` (retiring the duplicated
+// 17-arm `hex_nibble` ladder) and balanced `join_str` so zero loop `++` string accumulation exists.
+
+import src.text.text.{join_str, u8_eq, u8_split_byte};
+
+/// Empty byte-slice helper for unreachable out-of-bounds array fallbacks.
+fs_empty_u8() -> [int] = [];
+
+/// Converts a `Utf8String` into its exact `[int]` UTF-8 byte sequence in `O(N)`.
+fs_str_to_u8(s: Utf8String) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < s.byte_len;
+  b = s.byte_at(i) else #outOfBounds -> 0;
+  out' = out.push(b);
+}.out;
+
+/// Returns `true` iff `bs` is empty, contains NUL (`0`) or backslash (`92`), or contains any `..`
+/// parent-traversal path segment (matching runtime `normalize_port_path` fail-closed rules).
+fs_has_os_traversal_u8(bs: [int]) -> bool = if bs.len == 0 { true } else {
+  has_bad_byte = loop i {
+    initial .bad = false;
+    while i < bs.len && !bad;
+    b = bs[i] else #outOfBounds -> 0;
+    if b == 0 || b == 92 {
+      bad' = true;
+    };
+  }.bad;
+  if has_bad_byte { true } else {
+    parts = u8_split_byte(bs, 47);
+    loop i {
+      initial .bad = false;
+      while i < parts.len && !bad;
+      seg = parts[i] else #outOfBounds -> fs_empty_u8();
+      if seg.len == 2 && (seg[0] else #outOfBounds -> 0) == 46 && (seg[1] else #outOfBounds -> 0) == 46 {
+        bad' = true;
+      };
+    }.bad
+  }
+};
+
+/// Initializes a joined path byte buffer (`"/"` for absolute paths, `[]` for relative).
+local init_path_buf(absolute: bool) -> [int] = if absolute { [47] } else { [] };
+
+/// Injective lowercase-hex map key for arbitrary byte paths (prevents non-ASCII UTF-8 path collisions in
+/// `VirtualFs`) built in `O(N)` via prelude `byte_to_hex` + `join_str`.
+fs_u8_path_key(bs: [int]) -> Utf8String {
+  frags = loop {
+    initial i = 0;
+    initial .out: [Utf8String] = [];
+    while i < bs.len;
+    // Masking with `255` proves the byte is in `int[0..=255]` for prelude `byte_to_hex`.
+    b = bitAnd(bs[i] else #outOfBounds -> 0, 255);
+    out' = out.push(byte_to_hex(b));
+    i' = i + 1;
+  }.out;
+  join_str(frags, "")
+}
+
+/// Joins non-empty path segments with `'/'` (`47`), prepending `'/'` iff `absolute` is `true`.
+local join_u8_segments(segs: [[int]], absolute: bool) -> [int] {
+  init = init_path_buf(absolute);
+  loop {
+    initial i = 0;
+    initial .out = init;
+    while i < segs.len;
+    seg = segs[i] else #outOfBounds -> fs_empty_u8();
+    with_sep = if i > 0 { out.push(47) } else { out };
+    out' = with_sep.concat(seg);
+    i' = i + 1;
+  }.out
+}
+
+/// Lexically normalizes a POSIX byte path (`/`=47, `.`=46), collapsing duplicate slashes and `.`, popping
+/// `..`, and failing closed with `#pathTraversal` on root escape.
+fs_normalize_path_u8(raw: [int]) -> [int] | #pathTraversal {
+  absolute = raw.len > 0 && (raw[0] else #outOfBounds -> 0) == 47;
+  parts = u8_split_byte(raw, 47);
+  st = loop {
+    initial i = 0;
+    initial .stack: [[int]] = [];
+    initial .escaped = false;
+    while i < parts.len && !escaped;
+    seg = parts[i] else #outOfBounds -> fs_empty_u8();
+    is_empty = seg.len == 0;
+    is_dot = seg.len == 1 && (seg[0] else #outOfBounds -> 0) == 46;
+    is_dotdot = seg.len == 2
+      && (seg[0] else #outOfBounds -> 0) == 46
+      && (seg[1] else #outOfBounds -> 0) == 46;
+    if is_dotdot && stack.len == 0 {
+      // Attempting to pop above the path root fails closed immediately.
+      escaped' = true;
+    } else if is_dotdot {
+      stack' = match stack.pop() { #empty -> [], p -> p[0] };
+    } else if !is_empty && !is_dot {
+      stack' = stack.push(seg);
+    };
+    i' = i + 1;
+  };
+  if st.escaped { #pathTraversal } else if st.stack.len == 0 { if absolute { [47] } else { [46] } } else {
+    join_u8_segments(st.stack, absolute)
+  }
+}
+
+/// Joins `base` and `rel` lexically (replacing `base` when `rel` is absolute) and normalizes the result,
+/// failing closed with `#pathTraversal` on escape.
+fs_path_join_u8(base: [int], rel: [int]) -> [int] | #pathTraversal = if rel.len > 0
+  && (rel[0] else #outOfBounds -> 0) == 47 { fs_normalize_path_u8(rel) } else if base.len == 0 {
+  fs_normalize_path_u8(rel)
+} else { fs_normalize_path_u8(base.push(47).concat(rel)) };
+
+/// Returns the parent directory of normalized path `norm` (`"."` for bare relative names, `"/"` for top-level
+/// absolute paths).
+fs_path_parent_u8(norm: [int]) -> [int] {
+  st = loop {
+    initial i = norm.len - 1;
+    initial .found = false;
+    initial .last_slash = 0;
+    while i >= 0 && !found;
+    if (norm[i] else #outOfBounds -> 0) == 47 {
+      found' = true;
+      last_slash' = i;
+    } else {
+      i' = i - 1;
+    }
+  };
+  if !st.found { [46] } else if st.last_slash == 0 { [47] } else { norm.slice(0, st.last_slash) }
+}
+
+/// Extracts the file extension bytes after the final `.` in the basename of `norm`, returning `[]` for hidden
+/// dotfiles (e.g. `".gitignore"`) or extensionless paths.
+fs_path_extension_u8(norm: [int]) -> [int] {
+  // Scan backwards from the end stopping at the first `.` or `/`.
+  st = loop {
+    initial i = norm.len - 1;
+    initial .has_dot = false;
+    initial .dot = 0;
+    initial done = false;
+    while i >= 0 && !done;
+    b = norm[i] else #outOfBounds -> 0;
+    if b == 47 {
+      done' = true;
+    } else if b == 46 {
+      has_dot' = true;
+      dot' = i;
+      done' = true;
+    } else {
+      i' = i - 1;
+    }
+  };
+  // Ignore dotfiles starting with `.` at offset 0 or immediately after `/`.
+  is_hidden_dot = st.has_dot && (st.dot == 0 || (norm[st.dot - 1] else #outOfBounds -> 0) == 47);
+  if !st.has_dot || is_hidden_dot || st.dot + 1 >= norm.len { [] } else { norm.slice(st.dot + 1, norm.len) }
+}
+
+/// Exact segment-boundary prefix match (`"/app"` matches `"/app/x"` but NOT `"/app2/x"`). Empty prefixes
+/// never grant access (fail-closed).
+fs_path_is_under_u8(norm_path: [int], norm_prefix: [int]) -> bool = if norm_prefix.len == 0 {
+  false
+} else if norm_prefix.len == 1 {
+  // Single-byte prefix: `"/"` matches all absolute paths, `"."` matches relative paths.
+  p0 = norm_prefix[0] else #outOfBounds -> 0;
+  match p0 {
+    47 -> norm_path.len > 0 && (norm_path[0] else #outOfBounds -> 0) == 47,
+    46 -> norm_path.len == 0 || (norm_path[0] else #outOfBounds -> 0) != 47,
+    _ -> norm_path.len >= 1
+      && (norm_path[0] else #outOfBounds -> 0) == p0
+      && (norm_path.len == 1 || (norm_path[1] else #outOfBounds -> 0) == 47),
+  }
+} else if norm_path.len < norm_prefix.len { false } else {
+  // Prefix bytes must match AND be followed by end-of-path or a `'/'` boundary.
+  prefix_match = u8_eq(norm_path.slice(0, norm_prefix.len), norm_prefix);
+  prefix_match
+    && (norm_path.len == norm_prefix.len || (norm_path[norm_prefix.len] else #outOfBounds -> 0) == 47)
+};

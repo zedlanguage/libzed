@@ -1,638 +1,280 @@
 // UTF-8 byte boundary validation, source spans, `O(log L)` line/column indices, immutable
 // source maps, and pure integer/ASCII text utilities (`libzed::text::text`, `PortCaps = []`).
-// Pure, zero global state; strictly iterative `O(N)` scans and zero-alloc binary search.
+//
+// Public facade exporting all `Span`, `LineCol`, `LineIndex`, `SourceFile`, and `SourceMap`
+// types alongside ASCII, decimal/hex, slice, and RFC 3629 UTF-8 helpers delegated to
+// `src.text.text.{ascii,utf8_slices}`. Pure, zero global state, zero-alloc binary search.
 
 import src.core.brand.{
-    ByteOff,
-    FileIdx,
-    LineIdx,
-    byte_off,
-    byte_off_raw,
-    file_idx,
-    file_raw,
-    line_idx,
-    line_raw,
+  ByteOff,
+  FileIdx,
+  LineIdx,
+  byte_off,
+  byte_off_raw,
+  file_idx,
+  file_raw,
+  line_idx,
+  line_raw,
+};
+
+import src.text.text.ascii.{
+  ascii_bytes_to_u8,
+  ascii_decode_hex_val,
+  ascii_fold_lower,
+  ascii_fold_upper,
+  ascii_format_byte,
+  ascii_format_u8_array,
+  ascii_int_to_dec,
+  ascii_int_to_hex,
+  ascii_int_to_hex_padded,
+  ascii_is_alnum,
+  ascii_is_alpha,
+  ascii_is_digit,
+  ascii_is_hex,
+  ascii_is_ident_continue,
+  ascii_is_ident_start,
+  ascii_is_lower,
+  ascii_is_space,
+  ascii_is_upper,
+  ascii_join_str,
+  ascii_parse_dec_u8,
+  ascii_repeat_str,
+};
+
+import src.text.text.utf8_slices.{
+  line_starts_bsearch,
+  line_starts_build,
+  slice_normalize_newlines,
+  slice_u8_ends_with,
+  slice_u8_eq,
+  slice_u8_index_of,
+  slice_u8_split_byte,
+  slice_u8_starts_with,
+  slice_u8_trim_ascii,
+  utf8_ceil_at,
+  utf8_check_cont,
+  utf8_check_lead_len,
+  utf8_count_scalars,
+  utf8_floor_at,
+  utf8_validate_slice,
 };
 
 // --- ASCII Character Predicates & Conversions (`O(1)`) ---
 
-is_ascii_digit(b: int) -> bool = b >= 48 && b <= 57;
-is_ascii_lower(b: int) -> bool = b >= 97 && b <= 122;
-is_ascii_upper(b: int) -> bool = b >= 65 && b <= 90;
-is_ascii_alpha(b: int) -> bool = is_ascii_lower(b) || is_ascii_upper(b);
-is_ascii_alnum(b: int) -> bool = is_ascii_alpha(b) || is_ascii_digit(b);
-is_ascii_ident_start(b: int) -> bool = is_ascii_alpha(b) || b == 95;
-is_ascii_ident_continue(b: int) -> bool = is_ascii_alnum(b) || b == 95;
-is_ascii_space(b: int) -> bool = b == 32 || b == 9 || b == 10 || b == 13;
+/// Returns `true` when `b` is an ASCII decimal digit (`'0'..'9'`).
+is_ascii_digit(b: int) -> bool = ascii_is_digit(b);
 
-is_ascii_hex(b: int) -> bool =
-    is_ascii_digit(b) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102);
+/// Returns `true` when `b` is an ASCII lowercase letter (`'a'..'z'`).
+is_ascii_lower(b: int) -> bool = ascii_is_lower(b);
 
-ascii_to_lower(b: int) -> int = if is_ascii_upper(b) { b + 32 } else { b };
-ascii_to_upper(b: int) -> int = if is_ascii_lower(b) { b - 32 } else { b };
+/// Returns `true` when `b` is an ASCII uppercase letter (`'A'..'Z'`).
+is_ascii_upper(b: int) -> bool = ascii_is_upper(b);
 
-ascii_hex_val(b: int) -> int | #invalidHex =
-    if b >= 48 && b <= 57 {
-        b - 48
-    } else if b >= 65 && b <= 70 {
-        b - 55
-    } else if b >= 97 && b <= 102 {
-        b - 87
-    } else {
-        #invalidHex
-    };
+/// Returns `true` when `b` is an ASCII letter (`'A'..'Z'` or `'a'..'z'`).
+is_ascii_alpha(b: int) -> bool = ascii_is_alpha(b);
 
-// Converts a printable ASCII byte (or tab/LF/CR) to a 1-byte `Utf8String`.
-ascii_byte_str(b: int) -> Utf8String = match b {
-    9 -> "\t",
-    10 -> "\n",
-    13 -> "\r",
-    32 -> " ",
-    33 -> "!",
-    34 -> "\"",
-    35 -> "#",
-    36 -> "$",
-    37 -> "%",
-    38 -> "&",
-    39 -> "'",
-    40 -> "(",
-    41 -> ")",
-    42 -> "*",
-    43 -> "+",
-    44 -> ",",
-    45 -> "-",
-    46 -> ".",
-    47 -> "/",
-    48 -> "0",
-    49 -> "1",
-    50 -> "2",
-    51 -> "3",
-    52 -> "4",
-    53 -> "5",
-    54 -> "6",
-    55 -> "7",
-    56 -> "8",
-    57 -> "9",
-    58 -> ":",
-    59 -> ";",
-    60 -> "<",
-    61 -> "=",
-    62 -> ">",
-    63 -> "?",
-    64 -> "@",
-    65 -> "A",
-    66 -> "B",
-    67 -> "C",
-    68 -> "D",
-    69 -> "E",
-    70 -> "F",
-    71 -> "G",
-    72 -> "H",
-    73 -> "I",
-    74 -> "J",
-    75 -> "K",
-    76 -> "L",
-    77 -> "M",
-    78 -> "N",
-    79 -> "O",
-    80 -> "P",
-    81 -> "Q",
-    82 -> "R",
-    83 -> "S",
-    84 -> "T",
-    85 -> "U",
-    86 -> "V",
-    87 -> "W",
-    88 -> "X",
-    89 -> "Y",
-    90 -> "Z",
-    91 -> "[",
-    92 -> "\\",
-    93 -> "]",
-    94 -> "^",
-    95 -> "_",
-    96 -> "`",
-    97 -> "a",
-    98 -> "b",
-    99 -> "c",
-    100 -> "d",
-    101 -> "e",
-    102 -> "f",
-    103 -> "g",
-    104 -> "h",
-    105 -> "i",
-    106 -> "j",
-    107 -> "k",
-    108 -> "l",
-    109 -> "m",
-    110 -> "n",
-    111 -> "o",
-    112 -> "p",
-    113 -> "q",
-    114 -> "r",
-    115 -> "s",
-    116 -> "t",
-    117 -> "u",
-    118 -> "v",
-    119 -> "w",
-    120 -> "x",
-    121 -> "y",
-    122 -> "z",
-    123 -> "{",
-    124 -> "|",
-    125 -> "}",
-    126 -> "~",
-    _ -> "?",
-};
+/// Returns `true` when `b` is an ASCII letter or decimal digit.
+is_ascii_alnum(b: int) -> bool = ascii_is_alnum(b);
 
-// Converts an array of ASCII byte values (`0..=127`) into a `Utf8String` (`O(N)`).
-ascii_u8_to_str(bs: [int]) -> Utf8String = loop {
-    initial i = 0;
-    initial out = "";
-    while i < bs.len;
-    local b = bs[i] else #outOfBounds -> 63;
-    out' = out ++ ascii_byte_str(b);
-    i' = i + 1;
-}.out;
+/// Returns `true` when `b` can begin an ASCII identifier (`[A-Za-z_]`).
+is_ascii_ident_start(b: int) -> bool = ascii_is_ident_start(b);
 
-bytes_to_u8_array(bs: Bytes) -> [int] = loop {
-    initial i = 0;
-    initial out = [];
-    while i < bs.len;
-    out' = out.push(bs.get(i) else #outOfBounds -> 0);
-    i' = i + 1;
-}.out;
+/// Returns `true` when `b` can continue an ASCII identifier (`[A-Za-z0-9_]`).
+is_ascii_ident_continue(b: int) -> bool = ascii_is_ident_continue(b);
 
+/// Returns `true` when `b` is ASCII whitespace (`TAB`, `LF`, `CR`, or `SP`).
+is_ascii_space(b: int) -> bool = ascii_is_space(b);
+
+/// Returns `true` when `b` is an ASCII hexadecimal digit (`0-9`, `A-F`, or `a-f`).
+is_ascii_hex(b: int) -> bool = ascii_is_hex(b);
+
+/// Folds ASCII uppercase bytes (`'A'..'Z'`) to lowercase; leaves all other values intact.
+ascii_to_lower(b: int) -> int = ascii_fold_lower(b);
+
+/// Folds ASCII lowercase bytes (`'a'..'z'`) to uppercase; leaves all other values intact.
+ascii_to_upper(b: int) -> int = ascii_fold_upper(b);
+
+/// Decodes one ASCII hex digit to `0..=15`, or returns `#invalidHex`.
+ascii_hex_val(b: int) -> int | #invalidHex = ascii_decode_hex_val(b);
+
+/// Converts a printable ASCII byte (or TAB/LF/CR) to a 1-byte `Utf8String`, else `"?"`.
+ascii_byte_str(b: int) -> Utf8String = ascii_format_byte(b);
+
+/// Converts an array of ASCII byte values (`0..=127`) into a `Utf8String` (`O(N)`).
+ascii_u8_to_str(bs: [int]) -> Utf8String = ascii_format_u8_array(bs);
+
+/// Unpacks a `Bytes` buffer into an `[int]` array of unsigned byte values (`O(N)`).
+bytes_to_u8_array(bs: Bytes) -> [int] = ascii_bytes_to_u8(bs);
+
+/// Decodes an ASCII `Bytes` buffer directly into a `Utf8String` (`O(N)`).
 bytes_to_ascii_str(bs: Bytes) -> Utf8String = ascii_u8_to_str(bytes_to_u8_array(bs));
 
 // --- Pure Integer & Hex Formatting / Parsing ---
 
-local digit_str(d: int) -> Utf8String = match d {
-    0 -> "0",
-    1 -> "1",
-    2 -> "2",
-    3 -> "3",
-    4 -> "4",
-    5 -> "5",
-    6 -> "6",
-    7 -> "7",
-    8 -> "8",
-    9 -> "9",
-    10 -> "a",
-    11 -> "b",
-    12 -> "c",
-    13 -> "d",
-    14 -> "e",
-    _ -> "f",
-};
+/// Exact arbitrary-precision base-10 integer formatting (`O(log10 |n|)`).
+int_to_dec(n: int) -> Utf8String = ascii_int_to_dec(n) test { 0 -> "0", -4096 -> "-4096", 42 -> "42" }
 
-// Exact arbitrary-precision base-10 integer formatting (`O(log10 |n|)`).
-int_to_dec(n: int) -> Utf8String =
-    if n == 0 {
-        "0"
-    } else if n < 0 {
-        "-" ++ int_to_dec(-n)
-    } else {
-        local digits = loop {
-            initial rem = n;
-            initial rev = [];
-            while rem > 0;
-            rev' = rev.push(rem mod 10);
-            rem' = rem div 10;
-        }.rev;
-        loop {
-            initial i = digits.len - 1;
-            initial out = "";
-            while i >= 0;
-            out' = out ++ digit_str(digits[i] else #outOfBounds -> 0);
-            i' = i - 1;
-        }.out
-    };
+/// Lowercase hexadecimal formatting for non-negative integers (`O(log16 n)`).
+int_to_hex(n: int) -> Utf8String = ascii_int_to_hex(n);
 
-// Lowercase hexadecimal formatting for non-negative integers (`O(log16 n)`).
-int_to_hex(n: int) -> Utf8String =
-    if n <= 0 {
-        "0"
-    } else {
-        local digits = loop {
-            initial rem = n;
-            initial rev = [];
-            while rem > 0;
-            rev' = rev.push(rem mod 16);
-            rem' = rem div 16;
-        }.rev;
-        loop {
-            initial i = digits.len - 1;
-            initial out = "";
-            while i >= 0;
-            out' = out ++ digit_str(digits[i] else #outOfBounds -> 0);
-            i' = i - 1;
-        }.out
-    };
+/// Lowercase hexadecimal formatting left-padded with `'0'` to at least `min_width` digits.
+int_to_hex_padded(n: int, min_width: int) -> Utf8String = ascii_int_to_hex_padded(n, min_width);
 
-int_to_hex_padded(n: int, min_width: int) -> Utf8String = {
-    local raw = int_to_hex(n);
-    local pad = sat_sub(min_width, len(raw));
-    repeat_str("0", pad) ++ raw
-};
-
-// Parses a signed base-10 integer from ASCII bytes (`[int]`).
-dec_u8_to_int(bs: [int]) -> int | #invalidInt =
-    if bs.len == 0 {
-        #invalidInt
-    } else {
-        local first = bs[0] else #outOfBounds -> 0;
-        local neg = first == 45;
-        local start = if neg || first == 43 { 1 } else { 0 };
-        if start >= bs.len {
-            #invalidInt
-        } else {
-            local st = loop {
-                initial i = start;
-                initial acc = 0;
-                initial ok = true;
-                while i < bs.len && ok;
-                local b = bs[i] else #outOfBounds -> 0;
-                local d_ok = is_ascii_digit(b);
-                ok' = d_ok;
-                acc' = if d_ok { acc * 10 + (b - 48) } else { acc };
-                i' = i + 1;
-            };
-            if !st.ok {
-                #invalidInt
-            } else if neg {
-                -st.acc
-            } else {
-                st.acc
-            }
-        }
-    };
+/// Parses a signed base-10 integer from ASCII byte values (`[int]`), or `#invalidInt`.
+dec_u8_to_int(bs: [int]) -> int | #invalidInt = ascii_parse_dec_u8(bs);
 
 // --- String Joining, Repetition, and Byte Slice Helpers ---
 
-repeat_str(s: Utf8String, count: int) -> Utf8String = loop {
-    initial i = 0;
-    initial out = "";
-    while i < count;
-    out' = out ++ s;
-    i' = i + 1;
-}.out;
+/// Repeats `s` `count` times via `O(log count)` binary doubling.
+repeat_str(s: Utf8String, count: int) -> Utf8String = ascii_repeat_str(s, count);
 
-join_str(parts: [Utf8String], sep: Utf8String) -> Utf8String = loop {
-    initial i = 0;
-    initial out = "";
-    while i < parts.len;
-    local p = parts[i] else #outOfBounds -> "";
-    out' = if i == 0 { p } else { out ++ sep ++ p };
-    i' = i + 1;
-}.out;
+/// Joins `parts` separated by `sep` via `O(N)` balanced pairwise tree concatenation.
+join_str(parts: [Utf8String], sep: Utf8String) -> Utf8String = ascii_join_str(parts, sep);
 
-u8_eq(a: [int], b: [int]) -> bool =
-    if a.len != b.len {
-        false
-    } else {
-        loop {
-            initial i = 0;
-            initial eq = true;
-            while i < a.len && eq;
-            local ba = a[i] else #outOfBounds -> -1;
-            local bb = b[i] else #outOfBounds -> -2;
-            eq' = ba == bb;
-            i' = i + 1;
-        }.eq
-    };
+/// Returns `true` iff byte slices `a` and `b` are element-wise identical.
+u8_eq(a: [int], b: [int]) -> bool = slice_u8_eq(a, b);
 
-u8_starts_with(haystack: [int], prefix: [int]) -> bool =
-    if prefix.len > haystack.len {
-        false
-    } else {
-        loop {
-            initial i = 0;
-            initial ok = true;
-            while i < prefix.len && ok;
-            local bh = haystack[i] else #outOfBounds -> -1;
-            local bp = prefix[i] else #outOfBounds -> -2;
-            ok' = bh == bp;
-            i' = i + 1;
-        }.ok
-    };
+/// Returns `true` iff `haystack` starts with `prefix`.
+u8_starts_with(haystack: [int], prefix: [int]) -> bool = slice_u8_starts_with(haystack, prefix);
 
-u8_ends_with(haystack: [int], suffix: [int]) -> bool =
-    if suffix.len > haystack.len {
-        false
-    } else {
-        local off = haystack.len - suffix.len;
-        loop {
-            initial i = 0;
-            initial ok = true;
-            while i < suffix.len && ok;
-            local bh = haystack[off + i] else #outOfBounds -> -1;
-            local bs = suffix[i] else #outOfBounds -> -2;
-            ok' = bh == bs;
-            i' = i + 1;
-        }.ok
-    };
+/// Returns `true` iff `haystack` ends with `suffix`.
+u8_ends_with(haystack: [int], suffix: [int]) -> bool = slice_u8_ends_with(haystack, suffix);
 
-u8_index_of(bs: [int], needle: int) -> int | #notFound = {
-    local st = loop {
-        initial i = 0;
-        initial hit = -1;
-        while i < bs.len && hit < 0;
-        local b = bs[i] else #outOfBounds -> -1;
-        hit' = if b == needle { i } else { -1 };
-        i' = i + 1;
-    };
-    if st.hit < 0 { #notFound } else { st.hit }
-};
+/// Returns the first 0-based index of byte `needle` in `bs`, or `#notFound`.
+u8_index_of(bs: [int], needle: int) -> int | #notFound = slice_u8_index_of(bs, needle);
 
-u8_trim_ascii(bs: [int]) -> [int] = {
-    local lo = loop {
-        initial i = 0;
-        while i < bs.len && is_ascii_space(bs[i] else #outOfBounds -> 0);
-        i' = i + 1;
-    }.i;
-    local hi = loop {
-        initial j = bs.len;
-        while j > lo && is_ascii_space(bs[j - 1] else #outOfBounds -> 0);
-        j' = j - 1;
-    }.j;
-    bs.slice(lo, hi)
-};
+/// Trims leading and trailing ASCII whitespace bytes from `bs`.
+u8_trim_ascii(bs: [int]) -> [int] = slice_u8_trim_ascii(bs);
 
-u8_split_byte(bs: [int], delim: int) -> [[int]] = {
-    local st = loop {
-        initial i = 0;
-        initial seg_start = 0;
-        initial parts = [];
-        while i < bs.len;
-        local b = bs[i] else #outOfBounds -> -1;
-        local hit = b == delim;
-        parts' = if hit { parts.push(bs.slice(seg_start, i)) } else { parts };
-        seg_start' = if hit { i + 1 } else { seg_start };
-        i' = i + 1;
-    };
-    st.parts.push(bs.slice(st.seg_start, bs.len))
-};
+/// Splits `bs` on every occurrence of byte `delim`, preserving empty segments.
+u8_split_byte(bs: [int], delim: int) -> [[int]] = slice_u8_split_byte(bs, delim);
 
-// Normalizes CRLF (`\r\n`) and lone CR (`\r`) to LF (`\n`) in `O(N)`.
-normalize_newlines_u8(bs: [int]) -> [int] = loop {
-    initial i = 0;
-    initial out = [];
-    while i < bs.len;
-    local b = bs[i] else #outOfBounds -> 0;
-    local is_cr = b == 13;
-    local next_is_lf = is_cr && i + 1 < bs.len && (bs[i + 1] else #outOfBounds -> 0) == 10;
-    out' = out.push(if is_cr { 10 } else { b });
-    i' = if next_is_lf { i + 2 } else { i + 1 };
-}.out;
+/// Normalizes CRLF (`\r\n`) and lone CR (`\r`) to LF (`\n`) in `O(N)`.
+normalize_newlines_u8(bs: [int]) -> [int] = slice_normalize_newlines(bs);
 
 // --- RFC 3629 UTF-8 Byte Validation & Scalar Boundary Helpers ---
 
-utf8_is_cont(b: int) -> bool = b >= 128 && b <= 191;
+/// Returns `true` iff `b` is a valid UTF-8 continuation byte (`0x80..=0xBF`).
+utf8_is_cont(b: int) -> bool = utf8_check_cont(b);
 
-// Expected UTF-8 byte sequence length from leading byte (`0` if invalid lead).
-utf8_lead_len(b: int) -> int =
-    if b >= 0 && b <= 127 {
-        1
-    } else if b >= 194 && b <= 223 {
-        2
-    } else if b >= 224 && b <= 239 {
-        3
-    } else if b >= 240 && b <= 244 {
-        4
-    } else {
-        0
-    };
+/// Returns expected UTF-8 sequence length (`1..=4`) from lead byte `b`, or `0` if invalid.
+utf8_lead_len(b: int) -> int[0..=4] = utf8_check_lead_len(b);
 
 /// Validates strict RFC 3629 UTF-8 (rejects overlongs, UTF-16 surrogates, `> U+10FFFF`).
 /// Returns `#ok` or `#badUtf8(at: byte_offset)`.
-utf8_validate_u8(bs: [int]) -> #ok | #badUtf8(at: int) = {
-    local st = loop {
-        initial i = 0;
-        initial bad = -1;
-        while i < bs.len && bad < 0;
-        local b0 = bs[i] else #outOfBounds -> -1;
-        local slen = utf8_lead_len(b0);
-        local ok = if slen == 1 {
-            true
-        } else if slen == 2 {
-            i + 1 < bs.len && utf8_is_cont(bs[i + 1] else #outOfBounds -> 0)
-        } else if slen == 3 {
-            local b1 = bs[i + 1] else #outOfBounds -> 0;
-            local b2 = bs[i + 2] else #outOfBounds -> 0;
-            i + 2 < bs.len
-                && utf8_is_cont(b1)
-                && utf8_is_cont(b2)
-                && !(b0 == 224 && b1 < 160)
-                && !(b0 == 237 && b1 >= 160)
-        } else if slen == 4 {
-            local b1 = bs[i + 1] else #outOfBounds -> 0;
-            local b2 = bs[i + 2] else #outOfBounds -> 0;
-            local b3 = bs[i + 3] else #outOfBounds -> 0;
-            i + 3 < bs.len
-                && utf8_is_cont(b1)
-                && utf8_is_cont(b2)
-                && utf8_is_cont(b3)
-                && !(b0 == 240 && b1 < 144)
-                && !(b0 == 244 && b1 > 143)
-        } else {
-            false
-        };
-        bad' = if ok { -1 } else { i };
-        i' = if ok { i + slen } else { i };
-    };
-    if st.bad < 0 { #ok } else { #badUtf8(at: st.bad) }
-};
+utf8_validate_u8(bs: [int]) -> #ok | #badUtf8(at: int) = utf8_validate_slice(bs);
 
-// Largest valid UTF-8 character boundary `<= idx` (`O(1)`, at most 3 steps).
-utf8_floor_boundary(bs: [int], idx: int) -> int = {
-    local start = clamp(idx, 0, bs.len);
-    loop {
-        initial i = start;
-        while i > 0 && i < bs.len && utf8_is_cont(bs[i] else #outOfBounds -> 0);
-        i' = i - 1;
-    }.i
-};
+/// Largest valid UTF-8 character boundary `<= idx` (`O(1)`, at most 3 steps).
+utf8_floor_boundary(bs: [int], idx: int) -> int = utf8_floor_at(bs, idx);
 
-// Smallest valid UTF-8 character boundary `>= idx` (`O(1)`, at most 3 steps).
-utf8_ceil_boundary(bs: [int], idx: int) -> int = {
-    local start = clamp(idx, 0, bs.len);
-    loop {
-        initial i = start;
-        while i < bs.len && utf8_is_cont(bs[i] else #outOfBounds -> 0);
-        i' = i + 1;
-    }.i
-};
+/// Smallest valid UTF-8 character boundary `>= idx` (`O(1)`, at most 3 steps).
+utf8_ceil_boundary(bs: [int], idx: int) -> int = utf8_ceil_at(bs, idx);
 
-// Counts UTF-8 Unicode scalar values in `bs[lo..hi]` (`O(hi - lo)`).
-utf8_scalar_count_range(bs: [int], lo: int, hi: int) -> int = {
-    local s = clamp(lo, 0, bs.len);
-    local e = clamp(hi, s, bs.len);
-    loop {
-        initial i = s;
-        initial cnt = 0;
-        while i < e;
-        local b = bs[i] else #outOfBounds -> 0;
-        cnt' = if !utf8_is_cont(b) { cnt + 1 } else { cnt };
-        i' = i + 1;
-    }.cnt
-};
+/// Counts UTF-8 Unicode scalar values in clamped `bs[lo..hi]` (`O(hi - lo)`).
+utf8_scalar_count_range(bs: [int], lo: int, hi: int) -> int = utf8_count_scalars(bs, lo, hi);
 
 // --- Spans, O(log L) LineIndex, and SourceMap ---
 
 /// Half-open byte span `[start, end)` within `file` (`start <= end`, clamped non-negative).
-struct Span {
-    file: FileIdx,
-    start: ByteOff,
-    end: ByteOff,
+struct Span { file: FileIdx, start: ByteOff, end: ByteOff }
+
+/// Constructs a normalized half-open `Span` clamping `start >= 0` and `end >= start`.
+span_new(file: FileIdx, start: int, end: int) -> Span {
+  lo = max(0, start);
+  hi = max(lo, end);
+  Span(file:, start: byte_off(lo), end: byte_off(hi))
 }
 
-span_new(file: FileIdx, start: int, end: int) -> Span = {
-    local lo = if start < 0 { 0 } else { start };
-    local hi = if end < lo { lo } else { end };
-    Span(file: file, start: byte_off(lo), end: byte_off(hi))
-};
-
+/// Returns the byte length `end - start` of `sp` (saturated at `0`).
 span_len(sp: Span) -> int = sat_sub(byte_off_raw(sp.end), byte_off_raw(sp.start));
+
+/// Returns `true` when `sp` is zero-width (`span_len(sp) == 0`).
 span_is_empty(sp: Span) -> bool = span_len(sp) == 0;
 
-// Merges two spans in the same file; preserves `a` unchanged if files differ.
-span_merge(a: Span, b: Span) -> Span =
-    if file_raw(a.file) != file_raw(b.file) {
-        a
-    } else {
-        Span(
-            file: a.file,
-            start: byte_off(min(byte_off_raw(a.start), byte_off_raw(b.start))),
-            end: byte_off(max(byte_off_raw(a.end), byte_off_raw(b.end))),
-        )
-    };
-
-span_contains_off(sp: Span, off: int) -> bool =
-    off >= byte_off_raw(sp.start) && off < byte_off_raw(sp.end);
-
-span_overlaps(a: Span, b: Span) -> bool =
-    file_raw(a.file) == file_raw(b.file)
-        && byte_off_raw(a.start) < byte_off_raw(b.end)
-        && byte_off_raw(b.start) < byte_off_raw(a.end);
-
-span_cmp(a: Span, b: Span) -> Ordering = {
-    local fc = compare(file_raw(a.file), file_raw(b.file));
-    if !is_eq(fc) {
-        fc
-    } else {
-        local sc = compare(byte_off_raw(a.start), byte_off_raw(b.start));
-        if !is_eq(sc) { sc } else { compare(byte_off_raw(a.end), byte_off_raw(b.end)) }
-    }
+/// Merges two spans in the same file into their bounding hull; returns `a` if files differ.
+span_merge(a: Span, b: Span) -> Span = if file_raw(a.file) != file_raw(b.file) { a } else {
+  Span(
+    file: a.file,
+    start: byte_off(min(byte_off_raw(a.start), byte_off_raw(b.start))),
+    end: byte_off(max(byte_off_raw(a.end), byte_off_raw(b.end))),
+  )
 };
 
-struct LineCol {
-    line: int,
-    col: int,
+/// Returns `true` iff byte offset `off` lies inside half-open `[sp.start, sp.end)`.
+span_contains_off(sp: Span, off: int) -> bool = off >= byte_off_raw(sp.start) && off < byte_off_raw(sp.end);
+
+/// Returns `true` iff `a` and `b` inhabit the same file and share at least one byte offset.
+span_overlaps(a: Span, b: Span) -> bool = file_raw(a.file) == file_raw(b.file)
+  && byte_off_raw(a.start) < byte_off_raw(b.end)
+  && byte_off_raw(b.start) < byte_off_raw(a.end);
+
+/// Lexicographically orders spans by `(file, start, end)`.
+span_cmp(a: Span, b: Span) -> Ordering {
+  fc = compare(file_raw(a.file), file_raw(b.file));
+  if !is_eq(fc) { fc } else {
+    sc = compare(byte_off_raw(a.start), byte_off_raw(b.start));
+    if !is_eq(sc) { sc } else { compare(byte_off_raw(a.end), byte_off_raw(b.end)) }
+  }
 }
+
+/// 1-based `(line, col)` source coordinate where `col` counts UTF-8 Unicode scalars.
+struct LineCol { line: int, col: int }
 
 /// Flat table of 0-based byte offsets for each line start (`O(log L)` line lookup).
-struct LineIndex {
-    local _tag: #lineIndex = #lineIndex,
-    line_starts: [int],
-    byte_len: int,
-}
+struct LineIndex { local _tag: #lineIndex = #lineIndex, line_starts: [int], byte_len: int }
 
-// Builds a line-start offset table in a single `O(N)` pass.
-line_index_build(bs: [int]) -> LineIndex = {
-    local starts = loop {
-        initial i = 0;
-        initial acc = [0];
-        while i < bs.len;
-        local b = bs[i] else #outOfBounds -> 0;
-        acc' = if b == 10 { acc.push(i + 1) } else { acc };
-        i' = i + 1;
-    }.acc;
-    LineIndex(line_starts: starts, byte_len: bs.len)
-};
+/// Builds a `LineIndex` line-start offset table in a single `O(N)` pass over `bs`.
+line_index_build(bs: [int]) -> LineIndex = LineIndex(line_starts: line_starts_build(bs), byte_len: bs.len);
 
+/// Returns the total number of lines tracked by `idx` (always `>= 1` for built indices).
 line_index_line_count(idx: LineIndex) -> int = idx.line_starts.len;
 
-// Zero-allocation tail-recursive `O(log L)` upper-bound binary search over `line_starts`.
-local line_index_bsearch(
-    starts: [int],
-    byte_len: int,
-    clamped: int,
-    lo: int,
-    hi: int,
-) -> int =
-    if lo >= hi {
-        lo
-    } else {
-        local mid = (lo + hi + 1) div 2;
-        local start_m = starts[mid] else #outOfBounds -> byte_len + 1;
-        if start_m <= clamped {
-            line_index_bsearch(starts, byte_len, clamped, mid, hi)
-        } else {
-            line_index_bsearch(starts, byte_len, clamped, lo, mid - 1)
-        }
-    };
-
-// Locates 0-based `LineIdx` containing byte `offset` in `O(log L)` zero-alloc binary search.
-line_index_line_at(idx: LineIndex, offset: int) -> LineIdx = {
-    local clamped = clamp(offset, 0, idx.byte_len);
-    local n = idx.line_starts.len;
-    if n <= 1 {
-        line_idx(0)
-    } else {
-        line_idx(line_index_bsearch(idx.line_starts, idx.byte_len, clamped, 0, n - 1))
-    }
-};
-
-// Returns 1-based `(line, col)` where `col` counts UTF-8 scalar values from line start.
-line_index_col_at(idx: LineIndex, bs: [int], offset: int) -> LineCol = {
-    local li = line_raw(line_index_line_at(idx, offset));
-    local line_start = idx.line_starts[li] else #outOfBounds -> 0;
-    local clamped = clamp(offset, line_start, bs.len);
-    local col = utf8_scalar_count_range(bs, line_start, clamped) + 1;
-    LineCol(line: li + 1, col: col)
-};
-
-struct SourceFile {
-    id: FileIdx,
-    name: Utf8String,
-    content: [int],
-    lines: LineIndex,
+/// Locates 0-based `LineIdx` containing byte `offset` in `O(log L)` zero-alloc binary search.
+line_index_line_at(idx: LineIndex, offset: int) -> LineIdx {
+  clamped = clamp(offset, 0, idx.byte_len);
+  n = idx.line_starts.len;
+  if n <= 1 { line_idx(0) } else {
+    line_idx(line_starts_bsearch(idx.line_starts, idx.byte_len, clamped, 0, n - 1))
+  }
 }
 
-struct SourceMap {
-    local _tag: #sourceMap = #sourceMap,
-    files: [SourceFile],
+/// Returns 1-based `(line, col)` where `col` counts UTF-8 scalar values from line start.
+line_index_col_at(idx: LineIndex, bs: [int], offset: int) -> LineCol {
+  li = line_raw(line_index_line_at(idx, offset));
+  line_start = idx.line_starts[li] else #outOfBounds -> 0;
+  clamped = clamp(offset, line_start, bs.len);
+  col = utf8_scalar_count_range(bs, line_start, clamped) + 1;
+  LineCol(line: li + 1, col:)
 }
 
+/// Single immutable source file entry stored inside a `SourceMap`.
+struct SourceFile { id: FileIdx, name: Utf8String, content: [int], lines: LineIndex }
+
+/// Immutable append-only registry of indexed source files keyed by nominal `FileIdx`.
+struct SourceMap { local _tag: #sourceMap = #sourceMap, files: [SourceFile] }
+
+/// Creates an empty `SourceMap`.
 source_map_new() -> SourceMap = SourceMap(files: []);
+
+/// Returns the number of registered files in `sm`.
 source_map_len(sm: SourceMap) -> int = sm.files.len;
 
-source_map_add(sm: SourceMap, name: Utf8String, content: [int]) -> (SourceMap, FileIdx) = {
-    local fid = file_idx(sm.files.len);
-    local sf = SourceFile(id: fid, name: name, content: content, lines: line_index_build(content));
-    (sm with { files = sm.files.push(sf) }, fid)
-};
-
-source_map_get(sm: SourceMap, fid: FileIdx) -> SourceFile | #outOfBounds = {
-    local i = file_raw(fid);
-    if i < 0 || i >= sm.files.len {
-        #outOfBounds
-    } else {
-        sm.files[i]
-    }
-};
-
-source_map_line_col(sm: SourceMap, fid: FileIdx, off: ByteOff) -> LineCol | #outOfBounds =
-    match source_map_get(sm, fid) {
-        #outOfBounds -> #outOfBounds,
-        sf -> line_index_col_at(sf.lines, sf.content, byte_off_raw(off)),
-    };
-
-// Exact base-10 integer formatting smoke table.
-local _text_dec_smoke(n: int) -> Utf8String = int_to_dec(n)
-test {
-    0 -> "0",
-    -4096 -> "-4096",
-    42 -> "42",
+/// Registers a new source file (`name`, `content`), returning `(updated_map, FileIdx)`.
+source_map_add(sm: SourceMap, name: Utf8String, content: [int]) -> (SourceMap, FileIdx) {
+  fid = file_idx(sm.files.len);
+  sf = SourceFile(id: fid, name:, content:, lines: line_index_build(content));
+  (sm with { files = sm.files.push(sf) }, fid)
 }
+
+/// Retrieves the `SourceFile` at `fid`, or `#outOfBounds` if `fid` is invalid.
+source_map_get(sm: SourceMap, fid: FileIdx) -> SourceFile | #outOfBounds {
+  i = file_raw(fid);
+  if i < 0 || i >= sm.files.len { #outOfBounds } else { sm.files[i] }
+}
+
+/// Resolves `(fid, off)` to a 1-based `LineCol`, or `#outOfBounds` when `fid` is missing.
+source_map_line_col(sm: SourceMap, fid: FileIdx, off: ByteOff) -> LineCol
+  | #outOfBounds = match source_map_get(sm, fid) {
+  #outOfBounds -> #outOfBounds,
+  sf -> line_index_col_at(sf.lines, sf.content, byte_off_raw(off)),
+};

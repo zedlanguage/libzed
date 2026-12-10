@@ -1,382 +1,225 @@
-// Pure-Zed POSIX ustar / PAX (`x`/`g`) / GNU longname (`L`) / V7 tar reader and canonical
-// `ustar` builder (`libzed::codec::tar`, `PortCaps = []`). Fails closed on bad checksums,
-// negative/overflow base-256 sizes, dangling PAX/L metadata, traversal, and size limits.
+// Pure-Zed POSIX ustar / PAX (`x`/`g`) / GNU longname (`L`) / V7 tar reader and
+// canonical `ustar` archive builder (`libzed::codec::tar`, `PortCaps = []`).
+//
+// Preserves fail-closed security invariants on every archive block:
+// - Rejects corrupt header checksums (`#corruptChecksum`).
+// - Rejects truncated headers/bodies, negative or overflowing GNU base-256 sizes,
+//   malformed PAX records, and dangling `L`/`x` metadata preceding EOF (`#badTar`).
+// - Enforces `archive_validate_path` against traversal, leading slashes, and NUL
+//   bytes (`#unsafeArchivePath`), plus `ArchiveLimits` caps (`#limitExceeded`).
+// - Delegates 512-byte wire header parsing/serialization to `src.codec.tar.header`.
 
 import src.codec.archive_base.{
-    ArchiveEntry,
-    ArchiveLimits,
-    archive_empty_entries,
-    archive_limits_default,
-    archive_trim_nul,
-    archive_validate_path,
-};
-import src.codec.crc.{
-    codec_append,
-    codec_append_slice,
-    codec_empty,
-    codec_get_u8,
-    codec_set_i,
-    codec_slice_bytes,
-    codec_zeros,
+  ArchiveEntry,
+  ArchiveLimits,
+  archive_empty_entries,
+  archive_limits_default,
+  archive_trim_nul,
+  archive_validate_path,
 };
 
-local tar_block_is_zero(data: [int], pos: int) -> bool =
-    loop {
-        initial i = 0; initial ok = true;
-        while i < 512 && ok;
-        ok' = codec_get_u8(data, pos + i) == 0;
-        i' = i + 1;
-    }.ok;
+import src.codec.crc.{codec_append, codec_empty, codec_get_u8, codec_slice_bytes, codec_zeros};
 
-// Parse octal or positive GNU base-256 field; fail closed on negative/overflow base-256.
-local tar_parse_octal(data: [int], start: int, len: int) -> int | #badTar =
-    if len <= 0 || start + len > data.len {
-        #badTar
-    } else {
-        local b0 = codec_get_u8(data, start);
-        if bitAnd(b0, 128) != 0 {
-            if b0 != 128 {
-                #badTar
-            } else {
-                local hi_end = if len > 7 { len - 7 } else { 1 };
-                local st = loop {
-                    initial i = 1; initial acc = 0; initial bad = false;
-                    while i < len && !bad;
-                    local b = codec_get_u8(data, start + i);
-                    if i < hi_end && b != 0 {
-                        bad' = true; acc' = acc;
-                    } else {
-                        bad' = false; acc' = acc * 256 + b;
-                    };
-                    i' = i + 1;
-                };
-                if st.bad || st.acc < 0 || st.acc > 4503599627370495 { #badTar } else { st.acc }
-            }
-        } else {
-            local st = loop {
-                initial i = 0; initial acc = 0; initial started = false; initial done = false; initial bad = false;
-                while i < len && !done && !bad;
-                local b = codec_get_u8(data, start + i);
-                if b == 0 || b == 32 {
-                    done' = started; started' = started; acc' = acc; bad' = false;
-                } else if b >= 48 && b <= 55 {
-                    acc' = acc * 8 + (b - 48); started' = true; done' = false; bad' = false;
-                } else {
-                    bad' = true; started' = started; done' = false; acc' = acc;
-                };
-                i' = i + 1;
-            };
-            if st.bad { #badTar } else { st.acc }
-        }
-    };
-
-// Verifies tar header checksum accepting unsigned and legacy signed byte sums (bytes 148..156 as spaces).
-local tar_verify_checksum(data: [int], pos: int) -> bool =
-    match tar_parse_octal(data, pos + 148, 8) {
-        #badTar -> false,
-        want -> {
-            local sums = loop {
-                initial i = 0; initial u_sum = 0; initial s_sum = 0;
-                while i < 512;
-                local b = if i >= 148 && i < 156 { 32 } else { codec_get_u8(data, pos + i) };
-                local sb = if b >= 128 { b - 256 } else { b };
-                u_sum' = u_sum + b;
-                s_sum' = s_sum + sb;
-                i' = i + 1;
-            };
-            want == sums.u_sum || want == sums.s_sum
-        },
-    };
-
-local tar_parse_pax_uint(payload: [int], start: int, end: int) -> int | #badTar =
-    if start >= end {
-        #badTar
-    } else {
-        local st = loop {
-            initial k = start; initial acc = 0; initial bad = false;
-            while k < end && !bad;
-            local d = codec_get_u8(payload, k) - 48;
-            if d < 0 || d > 9 || acc > 450359962737049 {
-                bad' = true; acc' = acc;
-            } else {
-                bad' = false; acc' = acc * 10 + d;
-            };
-            k' = k + 1;
-        };
-        if st.bad { #badTar } else { st.acc }
-    };
-
-local tar_pax_has_eq(payload: [int], start: int, end: int) -> bool =
-    loop {
-        initial k = start; initial found = false;
-        while k < end && !found;
-        found' = codec_get_u8(payload, k) == 61;
-        k' = k + 1;
-    }.found;
-
-// Strict PAX extended header parser (`<len> <key>=<val>\n`), failing closed on malformed records.
-local tar_parse_pax(payload: [int]) -> ([int], int) | #badTar = {
-    local st = loop {
-        initial p = 0; initial path = codec_empty(); initial sz = -1; initial bad = false;
-        while p < payload.len && !bad;
-        local sp = loop {
-            initial i = p; initial acc = 0; initial digits = 0; initial done = false; initial err = false;
-            while i < payload.len && !done && !err;
-            local b = codec_get_u8(payload, i);
-            if b == 32 {
-                done' = true; err' = digits == 0; acc' = acc; digits' = digits; i' = i + 1;
-            } else if b >= 48 && b <= 57 && acc <= 100000000 {
-                acc' = acc * 10 + (b - 48); digits' = digits + 1; done' = false; err' = false; i' = i + 1;
-            } else {
-                err' = true; done' = false; acc' = 0; digits' = digits; i' = i + 1;
-            }
-        };
-        local rec_len = sp.acc;
-        local rec_end = p + rec_len;
-        if sp.err || !sp.done || rec_len <= 0 || rec_end > payload.len || sp.i >= rec_end - 1
-            || codec_get_u8(payload, rec_end - 1) != 10 || !tar_pax_has_eq(payload, sp.i, rec_end - 1)
-        {
-            bad' = true; p' = payload.len; path' = path; sz' = sz;
-        } else {
-            local val_end = rec_end - 1;
-            local is_path = sp.i + 5 <= val_end
-                && codec_get_u8(payload, sp.i) == 112 && codec_get_u8(payload, sp.i + 1) == 97
-                && codec_get_u8(payload, sp.i + 2) == 116 && codec_get_u8(payload, sp.i + 3) == 104
-                && codec_get_u8(payload, sp.i + 4) == 61;
-            local is_size = sp.i + 5 <= val_end
-                && codec_get_u8(payload, sp.i) == 115 && codec_get_u8(payload, sp.i + 1) == 105
-                && codec_get_u8(payload, sp.i + 2) == 122 && codec_get_u8(payload, sp.i + 3) == 101
-                && codec_get_u8(payload, sp.i + 4) == 61;
-            if is_size {
-                match tar_parse_pax_uint(payload, sp.i + 5, val_end) {
-                    #badTar -> { bad' = true; p' = payload.len; path' = path; sz' = sz; },
-                    nv -> { bad' = false; p' = rec_end; path' = path; sz' = nv; },
-                }
-            } else {
-                bad' = false; p' = rec_end; sz' = sz;
-                path' = if is_path { codec_slice_bytes(payload, sp.i + 5, val_end - (sp.i + 5)) } else { path };
-            }
-        }
-    };
-    if st.bad { #badTar } else { (st.path, st.sz) }
+import src.codec.tar.header.{
+  tar_block_is_zero,
+  tar_join_ustar_name,
+  tar_make_header,
+  tar_parse_octal,
+  tar_parse_pax,
+  tar_verify_checksum,
 };
 
-local tar_join_ustar_name(data: [int], pos: int) -> [int] = {
-    local name = archive_trim_nul(data, pos, 100);
-    local is_ustar = codec_get_u8(data, pos + 257) == 117
-        && codec_get_u8(data, pos + 258) == 115
-        && codec_get_u8(data, pos + 259) == 116
-        && codec_get_u8(data, pos + 260) == 97
-        && codec_get_u8(data, pos + 261) == 114;
-    if !is_ustar {
-        name
-    } else {
-        local pref = archive_trim_nul(data, pos + 345, 155);
-        if pref.len == 0 { name } else { codec_append(pref.push(47), name) }
-    }
-};
-
+/// Incremental scanner state threaded across 512-byte TAR blocks during `tar_unpack`.
+/// Tracks pending per-entry (`L`/`x`) and global (`g`) overrides, accumulated output
+/// byte totals, terminal completion flag, and structured error code (`0..=4`).
 struct TarScan {
-    pos: int,
-    entries: [ArchiveEntry],
-    total_bytes: int,
-    next_path: [int],
-    next_size: int,
-    glob_path: [int],
-    glob_size: int,
-    done: bool,
-    err: int,
+  pos: int,
+  entries: [ArchiveEntry],
+  total_bytes: int,
+  next_path: [int],
+  next_size: int,
+  glob_path: [int],
+  glob_size: int,
+  done: bool,
+  err: int,
 }
 
-local tar_step_meta(cur: TarScan, data: [int], limits: ArchiveLimits, tflag: int, hdr_sz: int) -> TarScan = {
-    local padded = ((hdr_sz + 511) div 512) * 512;
-    local dstart = cur.pos + 512;
-    if hdr_sz > limits.max_uncompressed_bytes {
-        cur with { err = 4 }
-    } else if dstart + padded > data.len {
-        cur with { err = 1 }
-    } else if tflag == 76 {
-        cur with { pos = dstart + padded, next_path = archive_trim_nul(data, dstart, hdr_sz) }
-    } else {
-        match tar_parse_pax(codec_slice_bytes(data, dstart, hdr_sz)) {
-            #badTar -> cur with { err = 1 },
-            pax -> if tflag == 120 {
-                local np = if pax[0].len > 0 { pax[0] } else { cur.next_path };
-                local ns = if pax[1] >= 0 { pax[1] } else { cur.next_size };
-                cur with { pos = dstart + padded, next_path = np, next_size = ns }
-            } else {
-                local gp = if pax[0].len > 0 { pax[0] } else { cur.glob_path };
-                local gs = if pax[1] >= 0 { pax[1] } else { cur.glob_size };
-                cur with { pos = dstart + padded, glob_path = gp, glob_size = gs }
-            },
+/// Processes a metadata extension block (`'L'` = 76 GNU longname, `'x'` = 120 PAX
+/// per-entry header, `'g'` = 103 PAX global header), updating pending overrides in `cur`.
+local tar_step_meta(cur: TarScan, data: [int], limits: ArchiveLimits, tflag: int, hdr_sz: int) -> TarScan {
+  // Metadata payloads are padded to the next 512-byte TAR block boundary.
+  padded = (hdr_sz + 511) div 512 * 512;
+  dstart = cur.pos + 512;
+  if hdr_sz > limits.max_uncompressed_bytes { cur with { err = 4 } } else if dstart + padded > data.len {
+    cur with { err = 1 }
+  } else if tflag == 76 {
+    // GNU `'L'` longname payload holds the NUL-terminated path for the next entry.
+    cur with { pos = dstart + padded, next_path = archive_trim_nul(data, dstart, hdr_sz) }
+  } else {
+    // PAX `'x'` (per-entry) or `'g'` (global) extended header key/value payload.
+    match tar_parse_pax(codec_slice_bytes(data, dstart, hdr_sz)) {
+      #badTar -> cur with { err = 1 },
+      pax -> {
+        pax_path = pax[0];
+        pax_has_sz = pax[1];
+        pax_sz = pax[2];
+        if tflag == 120 {
+          // Per-entry PAX overrides preserve any earlier `L` path if `path=` is absent.
+          np = if pax_path.len > 0 { pax_path } else { cur.next_path };
+          ns = if pax_has_sz { pax_sz } else { cur.next_size };
+          cur with { pos = dstart + padded, next_path = np, next_size = ns }
+        } else {
+          // Global PAX `'g'` overrides persist across subsequent entries.
+          gp = if pax_path.len > 0 { pax_path } else { cur.glob_path };
+          gs = if pax_has_sz { pax_sz } else { cur.glob_size };
+          cur with { pos = dstart + padded, glob_path = gp, glob_size = gs }
         }
+      },
     }
-};
+  }
+}
 
-local tar_step_entry(cur: TarScan, data: [int], limits: ArchiveLimits, tflag: int, hdr_sz: int) -> TarScan = {
-    local sz = if cur.next_size >= 0 { cur.next_size } else if cur.glob_size >= 0 { cur.glob_size } else { hdr_sz };
-    local padded = ((sz + 511) div 512) * 512;
-    local dstart = cur.pos + 512;
-    if dstart + padded > data.len {
-        cur with { err = 1 }
+/// Consumes a regular file, directory, or skipped non-file entry block after resolving
+/// per-entry (`L`/`x`) and global (`g`) path/size overrides and enforcing all limits.
+local tar_step_entry(cur: TarScan, data: [int], limits: ArchiveLimits, tflag: int, hdr_sz: int) -> TarScan {
+  // Precedence: per-entry PAX size -> global PAX size -> 512-byte header size.
+  sz = if cur.next_size >= 0 { cur.next_size } else if cur.glob_size >= 0 { cur.glob_size } else { hdr_sz };
+  padded = (sz + 511) div 512 * 512;
+  dstart = cur.pos + 512;
+  if dstart + padded > data.len { cur with { err = 1 } } else {
+    // Precedence: per-entry `L`/`x` path -> global `g` path -> ustar `prefix/name`.
+    raw_p = if cur.next_path.len > 0 { cur.next_path } else if cur.glob_path.len > 0 { cur.glob_path } else {
+      tar_join_ustar_name(data, cur.pos)
+    };
+    // Typeflag `'5'` (53) denotes a directory; strip a single trailing `'/'` (47).
+    is_dir = tflag == 53;
+    clean_p = if is_dir && raw_p.len > 1 && codec_get_u8(raw_p, raw_p.len - 1) == 47 {
+      raw_p.slice(0, raw_p.len - 1)
+    } else { raw_p };
+    if !archive_validate_path(clean_p) { cur with { err = 3 } } else if cur.entries.len
+      >= limits.max_entry_count
+      || cur.total_bytes + sz > limits.max_uncompressed_bytes {
+      cur with { err = 4 }
+    } else if tflag is int[0, 48, 53] {
+      // Emit regular file (`'\0'` = 0 or `'0'` = 48) or directory (`'5'` = 53).
+      body = if is_dir { codec_empty() } else { codec_slice_bytes(data, dstart, sz) };
+      cur with {
+        pos = dstart + padded,
+        entries = cur.entries.push(ArchiveEntry(path: clean_p, data: body, is_dir:)),
+        total_bytes = cur.total_bytes + body.len,
+        next_path = codec_empty(),
+        next_size = -1,
+      }
     } else {
-        local raw_p = if cur.next_path.len > 0 {
-            cur.next_path
-        } else if cur.glob_path.len > 0 {
-            cur.glob_path
-        } else {
-            tar_join_ustar_name(data, cur.pos)
-        };
-        local is_dir = tflag == 53;
-        local clean_p = if is_dir && raw_p.len > 1 && codec_get_u8(raw_p, raw_p.len - 1) == 47 {
-            raw_p.slice(0, raw_p.len - 1)
-        } else { raw_p };
-        if !archive_validate_path(clean_p) {
-            cur with { err = 3 }
-        } else if cur.entries.len >= limits.max_entry_count
-            || cur.total_bytes + sz > limits.max_uncompressed_bytes
-        {
-            cur with { err = 4 }
-        } else if tflag == 0 || tflag == 48 || tflag == 53 {
-            local body = if is_dir { codec_empty() } else { codec_slice_bytes(data, dstart, sz) };
-            cur with {
-                pos = dstart + padded,
-                entries = cur.entries.push(ArchiveEntry(path: clean_p, data: body, is_dir: is_dir)),
-                total_bytes = cur.total_bytes + body.len,
-                next_path = codec_empty(),
-                next_size = -1,
-            }
-        } else {
-            cur with { pos = dstart + padded, next_path = codec_empty(), next_size = -1 }
-        }
+      // Skip other POSIX entry kinds (symlinks, fifos) while clearing pending overrides.
+      cur with { pos = dstart + padded, next_path = codec_empty(), next_size = -1 }
     }
+  }
+}
+
+/// Advances `TarScan` by one 512-byte header block plus its padded payload, failing
+/// closed on truncated tails, dangling `L`/`x` overrides at EOF, or bad checksums.
+local tar_step(cur: TarScan, data: [int], limits: ArchiveLimits) -> TarScan = if cur.pos == data.len {
+  // Reaching EOF with unconsumed per-entry `L`/`x` metadata is a malformed archive.
+  if cur.next_path.len > 0 || cur.next_size >= 0 { cur with { err = 1 } } else { cur with { done = true } }
+} else if cur.pos + 512 > data.len {
+  // Non-empty trailing fragment shorter than one 512-byte TAR block fails closed.
+  cur with { err = 1 }
+} else if tar_block_is_zero(data, cur.pos) {
+  // Zero sentinel block marks end-of-archive; reject dangling `L`/`x` metadata.
+  if cur.next_path.len > 0 || cur.next_size >= 0 { cur with { err = 1 } } else { cur with { done = true } }
+} else if !tar_verify_checksum(data, cur.pos) { cur with { err = 2 } } else {
+  match tar_parse_octal(data, cur.pos + 124, 12) {
+    #badTar -> cur with { err = 1 },
+    hdr_sz -> {
+      tflag = codec_get_u8(data, cur.pos + 156);
+      // Dispatch metadata extension headers (`'L'`=76, `'g'`=103, `'x'`=120).
+      if tflag is int[76, 103, 120] { tar_step_meta(cur, data, limits, tflag, hdr_sz) } else {
+        tar_step_entry(cur, data, limits, tflag, hdr_sz)
+      }
+    },
+  }
 };
 
-local tar_step(cur: TarScan, data: [int], limits: ArchiveLimits) -> TarScan =
-    if cur.pos == data.len {
-        if cur.next_path.len > 0 || cur.next_size >= 0 { cur with { err = 1 } } else { cur with { done = true } }
-    } else if cur.pos + 512 > data.len {
-        cur with { err = 1 }
-    } else if tar_block_is_zero(data, cur.pos) {
-        if cur.next_path.len > 0 || cur.next_size >= 0 { cur with { err = 1 } } else { cur with { done = true } }
-    } else if !tar_verify_checksum(data, cur.pos) {
-        cur with { err = 2 }
+/// Unpacks a POSIX ustar / PAX (`x`/`g`) / GNU longname (`L`) / V7 tar stream under
+/// `limits`, returning normalized `ArchiveEntry` items or a fail-closed error atom
+/// (`#badTar`, `#corruptChecksum`, `#unsafeArchivePath`, `#limitExceeded`).
+tar_unpack(data: [int], limits: ArchiveLimits) -> [ArchiveEntry]
+  | #badTar
+  | #corruptChecksum
+  | #unsafeArchivePath
+  | #limitExceeded = if data.len == 0 { #badTar } else {
+  init_st = TarScan(
+    pos: 0,
+    entries: archive_empty_entries(),
+    total_bytes: 0,
+    next_path: codec_empty(),
+    next_size: -1,
+    glob_path: codec_empty(),
+    glob_size: -1,
+    done: false,
+    err: 0,
+  );
+  fin = loop {
+    initial .cur = init_st;
+    while !cur.done && cur.err == 0;
+    cur' = tar_step(cur, data, limits);
+  }.cur;
+  // Translate the internal error code into the public fail-closed union atom.
+  match fin.err {
+    1 -> #badTar,
+    2 -> #corruptChecksum,
+    3 -> #unsafeArchivePath,
+    4 -> #limitExceeded,
+    _ -> fin.entries,
+  }
+};
+
+/// Emits a canonical POSIX `ustar` archive terminated by two 512-byte zero blocks.
+/// Automatically inserts a GNU `'L'` (`././@LongLink`) metadata header whenever an
+/// entry path exceeds the 100-byte ustar `name` field. Rejects unsafe paths with
+/// `#unsafeArchivePath`.
+tar_pack(entries: [ArchiveEntry]) -> [int] | #unsafeArchivePath {
+  st = loop {
+    initial i = 0;
+    initial .out = codec_empty();
+    initial .bad = false;
+    while i < entries.len && !bad;
+    e = entries[i] else #outOfBounds -> ArchiveEntry(path: codec_empty(), data: codec_empty(), is_dir: false);
+    if !archive_validate_path(e.path) {
+      bad' = true;
     } else {
-        match tar_parse_octal(data, cur.pos + 124, 12) {
-            #badTar -> cur with { err = 1 },
-            hdr_sz -> {
-                local tflag = codec_get_u8(data, cur.pos + 156);
-                if tflag == 76 || tflag == 120 || tflag == 103 {
-                    tar_step_meta(cur, data, limits, tflag, hdr_sz)
-                } else {
-                    tar_step_entry(cur, data, limits, tflag, hdr_sz)
-                }
-            },
-        }
+      // Emit a GNU longname (`L`) header + NUL-terminated path when `path.len > 100`.
+      o0 = if e.path.len > 100 {
+        lp = e.path.push(0);
+        // Canonical GNU longlink sentinel name `"././@LongLink"`.
+        long_tag = [46, 47, 46, 47, 64, 76, 111, 110, 103, 76, 105, 110, 107];
+        lh = tar_make_header(long_tag, codec_empty(), lp.len, 76);
+        lpad = (512 - lp.len mod 512) mod 512;
+        codec_append(codec_append(codec_append(out, lh), lp), codec_zeros(lpad))
+      } else { out };
+      // Directory entries carry typeflag `'5'` (53) and zero payload bytes.
+      tflag = if e.is_dir { 53 } else { 48 };
+      body = if e.is_dir { codec_empty() } else { e.data };
+      hdr = tar_make_header(e.path, codec_empty(), body.len, tflag);
+      pad = (512 - body.len mod 512) mod 512;
+      out' = codec_append(codec_append(codec_append(o0, hdr), body), codec_zeros(pad));
     };
+    i' = i + 1;
+  };
+  // Append the standard two 512-byte NUL end-of-archive sentinel blocks (1024 bytes).
+  if st.bad { #unsafeArchivePath } else { codec_append(st.out, codec_zeros(1024)) }
+}
 
-/// Unpacks ustar/PAX/GNU-longname/V7 tar under `limits` (`#badTar`/`#corruptChecksum`/`#unsafeArchivePath`).
-tar_unpack(
-    data: [int],
-    limits: ArchiveLimits,
-) -> [ArchiveEntry] | #badTar | #corruptChecksum | #unsafeArchivePath | #limitExceeded =
-    if data.len == 0 {
-        #badTar
-    } else {
-        local init_st = TarScan(
-            pos: 0, entries: archive_empty_entries(), total_bytes: 0,
-            next_path: codec_empty(), next_size: -1, glob_path: codec_empty(), glob_size: -1,
-            done: false, err: 0,
-        );
-        local fin = loop {
-            initial cur = init_st;
-            while !cur.done && cur.err == 0;
-            cur' = tar_step(cur, data, limits);
-        }.cur;
-        if fin.err == 1 {
-            #badTar
-        } else if fin.err == 2 {
-            #corruptChecksum
-        } else if fin.err == 3 {
-            #unsafeArchivePath
-        } else if fin.err == 4 {
-            #limitExceeded
-        } else {
-            fin.entries
-        }
-    };
+/// Convenience helper packing a single regular file `(path, data)` into a canonical ustar
+/// archive (`#unsafeArchivePath` if `path` violates traversal guards).
+tar_pack_single(path: [int], data: [int]) -> [int] | #unsafeArchivePath = tar_pack(
+  [ArchiveEntry(path:, data:, is_dir: false)],
+);
 
-local tar_write_octal(hdr: [int], off: int, width: int, val: int) -> [int] = {
-    local h1 = codec_set_i(hdr, off + width - 1, 0);
-    loop {
-        initial i = width - 2; initial v = val; initial h = h1;
-        while i >= 0;
-        h' = codec_set_i(h, off + i, 48 + (v mod 8));
-        v' = v div 8;
-        i' = i - 1;
-    }.h
-};
-
-local tar_write_bytes(hdr: [int], off: int, src: [int], max_len: int) -> [int] = {
-    local n = if src.len < max_len { src.len } else { max_len };
-    loop {
-        initial i = 0; initial h = hdr;
-        while i < n;
-        h' = codec_set_i(h, off + i, codec_get_u8(src, i));
-        i' = i + 1;
-    }.h
-};
-
-local tar_make_header(name: [int], prefix: [int], sz: int, tflag: int) -> [int] = {
-    local h0 = codec_zeros(512);
-    local h1 = tar_write_bytes(h0, 0, name, 100);
-    local mode = if tflag == 53 { 493 } else { 420 };
-    local h2 = tar_write_octal(tar_write_octal(tar_write_octal(h1, 100, 8, mode), 108, 8, 0), 116, 8, 0);
-    local h3 = tar_write_octal(tar_write_octal(h2, 124, 12, sz), 136, 12, 0);
-    local h4 = tar_write_bytes(h3, 148, [32, 32, 32, 32, 32, 32, 32, 32], 8);
-    local h5 = codec_set_i(h4, 156, tflag);
-    local h6 = tar_write_bytes(h5, 257, [117, 115, 116, 97, 114, 0, 48, 48], 8);
-    local h7 = tar_write_bytes(h6, 345, prefix, 155);
-    local csum = loop {
-        initial i = 0; initial s = 0;
-        while i < 512;
-        s' = s + codec_get_u8(h7, i);
-        i' = i + 1;
-    }.s;
-    local h8 = tar_write_octal(h7, 148, 7, csum);
-    codec_set_i(h8, 155, 32)
-};
-
-/// Emits a canonical POSIX `ustar` archive (adds GNU `L` longname headers for paths `> 100` bytes).
-tar_pack(entries: [ArchiveEntry]) -> [int] | #unsafeArchivePath = {
-    local st = loop {
-        initial i = 0; initial out = codec_empty(); initial bad = false;
-        while i < entries.len && !bad;
-        local e = entries[i] else #outOfBounds -> ArchiveEntry(path: codec_empty(), data: codec_empty(), is_dir: false);
-        if !archive_validate_path(e.path) {
-            bad' = true; out' = out; i' = i + 1;
-        } else {
-            local o0 = if e.path.len > 100 {
-                local lp = e.path.push(0);
-                local lh = tar_make_header([46, 47, 46, 47, 64, 76, 111, 110, 103, 76, 105, 110, 107], codec_empty(), lp.len, 76);
-                local lpad = (512 - (lp.len mod 512)) mod 512;
-                codec_append(codec_append(codec_append(out, lh), lp), codec_zeros(lpad))
-            } else { out };
-            local tflag = if e.is_dir { 53 } else { 48 };
-            local body = if e.is_dir { codec_empty() } else { e.data };
-            local hdr = tar_make_header(e.path, codec_empty(), body.len, tflag);
-            local pad = (512 - (body.len mod 512)) mod 512;
-            out' = codec_append(codec_append(codec_append(o0, hdr), body), codec_zeros(pad));
-            bad' = false; i' = i + 1;
-        }
-    };
-    if st.bad { #unsafeArchivePath } else { codec_append(st.out, codec_zeros(1024)) }
-};
-
-tar_pack_single(path: [int], data: [int]) -> [int] | #unsafeArchivePath =
-    tar_pack([ArchiveEntry(path: path, data: data, is_dir: false)]);
-
-tar_unpack_default(
-    data: [int],
-) -> [ArchiveEntry] | #badTar | #corruptChecksum | #unsafeArchivePath | #limitExceeded =
-    tar_unpack(data, archive_limits_default());
+/// Convenience helper unpacking `data` with `archive_limits_default()`.
+tar_unpack_default(data: [int]) -> [ArchiveEntry]
+  | #badTar
+  | #corruptChecksum
+  | #unsafeArchivePath
+  | #limitExceeded = tar_unpack(data, archive_limits_default());

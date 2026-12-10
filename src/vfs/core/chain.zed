@@ -1,0 +1,301 @@
+// Nested `!/` chain resolution engine and recursive-walk probing helpers
+// (`libzed::vfs::core::chain`, `PortCaps = []`).
+//
+// Isolates nested container traversal helpers from `VfsContext` and `VfsWalkItem` definitions
+// in `src.vfs.core`:
+//   - `vfs_resolve_chain_impl`: resolves multi-hop `outer.zip!/inner.tar!/leaf.txt` chains
+//     strictly iteratively while staying zero-copy across stored chains and charging one
+//     nesting depth level per intermediate container hop.
+//   - `vfs_join_vpath` / `vfs_should_probe_nested`: virtual path `!/` joining and
+//     case-insensitive archive extension probing for `vfs_walk_recursive`.
+//   - `vfs_open_for_walk` / `vfs_open_child_for_walk`: error-collapsing adapters keeping the
+//     iterative DFS walk loops concise and free of redundant error carry-forward.
+//
+// Pure, zero ambient capabilities (`PortCaps = []`).
+
+import src.codec.crc.{codec_append, codec_empty, codec_get_u8};
+
+import src.vfs.container.{VfsState, vfs_open_entry, vfs_open_slice};
+
+import src.vfs.policy.{VFS_HINT_NESTED, vfs_allowance_enter_nested};
+
+import src.vfs.slice.{VfsSlice, vfs_split_chain};
+
+import src.vfs.zip_view.{VfsEntryRec, VfsMount};
+
+/// Opens one intermediate container entry `seg` inside mounted archive `m` with `VFS_HINT_NESTED`
+/// (`expected_reads = 2` so compressed nested containers are materialized for mount + reads).
+/// Returns `(child_slice, next_state, err_code)` where `err_code == 0` signals success and
+/// `1..=19` encodes the exact typed error atom for `vfs_map_chain_err`.
+local vfs_chain_open_child(m: VfsMount, cur_slice: VfsSlice, next_st: VfsState, seg: [int]) -> (
+  VfsSlice,
+  VfsState,
+  int[0..=19],
+) = match vfs_open_entry(m, seg, VFS_HINT_NESTED(), 2, next_st) {
+  // Path / lookup / bounds failures inside the intermediate container.
+  #unsafeArchivePath -> (cur_slice, next_st, 13),
+  #entryNotFound -> (cur_slice, next_st, 17),
+  #notAFile -> (cur_slice, next_st, 18),
+  #outOfBounds -> (cur_slice, next_st, 19),
+  // Format, codec, integrity, budget, and capability failures.
+  #badZip -> (cur_slice, next_st, 2),
+  #badRar -> (cur_slice, next_st, 4),
+  #unsupportedRarMethod -> (cur_slice, next_st, 11),
+  #corruptChecksum -> (cur_slice, next_st, 14),
+  #limitExceeded -> (cur_slice, next_st, 15),
+  #missingTempDirCap -> (cur_slice, next_st, 16),
+  // Success: advance chain cursor to the extracted child container slice.
+  child -> (child[0], child[1], 0),
+};
+
+/// Advances a `!/` chain by one intermediate container hop: mounts `cur_slice`, charges one
+/// nesting depth level against `allowance.cfg.max_nesting_depth`, and extracts the child
+/// container slice named `seg`.
+/// Stored nested chains remain strictly zero-copy across every hop (`bytes_copied_to_mem == 0`).
+local vfs_chain_step(cur_slice: VfsSlice, cur_st: VfsState, seg: [int]) -> (
+  VfsSlice,
+  VfsState,
+  int[0..=19],
+) = match vfs_open_slice(cur_slice, cur_st) {
+  // Container mount errors mapped onto the shared `1..=16` status range.
+  #notAContainer -> (cur_slice, cur_st, 1),
+  #badZip -> (cur_slice, cur_st, 2),
+  #badTar -> (cur_slice, cur_st, 3),
+  #badRar -> (cur_slice, cur_st, 4),
+  #badGzip -> (cur_slice, cur_st, 5),
+  #badBzip2 -> (cur_slice, cur_st, 6),
+  #badXz -> (cur_slice, cur_st, 7),
+  #badDeflate -> (cur_slice, cur_st, 8),
+  #encryptedArchive -> (cur_slice, cur_st, 9),
+  #unsupportedMethod -> (cur_slice, cur_st, 10),
+  #unsupportedRarMethod -> (cur_slice, cur_st, 11),
+  #unsupportedCompression -> (cur_slice, cur_st, 12),
+  #unsafeArchivePath -> (cur_slice, cur_st, 13),
+  #corruptChecksum -> (cur_slice, cur_st, 14),
+  #limitExceeded -> (cur_slice, cur_st, 15),
+  #missingTempDirCap -> (cur_slice, cur_st, 16),
+  // Charge one nesting depth level before descending into the intermediate child entry.
+  opened -> match vfs_allowance_enter_nested(opened[1].allowance) {
+    #limitExceeded -> (cur_slice, opened[1], 15),
+    na -> vfs_chain_open_child(opened[0], cur_slice, opened[1] with { allowance = na }, seg),
+  },
+};
+
+/// Exhaustively maps a non-zero intermediate chain error code (`1..=19`) back to its exact
+/// typed error atom with zero wildcards.
+/// Codes `1..=16` correspond to `vfs_open_slice` errors; `17..=19` to `vfs_open_entry` lookups.
+local vfs_map_chain_err(code: int[1..=19]) -> (VfsSlice, VfsState)
+  | #notAContainer
+  | #badZip
+  | #badTar
+  | #badRar
+  | #badGzip
+  | #badBzip2
+  | #badXz
+  | #badDeflate
+  | #encryptedArchive
+  | #unsupportedMethod
+  | #unsupportedRarMethod
+  | #unsupportedCompression
+  | #unsafeArchivePath
+  | #entryNotFound
+  | #notAFile
+  | #outOfBounds
+  | #corruptChecksum
+  | #limitExceeded
+  | #missingTempDirCap = match code {
+  // Format & container sniff/parse errors (`1..=8`).
+  1 -> #notAContainer,
+  2 -> #badZip,
+  3 -> #badTar,
+  4 -> #badRar,
+  5 -> #badGzip,
+  6 -> #badBzip2,
+  7 -> #badXz,
+  8 -> #badDeflate,
+  // Encryption & unsupported codec errors (`9..=12`).
+  9 -> #encryptedArchive,
+  10 -> #unsupportedMethod,
+  11 -> #unsupportedRarMethod,
+  12 -> #unsupportedCompression,
+  // Security, integrity, budget, and capability errors (`13..=16`).
+  13 -> #unsafeArchivePath,
+  14 -> #corruptChecksum,
+  15 -> #limitExceeded,
+  16 -> #missingTempDirCap,
+  // Entry lookup and slice-bounds errors (`17..=19`).
+  17 -> #entryNotFound,
+  18 -> #notAFile,
+  19 -> #outOfBounds,
+};
+
+/// Resolves a nested `!/` chain (`inner.zip!/nested.tar!/hello.txt`) over `root_slice`,
+/// staying zero-copy across stored chains and enforcing nesting/inflation budgets.
+/// Intermediate segments always open with `VFS_HINT_NESTED`; the final leaf segment uses
+/// the caller-provided `leaf_hint` and `expected_reads`.
+vfs_resolve_chain_impl(
+  root_slice: VfsSlice,
+  chain: [int],
+  leaf_hint: int,
+  expected_reads: int,
+  st0: VfsState,
+) -> (VfsSlice, VfsState)
+  | #notAContainer
+  | #badZip
+  | #badTar
+  | #badRar
+  | #badGzip
+  | #badBzip2
+  | #badXz
+  | #badDeflate
+  | #encryptedArchive
+  | #unsupportedMethod
+  | #unsupportedRarMethod
+  | #unsupportedCompression
+  | #unsafeArchivePath
+  | #entryNotFound
+  | #notAFile
+  | #outOfBounds
+  | #corruptChecksum
+  | #limitExceeded
+  | #missingTempDirCap = match vfs_split_chain(chain) {
+  #unsafeArchivePath -> #unsafeArchivePath,
+  segs -> {
+    last_i = segs.len - 1;
+    // Resolve every intermediate container hop `0 .. last_i - 1` strictly iteratively.
+    step_res = loop {
+      initial i = 0;
+      initial .cur_slice = root_slice;
+      initial .cur_st = st0;
+      initial .err: int[0..=19] = 0;
+      while i < last_i && err == 0;
+      seg = segs[i] else #outOfBounds -> codec_empty();
+      step = vfs_chain_step(cur_slice, cur_st, seg);
+      cur_slice' = step[0];
+      cur_st' = step[1];
+      err' = step[2];
+      i' = i + 1;
+    };
+    err_code = step_res.err;
+    if err_code >= 1 {
+      // Translate the first intermediate error (`int[1..=19]`) back into the union return type.
+      vfs_map_chain_err(err_code)
+    } else {
+      // Mount the innermost container and open the leaf entry with caller-supplied hint.
+      leaf_seg = segs[last_i] else #outOfBounds -> codec_empty();
+      match vfs_open_slice(step_res.cur_slice, step_res.cur_st) {
+        #notAContainer -> #notAContainer,
+        #badZip -> #badZip,
+        #badTar -> #badTar,
+        #badRar -> #badRar,
+        #badGzip -> #badGzip,
+        #badBzip2 -> #badBzip2,
+        #badXz -> #badXz,
+        #badDeflate -> #badDeflate,
+        #encryptedArchive -> #encryptedArchive,
+        #unsupportedMethod -> #unsupportedMethod,
+        #unsupportedRarMethod -> #unsupportedRarMethod,
+        #unsupportedCompression -> #unsupportedCompression,
+        #unsafeArchivePath -> #unsafeArchivePath,
+        #corruptChecksum -> #corruptChecksum,
+        #limitExceeded -> #limitExceeded,
+        #missingTempDirCap -> #missingTempDirCap,
+        fin_m -> vfs_open_entry(fin_m[0], leaf_seg, leaf_hint, expected_reads, fin_m[1]),
+      }
+    }
+  },
+};
+
+/// Joins a container walk prefix with a normalized entry name using the `!/` (`33, 47`) separator.
+/// At depth 0 (`prefix.len == 0`), returns `name` directly with zero extra allocation.
+vfs_join_vpath(prefix: [int], name: [int]) -> [int] = if prefix.len == 0 { name } else {
+  codec_append(prefix.push(33).push(47), name)
+};
+
+/// Lowercases an ASCII uppercase byte `'A'..'Z'` (`65..=90`); leaves all other bytes unchanged.
+local vfs_ascii_lower(b: int) -> int = if b is int[65..=90] { b + 32 } else { b };
+
+/// Case-insensitive 4-byte ASCII suffix match used for `.zip`, `.tar`, `.rar`, `.jar`, `.whl`, `.bz2`.
+local vfs_ends_with_4(p: [int], c0: int, c1: int, c2: int, c3: int) -> bool = p.len >= 4
+  && vfs_ascii_lower(codec_get_u8(p, p.len - 4)) == c0
+  && vfs_ascii_lower(codec_get_u8(p, p.len - 3)) == c1
+  && vfs_ascii_lower(codec_get_u8(p, p.len - 2)) == c2
+  && vfs_ascii_lower(codec_get_u8(p, p.len - 1)) == c3;
+
+/// Case-insensitive 3-byte ASCII suffix match used for `.gz` and `.xz` container candidates.
+local vfs_ends_with_3(p: [int], c0: int, c1: int, c2: int) -> bool = p.len >= 3
+  && vfs_ascii_lower(codec_get_u8(p, p.len - 3)) == c0
+  && vfs_ascii_lower(codec_get_u8(p, p.len - 2)) == c1
+  && vfs_ascii_lower(codec_get_u8(p, p.len - 1)) == c2;
+
+/// Heuristic filter deciding whether a walk entry should be opened and sniffed as a nested
+/// container:
+///   - Always probes stored entries because subslice + magic sniff is strictly `O(1)` zero-copy.
+///   - Probes compressed entries only when their filename carries a known container extension
+///     (`.zip`, `.tar`, `.rar`, `.jar`, `.whl`, `.bz2`, `.gz`, `.xz`), avoiding wasted inflation
+///     on arbitrary compressed leaf data files.
+vfs_should_probe_nested(rec: VfsEntryRec) -> bool = rec.is_stored
+  // `.zip` (`46, 122, 105, 112`) and `.tar` (`46, 116, 97, 114`).
+  || vfs_ends_with_4(rec.path, 46, 122, 105, 112)
+  || vfs_ends_with_4(rec.path, 46, 116, 97, 114)
+  // `.rar` (`46, 114, 97, 114`), `.jar` (`46, 106, 97, 114`), `.whl` (`46, 119, 104, 108`).
+  || vfs_ends_with_4(rec.path, 46, 114, 97, 114)
+  || vfs_ends_with_4(rec.path, 46, 106, 97, 114)
+  || vfs_ends_with_4(rec.path, 46, 119, 104, 108)
+  // Compressed single-stream wrappers: `.bz2`, `.gz`, `.xz`.
+  || vfs_ends_with_4(rec.path, 46, 98, 122, 50)
+  || vfs_ends_with_3(rec.path, 46, 103, 122)
+  || vfs_ends_with_3(rec.path, 46, 120, 122);
+
+/// Mounts a walk-frame slice while collapsing format-specific mount failures into `#badContainer`
+/// and propagating security/budget errors (`#limitExceeded`, `#unsafeArchivePath`, `#corruptChecksum`).
+vfs_open_for_walk(s: VfsSlice, st: VfsState) -> (VfsMount, VfsState)
+  | #limitExceeded
+  | #unsafeArchivePath
+  | #corruptChecksum
+  | #badContainer = match vfs_open_slice(s, st) {
+  // Hard safety and budget failures propagate directly to the walk caller.
+  #limitExceeded -> #limitExceeded,
+  #unsafeArchivePath -> #unsafeArchivePath,
+  #corruptChecksum -> #corruptChecksum,
+  // Format, codec, encryption, and capability errors collapse to `#badContainer`.
+  #notAContainer -> #badContainer,
+  #badZip -> #badContainer,
+  #badTar -> #badContainer,
+  #badRar -> #badContainer,
+  #badGzip -> #badContainer,
+  #badBzip2 -> #badContainer,
+  #badXz -> #badContainer,
+  #badDeflate -> #badContainer,
+  #encryptedArchive -> #badContainer,
+  #unsupportedMethod -> #badContainer,
+  #unsupportedRarMethod -> #badContainer,
+  #unsupportedCompression -> #badContainer,
+  #missingTempDirCap -> #badContainer,
+  // Mounted archive and updated session state.
+  om -> om,
+};
+
+/// Opens a candidate nested child entry during `vfs_walk_recursive`: propagates hard security
+/// and budget errors while mapping non-openable entries to `#skipNested` so the walk continues
+/// across sibling entries without aborting on non-container payloads.
+vfs_open_child_for_walk(m: VfsMount, path: [int], st: VfsState) -> (VfsSlice, VfsState)
+  | #limitExceeded
+  | #unsafeArchivePath
+  | #corruptChecksum
+  | #skipNested = match vfs_open_entry(m, path, VFS_HINT_NESTED(), 2, st) {
+  // Hard safety and budget failures abort the entire recursive walk immediately.
+  #limitExceeded -> #limitExceeded,
+  #unsafeArchivePath -> #unsafeArchivePath,
+  #corruptChecksum -> #corruptChecksum,
+  // Entries that cannot be materialized as nested slices are treated as plain leaf payloads.
+  #entryNotFound -> #skipNested,
+  #notAFile -> #skipNested,
+  #outOfBounds -> #skipNested,
+  #badZip -> #skipNested,
+  #badRar -> #skipNested,
+  #unsupportedRarMethod -> #skipNested,
+  #missingTempDirCap -> #skipNested,
+  // Materialized child slice ready for `O(1)` container magic sniffing.
+  ch -> ch,
+};

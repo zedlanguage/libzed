@@ -1,266 +1,229 @@
 // Zero-copy `VfsSlice` RAR5 container parser with fail-closed magic, EOA, header CRC-32,
-// encryption, split/solid, and size checks (`libzed::vfs::rar_view`, `PortCaps = []`). Pure.
+// encryption, split/solid, and size checks (`libzed::vfs::rar_view`, `PortCaps = []`).
+//
+// Low-level varint decoding, extra-area encryption scans, file-header tail parsing, and
+// non-file block skipping live in `src.vfs.rar_view.blocks`. This facade exposes the magic
+// sniff predicate (`vfs_rar5_has_magic`) and builds `O(1)`-indexed `VfsMount` tables over
+// verified RAR5 archives while requiring an explicit End-of-Archive (`htype == 5`) marker.
+//
+// Pure, zero ambient capabilities (`PortCaps = []`).
 
-import src.codec.crc.{
-    codec_get_u8,
-    codec_slice_bytes,
-    codec_u32_le,
-    crc32_ieee_slice,
-};
-import src.vfs.slice.{
-    VfsSlice,
-    vfs_normalize_entry_path,
-    vfs_path_hash,
-    vfs_slice_from_bytes,
-};
-import src.vfs.zip_view.{
-    VFS_FMT_RAR5,
-    VfsEntryRec,
-    VfsMount,
-    vfs_build_mount,
-};
+import src.codec.crc.{codec_get_u8, codec_slice_bytes, codec_u32_le, crc32_ieee_slice};
+
+import src.vfs.rar_view.blocks.{vr_extra_has_crypt, vr_read_file_tail, vr_read_vint, vr_skip_block};
+
+import src.vfs.slice.{VfsSlice, vfs_normalize_entry_path, vfs_path_hash, vfs_slice_from_bytes};
+
+import src.vfs.zip_view.{VFS_FMT_RAR5, VfsEntryRec, VfsMount, vfs_build_mount};
 
 /// Returns `true` iff `s` begins with the 8-byte RAR5 signature (`Rar!\x1a\x07\x01\x00`).
-vfs_rar5_has_magic(s: VfsSlice) -> bool =
-    s.len >= 8
-        && codec_u32_le(s.data, s.offset) == 561144146
-        && codec_get_u8(s.data, s.offset + 4) == 26
-        && codec_get_u8(s.data, s.offset + 5) == 7
-        && codec_get_u8(s.data, s.offset + 6) == 1
-        && codec_get_u8(s.data, s.offset + 7) == 0;
+/// Strictly `O(1)` and zero-allocation; rejects RAR4 (`...\x00` 7-byte) and short buffers.
+vfs_rar5_has_magic(s: VfsSlice) -> bool = s.len >= 8
+  && codec_u32_le(s.data, s.offset) == 561144146
+  && codec_get_u8(s.data, s.offset + 4) == 26
+  && codec_get_u8(s.data, s.offset + 5) == 7
+  && codec_get_u8(s.data, s.offset + 6) == 1
+  && codec_get_u8(s.data, s.offset + 7) == 0;
 
-local vr_read_vint(data: [int], abs: int, lim: int) -> (int, int) | #badRar = {
-    local st = loop {
-        initial p = abs; initial sh = 0; initial acc = 0; initial done = false; initial err = false;
-        while !done && !err;
-        if p >= lim || sh >= 63 {
-            err' = true; p' = p; sh' = sh; acc' = acc; done' = false;
-        } else {
-            local b = codec_get_u8(data, p);
-            local s = if sh < 0 { 0 } else { sh };
-            acc' = bitOr(acc, shl(bitAnd(b, 127), s));
-            done' = bitAnd(b, 128) == 0;
-            p' = p + 1; sh' = sh + 7; err' = false;
-        }
-    };
-    if st.err { #badRar } else { (st.p, st.acc) }
-};
-
-local vr_extra_has_crypt(data: [int], start: int, end: int) -> bool | #badRar = {
-    local st = loop {
-        initial p = start; initial enc = false; initial bad = false;
-        while p < end && !enc && !bad;
-        match vr_read_vint(data, p, end) {
-            #badRar -> { p' = end; enc' = false; bad' = true; },
-            rs -> {
-                local rend = rs[0] + rs[1];
-                if rs[1] <= 0 || rend > end {
-                    p' = end; enc' = false; bad' = true;
-                } else {
-                    match vr_read_vint(data, rs[0], rend) {
-                        #badRar -> { p' = end; enc' = false; bad' = true; },
-                        rt -> { enc' = rt[1] == 1; p' = rend; bad' = false; },
-                    }
-                }
-            },
-        }
-    };
-    if st.bad { #badRar } else { st.enc }
-};
-
+/// Finalizes a RAR5 file entry after decoding all header fields, checking extra-area
+/// encryption, compression version/solid bits, supported methods (`0..=5`), stored size
+/// parity, and fail-closed relative path normalization.
+/// Returns `(VfsEntryRec, next_block_offset)` on success.
 local vr_finish_file(
-    s: VfsSlice, name_abs: int, name_len: int, hend: int, ex_sz: int,
-    data_sz: int, fflags: int, unp_sz: int, has_crc: bool, fcrc: int, comp_info: int,
-) -> (VfsEntryRec, int) | #badRar | #encryptedArchive | #unsupportedRarMethod | #unsafeArchivePath = {
-    local abs_end = s.offset + hend;
-    if ex_sz < 0 || name_len < 0 || data_sz < 0 || unp_sz < 0
-        || name_abs + name_len > abs_end - ex_sz || hend + data_sz > s.len
-    {
-        #badRar
-    } else {
-        local enc_r = if ex_sz > 0 { vr_extra_has_crypt(s.data, abs_end - ex_sz, abs_end) } else { false };
-        match enc_r {
-            #badRar -> #badRar,
-            is_enc -> if is_enc { #encryptedArchive }
-            else if bitAnd(comp_info, 63) != 0 || bitAnd(comp_info, 64) != 0 { #unsupportedRarMethod }
-            else {
-                local method = bitAnd(shr(comp_info, 7), 7);
-                local is_dir = bitAnd(fflags, 1) != 0;
-                if method > 5 { #unsupportedRarMethod }
-                else if !is_dir && method == 0 && data_sz != unp_sz { #badRar }
-                else {
-                    local raw_p = codec_slice_bytes(s.data, name_abs, name_len);
-                    match vfs_normalize_entry_path(raw_p) {
-                        #unsafeArchivePath -> #unsafeArchivePath,
-                        norm -> (VfsEntryRec(
-                            path: norm, path_hash: vfs_path_hash(norm), is_dir: is_dir,
-                            is_stored: is_dir || method == 0, method: method, flags: fflags,
-                            crc32: fcrc, has_crc: has_crc && !is_dir, data_offset: hend,
-                            comp_size: if is_dir { 0 } else { data_sz },
-                            uncomp_size: if is_dir { 0 } else { unp_sz },
-                        ), hend + data_sz),
-                    }
-                }
-            },
+  s: VfsSlice,
+  name_abs: int,
+  name_len: int,
+  hend: int,
+  ex_sz: int,
+  data_sz: int,
+  fflags: int,
+  unp_sz: int,
+  has_crc: bool,
+  fcrc: int,
+  comp_info: int,
+) -> (VfsEntryRec, int) | #badRar | #encryptedArchive | #unsupportedRarMethod | #unsafeArchivePath {
+  abs_end = s.offset + hend;
+  // Validate all decoded sizes and confirm filename + payload stay inside their exact spans.
+  if ex_sz < 0
+    || name_len < 0
+    || data_sz < 0
+    || unp_sz < 0
+    || name_abs + name_len > abs_end - ex_sz
+    || hend + data_sz > s.len { #badRar } else {
+    enc_r = if ex_sz > 0 { vr_extra_has_crypt(s.data, abs_end - ex_sz, abs_end) } else { false };
+    match enc_r {
+      #badRar -> #badRar,
+      is_enc -> if is_enc { #encryptedArchive } else if bitAnd(comp_info, 63) != 0
+        || bitAnd(comp_info, 64) != 0 {
+        // Reject non-v50 compression version (`bits 0..5 != 0`) and solid flag (`bit 6`).
+        #unsupportedRarMethod
+      } else {
+        method = bitAnd(shr(comp_info, 7), 7);
+        is_dir = bitAnd(fflags, 1) != 0;
+        // RAR5 defines compression methods `0` (Stored) through `5` (Best).
+        if !(method is int[0..=5]) { #unsupportedRarMethod } else if !is_dir
+          && method == 0
+          && data_sz != unp_sz { #badRar } else {
+          raw_p = codec_slice_bytes(s.data, name_abs, name_len);
+          match vfs_normalize_entry_path(raw_p) {
+            #unsafeArchivePath -> #unsafeArchivePath,
+            norm -> (
+              VfsEntryRec(
+                path: norm,
+                path_hash: vfs_path_hash(norm),
+                is_dir:,
+                is_stored: is_dir || method == 0,
+                method:,
+                flags: fflags,
+                crc32: fcrc,
+                has_crc: has_crc && !is_dir,
+                data_offset: hend,
+                comp_size: if is_dir { 0 } else { data_sz },
+                uncomp_size: if is_dir { 0 } else { unp_sz },
+              ),
+              hend + data_sz,
+            ),
+          }
         }
+      },
     }
+  }
+}
+
+/// Parses a RAR5 File Header block (`htype == 2`) beginning at `p_after` (immediately after
+/// `htype` and `hflags` vints) up to slice-relative header end `hend`.
+local vr_parse_file(s: VfsSlice, p_after: int, hflags: int, hend: int) -> (VfsEntryRec, int)
+  | #badRar
+  | #encryptedArchive
+  | #unsupportedRarMethod
+  | #unsafeArchivePath = // Reject split-file continuation flags (`bits 3..4 == 24`).
+if bitAnd(hflags, 24) != 0 { #unsupportedRarMethod } else {
+  abs_end = s.offset + hend;
+  r_ex = if bitAnd(hflags, 1) != 0 { vr_read_vint(s.data, p_after, abs_end) } else { (p_after, 0) };
+  match r_ex {
+    #badRar -> #badRar,
+    ex -> {
+      r_ds = if bitAnd(hflags, 2) != 0 { vr_read_vint(s.data, ex[0], abs_end) } else { (ex[0], 0) };
+      match r_ds {
+        #badRar -> #badRar,
+        // Decode file flags (`ff`), unpacked size (`us`), and OS attributes (`at`).
+        ds -> match vr_read_vint(s.data, ds[0], abs_end) {
+          #badRar -> #badRar,
+          ff -> match vr_read_vint(s.data, ff[0], abs_end) {
+            #badRar -> #badRar,
+            us -> match vr_read_vint(s.data, us[0], abs_end) {
+              #badRar -> #badRar,
+              at -> match vr_read_file_tail(s, at[0], abs_end, ff[1]) {
+                #badRar -> #badRar,
+                tl -> vr_finish_file(s, tl[0], tl[1], hend, ex[1], ds[1], ff[1], us[1], tl[2], tl[3], tl[4]),
+              },
+            },
+          },
+        },
+      }
+    },
+  }
 };
 
-local vr_parse_file(
-    s: VfsSlice, p_after: int, hflags: int, hend: int,
-) -> (VfsEntryRec, int) | #badRar | #encryptedArchive | #unsupportedRarMethod | #unsafeArchivePath =
-    if bitAnd(hflags, 24) != 0 { #unsupportedRarMethod } else {
-        local abs_end = s.offset + hend;
-        local r_ex = if bitAnd(hflags, 1) != 0 { vr_read_vint(s.data, p_after, abs_end) } else { (p_after, 0) };
-        match r_ex {
-            #badRar -> #badRar,
-            ex -> {
-                local r_ds = if bitAnd(hflags, 2) != 0 { vr_read_vint(s.data, ex[0], abs_end) } else { (ex[0], 0) };
-                match r_ds {
-                    #badRar -> #badRar,
-                    ds -> match vr_read_vint(s.data, ds[0], abs_end) {
-                        #badRar -> #badRar,
-                        ff -> match vr_read_vint(s.data, ff[0], abs_end) {
-                            #badRar -> #badRar,
-                            us -> match vr_read_vint(s.data, us[0], abs_end) {
-                                #badRar -> #badRar,
-                                at -> {
-                                    local has_mt = bitAnd(ff[1], 2) != 0;
-                                    local has_c = bitAnd(ff[1], 4) != 0;
-                                    if has_mt && at[0] + 4 > abs_end {
-                                        #badRar
-                                    } else {
-                                        local p_mt = if has_mt { at[0] + 4 } else { at[0] };
-                                        if has_c && p_mt + 4 > abs_end {
-                                            #badRar
-                                        } else {
-                                            local fcrc = if has_c { codec_u32_le(s.data, p_mt) } else { 0 };
-                                            local p_ci = if has_c { p_mt + 4 } else { p_mt };
-                                            match vr_read_vint(s.data, p_ci, abs_end) {
-                                                #badRar -> #badRar,
-                                                ci -> match vr_read_vint(s.data, ci[0], abs_end) {
-                                                    #badRar -> #badRar,
-                                                    hos -> match vr_read_vint(s.data, hos[0], abs_end) {
-                                                        #badRar -> #badRar,
-                                                        nl -> vr_finish_file(s, nl[0], nl[1], hend, ex[1], ds[1], ff[1], us[1], has_c, fcrc, ci[1]),
-                                                    },
-                                                },
-                                            }
-                                        }
-                                    }
-                                },
-                            },
-                        },
-                    },
+/// Parses and CRC-checks one RAR5 header block at relative offset `p`, updating `(next_p,
+/// recs, done, err_code)` where `err_code` is in `0..=6` (`0 = ok`, `1 = #badRar`,
+/// `2 = #encryptedArchive`, `3 = #unsupportedRarMethod`, `4 = #unsafeArchivePath`,
+/// `5 = #corruptChecksum`, `6 = #limitExceeded`).
+local vr_step_block(s: VfsSlice, p: int, recs: [VfsEntryRec], max_entries: int) -> (
+  int,
+  [VfsEntryRec],
+  bool,
+  int[0..=6],
+) = if p + 7 > s.len { (p, recs, false, 1) } else {
+  abs = s.offset + p;
+  want_crc = codec_u32_le(s.data, abs);
+  match vr_read_vint(s.data, abs + 4, s.offset + s.len) {
+    #badRar -> (p, recs, false, 1),
+    hs -> {
+      hend = hs[0] - s.offset + hs[1];
+      // Verify header CRC-32 over `[header_size_vint .. hend)` before trusting any header field.
+      if hs[1] <= 0 || hend > s.len { (p, recs, false, 1) } else if crc32_ieee_slice(
+        s.data,
+        abs + 4,
+        s.offset + hend - (abs + 4),
+      )
+        != want_crc { (p, recs, false, 5) } else {
+        match vr_read_vint(s.data, hs[0], s.offset + hend) {
+          #badRar -> (p, recs, false, 1),
+          ht -> match vr_read_vint(s.data, ht[0], s.offset + hend) {
+            #badRar -> (p, recs, false, 1),
+            hf -> match ht[1] {
+              // Type 4: Archive Encryption header -> fail closed.
+              4 -> (p, recs, false, 2),
+              // Type 5: End-of-Archive (EOA) marker -> terminate cleanly.
+              5 -> (hend, recs, true, 0),
+              // Type 2: File Header -> enforce entry cap and append normalized `VfsEntryRec`.
+              2 -> if recs.len >= max_entries { (p, recs, false, 6) } else {
+                match vr_parse_file(s, hf[0], hf[1], hend) {
+                  #badRar -> (p, recs, false, 1),
+                  #encryptedArchive -> (p, recs, false, 2),
+                  #unsupportedRarMethod -> (p, recs, false, 3),
+                  #unsafeArchivePath -> (p, recs, false, 4),
+                  fe -> (fe[1], recs.push(fe[0]), false, 0),
                 }
+              },
+              // All other header types (Main `1`, Service `3`, etc.) are validated and skipped.
+              _ -> match vr_skip_block(s, ht[1], hf[0], hf[1], hend) {
+                #badRar -> (p, recs, false, 1),
+                #encryptedArchive -> (p, recs, false, 2),
+                #unsupportedRarMethod -> (p, recs, false, 3),
+                np -> (np, recs, false, 0),
+              },
             },
+          },
         }
-    };
-
-local vr_skip_block(
-    s: VfsSlice, htype: int, p_after: int, hflags: int, hend: int,
-) -> int | #badRar | #encryptedArchive | #unsupportedRarMethod =
-    if bitAnd(hflags, 24) != 0 {
-        #unsupportedRarMethod
-    } else {
-        local abs_end = s.offset + hend;
-        local r_ex = if bitAnd(hflags, 1) != 0 { vr_read_vint(s.data, p_after, abs_end) } else { (p_after, 0) };
-        match r_ex {
-            #badRar -> #badRar,
-            ex -> {
-                local r_ds = if bitAnd(hflags, 2) != 0 { vr_read_vint(s.data, ex[0], abs_end) } else { (ex[0], 0) };
-                match r_ds {
-                    #badRar -> #badRar,
-                    ds -> if ex[1] < 0 || ds[1] < 0 || ds[0] + ex[1] > abs_end || hend + ds[1] > s.len {
-                        #badRar
-                    } else {
-                        local enc_r = if ex[1] > 0 { vr_extra_has_crypt(s.data, abs_end - ex[1], abs_end) } else { false };
-                        match enc_r {
-                            #badRar -> #badRar,
-                            is_enc -> if is_enc {
-                                #encryptedArchive
-                            } else if htype == 1 {
-                                match vr_read_vint(s.data, ds[0], abs_end - ex[1]) {
-                                    #badRar -> #badRar,
-                                    af -> if bitAnd(af[1], 5) != 0 { #unsupportedRarMethod } else { hend + ds[1] },
-                                }
-                            } else {
-                                hend + ds[1]
-                            },
-                        }
-                    },
-                }
-            },
-        }
-    };
+      }
+    },
+  }
+};
 
 /// Mounts a RAR5 `VfsSlice` into an indexed `VfsMount` (`#badRar`/`#encryptedArchive`/
 /// `#unsupportedRarMethod`/`#unsafeArchivePath`/`#corruptChecksum`/`#limitExceeded`); requires EOA.
-vfs_mount_rar5(
-    s: VfsSlice, max_entries: int,
-) -> VfsMount | #badRar | #encryptedArchive | #unsupportedRarMethod | #unsafeArchivePath | #corruptChecksum | #limitExceeded =
-    if !vfs_rar5_has_magic(s) {
-        #badRar
-    } else {
-        local empty_r: [VfsEntryRec] = [];
-        local st = loop {
-            initial p = 8; initial recs = empty_r; initial err = 0; initial done = false;
-            while p < s.len && !done && err == 0;
-            if p + 7 > s.len { err' = 1; p' = p; recs' = recs; done' = false; } else {
-                local abs = s.offset + p;
-                local want_crc = codec_u32_le(s.data, abs);
-                match vr_read_vint(s.data, abs + 4, s.offset + s.len) {
-                    #badRar -> { err' = 1; p' = p; recs' = recs; done' = false; },
-                    hs -> {
-                        local hend = (hs[0] - s.offset) + hs[1];
-                        if hs[1] <= 0 || hend > s.len { err' = 1; p' = p; recs' = recs; done' = false; }
-                        else if crc32_ieee_slice(s.data, abs + 4, (s.offset + hend) - (abs + 4)) != want_crc {
-                            err' = 5; p' = p; recs' = recs; done' = false;
-                        } else {
-                            match vr_read_vint(s.data, hs[0], s.offset + hend) {
-                                #badRar -> { err' = 1; p' = p; recs' = recs; done' = false; },
-                                ht -> match vr_read_vint(s.data, ht[0], s.offset + hend) {
-                                    #badRar -> { err' = 1; p' = p; recs' = recs; done' = false; },
-                                    hf -> if ht[1] == 4 { err' = 2; p' = p; recs' = recs; done' = false; }
-                                    else if ht[1] == 5 { done' = true; err' = 0; p' = hend; recs' = recs; }
-                                    else if ht[1] == 2 {
-                                        if recs.len >= max_entries { err' = 6; p' = p; recs' = recs; done' = false; }
-                                        else {
-                                            match vr_parse_file(s, hf[0], hf[1], hend) {
-                                                #badRar -> { err' = 1; p' = p; recs' = recs; done' = false; },
-                                                #encryptedArchive -> { err' = 2; p' = p; recs' = recs; done' = false; },
-                                                #unsupportedRarMethod -> { err' = 3; p' = p; recs' = recs; done' = false; },
-                                                #unsafeArchivePath -> { err' = 4; p' = p; recs' = recs; done' = false; },
-                                                fe -> { err' = 0; done' = false; p' = fe[1]; recs' = recs.push(fe[0]); },
-                                            }
-                                        }
-                                    } else {
-                                        match vr_skip_block(s, ht[1], hf[0], hf[1], hend) {
-                                            #badRar -> { err' = 1; p' = p; recs' = recs; done' = false; },
-                                            #encryptedArchive -> { err' = 2; p' = p; recs' = recs; done' = false; },
-                                            #unsupportedRarMethod -> { err' = 3; p' = p; recs' = recs; done' = false; },
-                                            np -> { err' = 0; done' = false; p' = np; recs' = recs; },
-                                        }
-                                    },
-                                },
-                            }
-                        }
-                    },
-                }
-            }
-        };
-        if st.err == 1 || (st.err == 0 && !st.done) { #badRar }
-        else if st.err == 2 { #encryptedArchive }
-        else if st.err == 3 { #unsupportedRarMethod }
-        else if st.err == 4 { #unsafeArchivePath }
-        else if st.err == 5 { #corruptChecksum }
-        else if st.err == 6 { #limitExceeded }
-        else {
-            match vfs_build_mount(VFS_FMT_RAR5(), s, st.recs) { #duplicatePath -> #badRar, m -> m }
-        }
-    };
+vfs_mount_rar5(s: VfsSlice, max_entries: int) -> VfsMount
+  | #badRar
+  | #encryptedArchive
+  | #unsupportedRarMethod
+  | #unsafeArchivePath
+  | #corruptChecksum
+  | #limitExceeded = if !vfs_rar5_has_magic(s) { #badRar } else {
+  empty_r: [VfsEntryRec] = [];
+  // Scan blocks starting immediately after the 8-byte RAR5 signature until EOA or error.
+  st = loop {
+    initial p = 8;
+    initial .recs = empty_r;
+    initial .err: int[0..=6] = 0;
+    initial .done = false;
+    while p < s.len && !done && err == 0;
+    step = vr_step_block(s, p, recs, max_entries);
+    p' = step[0];
+    recs' = step[1];
+    done' = step[2];
+    err' = step[3];
+  };
+  // Exhaustive dispatch over bounded error code `0..=6`; require EOA (`st.done == true`).
+  match st.err {
+    1 -> #badRar,
+    2 -> #encryptedArchive,
+    3 -> #unsupportedRarMethod,
+    4 -> #unsafeArchivePath,
+    5 -> #corruptChecksum,
+    6 -> #limitExceeded,
+    0 -> if !st.done { #badRar } else {
+      match vfs_build_mount(VFS_FMT_RAR5(), s, st.recs) { #duplicatePath -> #badRar, m -> m }
+    },
+  }
+};
 
-vfs_mount_rar5_bytes(
-    data: [int], max_entries: int,
-) -> VfsMount | #badRar | #encryptedArchive | #unsupportedRarMethod | #unsafeArchivePath | #corruptChecksum | #limitExceeded =
-    vfs_mount_rar5(vfs_slice_from_bytes(data), max_entries);
+/// Convenience wrapper mounting a raw RAR5 byte buffer as a zero-copy `VfsMount`.
+vfs_mount_rar5_bytes(data: [int], max_entries: int) -> VfsMount
+  | #badRar
+  | #encryptedArchive
+  | #unsupportedRarMethod
+  | #unsafeArchivePath
+  | #corruptChecksum
+  | #limitExceeded = vfs_mount_rar5(vfs_slice_from_bytes(data), max_entries);

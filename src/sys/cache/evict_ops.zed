@@ -1,0 +1,67 @@
+// Doubly-linked index-array wiring for `LruCache` and linear zero-refcount sweep for
+// `RcCache` (`src.sys.cache.evict_ops`, `PortCaps = []`).
+//
+// Imported by the public `src.sys.cache` facade. Takes and returns raw parallel arrays
+// so zero module cycles exist while keeping all index updates `O(1)` in place.
+
+import src.sys.cache.flat_ops.{c_get, c_set};
+
+// --- Doubly-Linked Flat Index-Array List Operations (`O(1)`) ---
+
+/// Unlinks entry `idx` from the doubly-linked list `(head, tail, prev, next)` in `O(1)`,
+/// resetting `prev[idx] = -1` and `next[idx] = -1` (`-1` marks list boundary sentinels).
+/// Returns `(next_head, next_tail, next_prev, next_next)`.
+lru_unlink_links(head: int, tail: int, prev: [int], next: [int], idx: int) -> (int, int, [int], [int]) {
+  p = c_get(prev, idx, -1);
+  n = c_get(next, idx, -1);
+  // Splice predecessor `p` directly to successor `n` (and vice versa) when present.
+  next2 = if p >= 0 { c_set(next, p, n) } else { next };
+  prev2 = if n >= 0 { c_set(prev, n, p) } else { prev };
+  head2 = if head == idx { n } else { head };
+  tail2 = if tail == idx { p } else { tail };
+  (head2, tail2, c_set(prev2, idx, -1), c_set(next2, idx, -1))
+}
+
+/// Inserts detached entry `idx` at the MRU front of `(head, tail, prev, next)` in `O(1)`.
+/// Returns `(next_head, next_tail, next_prev, next_next)`.
+lru_push_front_links(head: int, tail: int, prev: [int], next: [int], idx: int) -> (int, int, [int], [int]) {
+  // Point `idx.next` at the old head and clear `idx.prev` to `-1`.
+  next2 = c_set(next, idx, head);
+  prev2 = c_set(prev, idx, -1);
+  prev3 = if head >= 0 { c_set(prev2, head, idx) } else { prev2 };
+  // Empty list (`tail < 0`) sets `tail` to the newly inserted sole node.
+  tail2 = if tail < 0 { idx } else { tail };
+  (idx, tail2, prev3, next2)
+}
+
+// --- Deterministic Zero-Refcount Arena Sweep (`O(N)`) ---
+
+/// Linear `O(N)` sweep marking every alive entry (`alive[i] == 1`) with `refcounts[i] == 0`
+/// as dead (`0`) and subtracting its size from `(live_bytes, live_count)`.
+/// Returns `(updated_alive, updated_live_bytes, updated_live_count, freed_count)`.
+rc_sweep_arrays(alive: [int], refcounts: [int], sizes: [int], live_bytes: int, live_count: int) -> (
+  [int],
+  int,
+  int,
+  int,
+) {
+  run = loop {
+    initial i = 0;
+    initial .al = alive;
+    initial .bytes = live_bytes;
+    initial .cnt = live_count;
+    initial .freed = 0;
+    while i < al.len;
+    drop = c_get(al, i, 0) == 1 && c_get(refcounts, i, 0) == 0;
+    if drop {
+      // Reclaim dead entry in place and update accounting totals.
+      sz = c_get(sizes, i, 0);
+      al' = c_set(al, i, 0);
+      bytes' = bytes - sz;
+      cnt' = cnt - 1;
+      freed' = freed + 1;
+    };
+    i' = i + 1;
+  };
+  (run.al, run.bytes, run.cnt, run.freed)
+}

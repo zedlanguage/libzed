@@ -1,480 +1,54 @@
-// Pure-Zed LZMA2 + LZMA1 range-coded chunk decoder and canonical LZMA2 chunk encoder
-// (`libzed::codec::lzma2`, `PortCaps = []`). Decodes both uncompressed (`0x01`/`0x02`) and
-// full LZMA1 range-coded (`0x80..=0xFF`) chunks matching standard `xz` streams bit-for-bit.
+// Pure-Zed LZMA2 + LZMA1 range-coded chunk decoder and canonical LZMA2 encoder facade
+// (`libzed::codec::lzma2`, `PortCaps = []`).
+//
+// Decodes both uncompressed (`0x01`/`0x02`) and full LZMA1 range-coded (`0x80..=0xFF`) chunks
+// matching standard `xz` streams bit-for-bit, and encodes canonical 64 KiB LZMA2 chunk streams.
+// Heavy range-coder, LZMA1 chunk, and LZMA2 framing kernels live in
+// `src.codec.lzma2.{rc,chunk,stream}` with zero import cycles.
 
-import src.codec.crc.{
-    codec_append_slice,
-    codec_empty,
-    codec_fill,
-    codec_get_u8,
-    codec_push_u16_be,
-    codec_set_i,
-    codec_u16_be,
-    codec_u32_be,
-};
+import src.codec.lzma2.stream.{lzma2_decode_raw, lzma2_encode_chunks_raw};
 
 /// 11-bit adaptive range decoder state; flat `probs` layout:
 /// `0..191 isMatch`, `192..239 isRep`, `240..431 rep0Long`, `432..818 dist`, `819..1846 len`, `1847+ lit`.
-struct LzmaRc {
-    data: [int],
-    pos: int,
-    end_pos: int,
-    range: int,
-    code: int,
-    probs: [int],
-}
+struct LzmaRc { data: [int], pos: int, end_pos: int, range: int, code: int, probs: [int] }
 
 /// Decoded LZMA2 stream payload and byte offset immediately past the `0x00` EOP marker.
-struct Lzma2Out {
-    bytes: [int],
-    next_pos: int,
-}
+struct Lzma2Out { bytes: [int], next_pos: int }
 
-// --- LZMA1 Range Decoder Primitives ---
+/// Internal LZMA1 symbol-loop state carrying range decoder, output buffer, state id, and rep distances.
+struct LzmaState { rc: LzmaRc, out: [int], state: int, rep0: int, rep1: int, rep2: int, rep3: int, err: int }
 
-local lz_rc_norm(rc: LzmaRc) -> LzmaRc | #badXz =
-    if rc.range >= 16777216 {
-        rc
-    } else if rc.pos >= rc.end_pos {
-        #badXz
-    } else {
-        rc with {
-            pos = rc.pos + 1,
-            range = bitAnd(shl(rc.range, 8), 4294967295),
-            code = bitOr(bitAnd(shl(rc.code, 8), 4294967295), codec_get_u8(rc.data, rc.pos)),
-        }
-    };
-
-local lz_dec_bit(rc: LzmaRc, idx: int) -> (LzmaRc, int) | #badXz =
-    match lz_rc_norm(rc) {
-        #badXz -> #badXz,
-        r -> {
-            local prob = r.probs[idx] else #outOfBounds -> 1024;
-            local bound = shr(r.range, 11) * prob;
-            if r.code < bound {
-                (r with { range = bound, probs = codec_set_i(r.probs, idx, prob + shr(2048 - prob, 5)) }, 0)
-            } else {
-                (r with { range = r.range - bound, code = r.code - bound, probs = codec_set_i(r.probs, idx, prob - shr(prob, 5)) }, 1)
-            }
-        },
-    };
-
-local lz_dec_direct(rc: LzmaRc, nbits: int) -> (LzmaRc, int) | #badXz = {
-    local st = loop {
-        initial i = 0; initial cur = rc; initial acc = 0; initial err = false;
-        while i < nbits && !err;
-        match lz_rc_norm(cur) {
-            #badXz -> { err' = true; cur' = cur; acc' = acc; i' = i + 1; },
-            r -> {
-                local half = shr(r.range, 1);
-                local bit = if r.code >= half { 1 } else { 0 };
-                local nc = if bit == 1 { r.code - half } else { r.code };
-                cur' = LzmaRc(data: r.data, pos: r.pos, end_pos: r.end_pos, range: half, code: nc, probs: r.probs);
-                acc' = bitOr(shl(acc, 1), bit);
-                err' = false;
-                i' = i + 1;
-            },
-        }
-    };
-    if st.err { #badXz } else { (st.cur, st.acc) }
-};
-
-local lz_dec_tree(rc: LzmaRc, base: int, nbits: int) -> (LzmaRc, int) | #badXz = {
-    local st = loop {
-        initial i = 0; initial cur = rc; initial m = 1; initial err = false;
-        while i < nbits && !err;
-        match lz_dec_bit(cur, base + m) {
-            #badXz -> { err' = true; cur' = cur; m' = m; i' = i + 1; },
-            p -> { err' = false; cur' = p[0]; m' = m * 2 + p[1]; i' = i + 1; },
-        }
-    };
-    if st.err { #badXz } else { (st.cur, st.m - shl(1, if nbits < 0 { 0 } else { nbits })) }
-};
-
-local lz_dec_tree_rev(rc: LzmaRc, base: int, nbits: int) -> (LzmaRc, int) | #badXz = {
-    local st = loop {
-        initial i = 0; initial cur = rc; initial m = 1; initial sym = 0; initial err = false;
-        while i < nbits && !err;
-        match lz_dec_bit(cur, base + m) {
-            #badXz -> { err' = true; cur' = cur; m' = m; sym' = sym; i' = i + 1; },
-            p -> {
-                local sh = if i < 0 { 0 } else { i };
-                err' = false; cur' = p[0]; m' = m * 2 + p[1];
-                sym' = bitOr(sym, shl(p[1], sh)); i' = i + 1;
-            },
-        }
-    };
-    if st.err { #badXz } else { (st.cur, st.sym) }
-};
-
-local lz_dec_len(rc: LzmaRc, base: int, pos_state: int) -> (LzmaRc, int) | #badXz =
-    match lz_dec_bit(rc, base) {
-        #badXz -> #badXz,
-        b0 -> if b0[1] == 0 {
-            match lz_dec_tree(b0[0], base + 2 + pos_state * 8, 3) {
-                #badXz -> #badXz,
-                r -> (r[0], r[1] + 2),
-            }
-        } else {
-            match lz_dec_bit(b0[0], base + 1) {
-                #badXz -> #badXz,
-                b1 -> if b1[1] == 0 {
-                    match lz_dec_tree(b1[0], base + 130 + pos_state * 8, 3) {
-                        #badXz -> #badXz,
-                        r -> (r[0], r[1] + 10),
-                    }
-                } else {
-                    match lz_dec_tree(b1[0], base + 258, 8) {
-                        #badXz -> #badXz,
-                        r -> (r[0], r[1] + 18),
-                    }
-                },
-            }
-        },
-    };
-
-local lz_dec_literal(
-    rc: LzmaRc,
-    lit_base: int,
-    matched: bool,
-    match_byte: int,
-) -> (LzmaRc, int) | #badXz = {
-    local st = loop {
-        initial cur = rc; initial sym = 1; initial mb = match_byte;
-        initial is_m = matched; initial err = false;
-        while sym < 256 && !err;
-        if is_m {
-            local mbit = bitAnd(shr(mb, 7), 1);
-            local nmb = bitAnd(shl(mb, 1), 255);
-            match lz_dec_bit(cur, lit_base + shl(1 + mbit, 8) + sym) {
-                #badXz -> { err' = true; cur' = cur; sym' = sym; mb' = nmb; is_m' = false; },
-                p -> { err' = false; cur' = p[0]; sym' = sym * 2 + p[1]; mb' = nmb; is_m' = mbit == p[1]; },
-            }
-        } else {
-            match lz_dec_bit(cur, lit_base + sym) {
-                #badXz -> { err' = true; cur' = cur; sym' = sym; mb' = mb; is_m' = false; },
-                p -> { err' = false; cur' = p[0]; sym' = sym * 2 + p[1]; mb' = mb; is_m' = false; },
-            }
-        }
-    };
-    if st.err { #badXz } else { (st.cur, st.sym - 256) }
-};
-
-local lz_dec_dist(rc: LzmaRc, mlen: int) -> (LzmaRc, int) | #badXz = {
-    local ps_idx = if mlen - 2 < 3 { mlen - 2 } else { 3 };
-    match lz_dec_tree(rc, 432 + ps_idx * 64, 6) {
-        #badXz -> #badXz,
-        p0 -> {
-            local slot = p0[1];
-            if slot < 4 {
-                (p0[0], slot)
-            } else {
-                local ndir = shr(slot, 1) - 1;
-                local sh = if ndir < 0 { 0 } else { ndir };
-                local base = shl(bitOr(2, bitAnd(slot, 1)), sh);
-                if slot < 14 {
-                    match lz_dec_tree_rev(p0[0], 688 + base - slot, ndir) {
-                        #badXz -> #badXz,
-                        r -> (r[0], base + r[1]),
-                    }
-                } else {
-                    match lz_dec_direct(p0[0], ndir - 4) {
-                        #badXz -> #badXz,
-                        d -> match lz_dec_tree_rev(d[0], 803, 4) {
-                            #badXz -> #badXz,
-                            a -> (a[0], base + shl(d[1], 4) + a[1]),
-                        },
-                    }
-                }
-            }
-        },
-    }
-};
-
-struct LzmaState {
-    rc: LzmaRc,
-    out: [int],
-    state: int,
-    rep0: int,
-    rep1: int,
-    rep2: int,
-    rep3: int,
-    err: int,
-}
-
-local lz_step_match(st: LzmaState, pos_state: int, dict_start: int, target_len: int) -> LzmaState =
-    match lz_dec_len(st.rc, 819, pos_state) {
-        #badXz -> st with { err = 1 },
-        lp -> match lz_dec_dist(lp[0], lp[1]) {
-            #badXz -> st with { err = 1 },
-            dp -> {
-                local mlen = lp[1];
-                local dist = dp[1];
-                if dist >= st.out.len - dict_start || st.out.len + mlen > target_len {
-                    st with { err = 1 }
-                } else {
-                    local nout = loop {
-                        initial k = 0; initial acc = st.out;
-                        while k < mlen;
-                        acc' = acc.push(codec_get_u8(acc, acc.len - dist - 1));
-                        k' = k + 1;
-                    }.acc;
-                    LzmaState(
-                        rc: dp[0], out: nout, state: if st.state < 7 { 7 } else { 10 },
-                        rep0: dist, rep1: st.rep0, rep2: st.rep1, rep3: st.rep2, err: 0,
-                    )
-                }
-            },
-        },
-    };
-
-local lz_step_rep(st: LzmaState, pos_state: int, dict_start: int, target_len: int) -> LzmaState =
-    match lz_dec_bit(st.rc, 204 + st.state) {
-        #badXz -> st with { err = 1 },
-        g0 -> if g0[1] == 0 {
-            match lz_dec_bit(g0[0], 240 + st.state * 16 + pos_state) {
-                #badXz -> st with { err = 1 },
-                r0l -> if r0l[1] == 0 {
-                    if st.rep0 >= st.out.len - dict_start || st.out.len >= target_len {
-                        st with { err = 1 }
-                    } else {
-                        local b = codec_get_u8(st.out, st.out.len - st.rep0 - 1);
-                        LzmaState(
-                            rc: r0l[0], out: st.out.push(b),
-                            state: if st.state < 7 { 9 } else { 11 },
-                            rep0: st.rep0, rep1: st.rep1, rep2: st.rep2, rep3: st.rep3, err: 0,
-                        )
-                    }
-                } else {
-                    lz_finish_rep(r0l[0], st, pos_state, st.rep0, st.rep1, st.rep2, st.rep3, dict_start, target_len)
-                },
-            }
-        } else {
-            match lz_dec_bit(g0[0], 216 + st.state) {
-                #badXz -> st with { err = 1 },
-                g1 -> if g1[1] == 0 {
-                    lz_finish_rep(g1[0], st, pos_state, st.rep1, st.rep0, st.rep2, st.rep3, dict_start, target_len)
-                } else {
-                    match lz_dec_bit(g1[0], 228 + st.state) {
-                        #badXz -> st with { err = 1 },
-                        g2 -> if g2[1] == 0 {
-                            lz_finish_rep(g2[0], st, pos_state, st.rep2, st.rep0, st.rep1, st.rep3, dict_start, target_len)
-                        } else {
-                            lz_finish_rep(g2[0], st, pos_state, st.rep3, st.rep0, st.rep1, st.rep2, dict_start, target_len)
-                        },
-                    }
-                },
-            }
-        },
-    };
-
-local lz_finish_rep(
-    rc: LzmaRc,
-    st: LzmaState,
-    pos_state: int,
-    r0: int,
-    r1: int,
-    r2: int,
-    r3: int,
-    dict_start: int,
-    target_len: int,
-) -> LzmaState =
-    match lz_dec_len(rc, 1333, pos_state) {
-        #badXz -> st with { err = 1 },
-        lp -> {
-            local mlen = lp[1];
-            if r0 >= st.out.len - dict_start || st.out.len + mlen > target_len {
-                st with { err = 1 }
-            } else {
-                local nout = loop {
-                    initial k = 0; initial acc = st.out;
-                    while k < mlen;
-                    acc' = acc.push(codec_get_u8(acc, acc.len - r0 - 1));
-                    k' = k + 1;
-                }.acc;
-                LzmaState(
-                    rc: lp[0], out: nout, state: if st.state < 7 { 8 } else { 11 },
-                    rep0: r0, rep1: r1, rep2: r2, rep3: r3, err: 0,
-                )
-            }
-        },
-    };
-
-// Decodes one LZMA1 range-coded chunk (validates leading `0x00` byte and exact `code == 0` end).
-local lz_decode_chunk(
-    data: [int], c_pos: int, c_len: int, uncomp_len: int,
-    lc: int, lp: int, pb: int, probs_in: [int], out_in: [int], dict_start: int,
-    st_in: int, r0: int, r1: int, r2: int, r3: int,
-) -> LzmaState =
-    if c_len < 5 || c_pos + c_len > data.len || codec_get_u8(data, c_pos) != 0 {
-        LzmaState(
-            rc: LzmaRc(data: data, pos: c_pos, end_pos: c_pos, range: 0, code: 0, probs: probs_in),
-            out: out_in, state: st_in, rep0: r0, rep1: r1, rep2: r2, rep3: r3, err: 1,
-        )
-    } else {
-        local rc0 = LzmaRc(data: data, pos: c_pos + 5, end_pos: c_pos + c_len, range: 4294967295, code: codec_u32_be(data, c_pos + 1), probs: probs_in);
-        local target_len = out_in.len + uncomp_len;
-        local pb_mask = shl(1, if pb < 0 { 0 } else { pb }) - 1;
-        local lp_mask = shl(1, if lp < 0 { 0 } else { lp }) - 1;
-        local lc_s = if lc < 0 { 0 } else { lc };
-        local d_lc = 8 - lc;
-        local lc_r = if d_lc < 0 { 0 } else { d_lc };
-        local fin_st = loop {
-            initial cur = LzmaState(rc: rc0, out: out_in, state: st_in, rep0: r0, rep1: r1, rep2: r2, rep3: r3, err: 0);
-            while cur.out.len < target_len && cur.err == 0;
-            local ps = bitAnd(cur.out.len - dict_start, pb_mask);
-            match lz_dec_bit(cur.rc, cur.state * 16 + ps) {
-                #badXz -> { cur' = cur with { err = 1 }; },
-                b0 -> if b0[1] == 0 {
-                    local prev = if cur.out.len <= dict_start { 0 } else { codec_get_u8(cur.out, cur.out.len - 1) };
-                    local lstate = shl(bitAnd(cur.out.len - dict_start, lp_mask), lc_s) + shr(prev, lc_r);
-                    local mb = if cur.state >= 7 && cur.rep0 < cur.out.len - dict_start { codec_get_u8(cur.out, cur.out.len - cur.rep0 - 1) } else { 0 };
-                    match lz_dec_literal(b0[0], 1847 + lstate * 768, cur.state >= 7, mb) {
-                        #badXz -> { cur' = cur with { err = 1 }; },
-                        lit -> {
-                            local ns = if cur.state < 4 { 0 } else if cur.state < 10 { cur.state - 3 } else { cur.state - 6 };
-                            cur' = cur with { rc = lit[0], out = cur.out.push(lit[1]), state = ns };
-                        },
-                    }
-                } else {
-                    match lz_dec_bit(b0[0], 192 + cur.state) {
-                        #badXz -> { cur' = cur with { err = 1 }; },
-                        b1 -> {
-                            local base_st = cur with { rc = b1[0] };
-                            cur' = if b1[1] == 0 { lz_step_match(base_st, ps, dict_start, target_len) } else { lz_step_rep(base_st, ps, dict_start, target_len) };
-                        },
-                    }
-                },
-            }
-        }.cur;
-        if fin_st.err != 0 {
-            fin_st
-        } else {
-            match lz_rc_norm(fin_st.rc) {
-                #badXz -> fin_st with { err = 1 },
-                nr -> if nr.code != 0 || nr.pos != nr.end_pos { fin_st with { err = 1 } } else { fin_st with { rc = nr } },
-            }
-        }
-    };
-
+/// Internal LZMA2 chunk-framing state persisting dictionary boundaries, properties, and probabilities.
 struct Lzma2Loop {
-    pos: int,
-    out: [int],
-    dict_start: int,
-    need_dict_reset: bool,
-    lc: int,
-    lp: int,
-    pb: int,
-    has_props: bool,
-    probs: [int],
-    lstate: int,
-    r0: int,
-    r1: int,
-    r2: int,
-    r3: int,
-    done: bool,
-    err: int,
+  pos: int,
+  out: [int],
+  dict_start: int,
+  need_dict_reset: bool,
+  lc: int,
+  lp: int,
+  pb: int,
+  has_props: bool,
+  probs: [int],
+  lstate: int,
+  r0: int,
+  r1: int,
+  r2: int,
+  r3: int,
+  done: bool,
+  err: int,
 }
-
-// Parses LZMA2 control byte `0x80..=0xFF` (`mode 0..3`: continue, reset state, +props, +dict).
-local lz2_step_lzma(cur: Lzma2Loop, data: [int], ctrl: int, max_out: int) -> Lzma2Loop = {
-    local mode = bitAnd(shr(ctrl, 5), 3);
-    local need_props = mode >= 2;
-    local hdr_len = if need_props { 6 } else { 5 };
-    if cur.pos + hdr_len > data.len || (!need_props && !cur.has_props) || (cur.need_dict_reset && mode < 3) {
-        cur with { err = 1 }
-    } else {
-        local ulen = bitOr(shl(bitAnd(ctrl, 31), 16), codec_u16_be(data, cur.pos + 1)) + 1;
-        local clen = codec_u16_be(data, cur.pos + 3) + 1;
-        local pb_raw = if need_props { codec_get_u8(data, cur.pos + 5) } else { 0 };
-        local n_pb = if need_props { pb_raw div 45 } else { cur.pb };
-        local rem_p = if need_props { pb_raw mod 45 } else { 0 };
-        local n_lp = if need_props { rem_p div 9 } else { cur.lp };
-        local n_lc = if need_props { rem_p mod 9 } else { cur.lc };
-        local lp_lc = n_lc + n_lp;
-        if cur.pos + hdr_len + clen > data.len || (need_props && (pb_raw >= 225 || lp_lc > 4)) {
-            cur with { err = 1 }
-        } else if cur.out.len + ulen > max_out {
-            cur with { err = 2 }
-        } else {
-            local n_ds = if mode == 3 { cur.out.len } else { cur.dict_start };
-            local reset_st = mode >= 1;
-            local lp_lc_s = if lp_lc < 0 { 0 } else { lp_lc };
-            local n_probs = if reset_st { codec_fill(1847 + shl(768, lp_lc_s), 1024) } else { cur.probs };
-            local res = lz_decode_chunk(
-                data, cur.pos + hdr_len, clen, ulen, n_lc, n_lp, n_pb, n_probs, cur.out, n_ds,
-                if reset_st { 0 } else { cur.lstate },
-                if reset_st { 0 } else { cur.r0 }, if reset_st { 0 } else { cur.r1 },
-                if reset_st { 0 } else { cur.r2 }, if reset_st { 0 } else { cur.r3 },
-            );
-            if res.err != 0 {
-                cur with { err = 1 }
-            } else {
-                Lzma2Loop(
-                    pos: cur.pos + hdr_len + clen, out: res.out, dict_start: n_ds, need_dict_reset: false,
-                    lc: n_lc, lp: n_lp, pb: n_pb, has_props: true, probs: res.rc.probs,
-                    lstate: res.state, r0: res.rep0, r1: res.rep1, r2: res.rep2, r3: res.rep3,
-                    done: false, err: 0,
-                )
-            }
-        }
-    }
-};
 
 /// Decodes an LZMA2 stream (`0x01`/`0x02` stored and `0x80..=0xFF` LZMA1 chunks) up to `max_out`.
-lzma2_decode(data: [int], start_pos: int, max_out: int) -> Lzma2Out | #badXz | #limitExceeded = {
-    local init_st = Lzma2Loop(
-        pos: start_pos, out: codec_empty(), dict_start: 0, need_dict_reset: true, lc: 3, lp: 0, pb: 2,
-        has_props: false, probs: codec_empty(), lstate: 0, r0: 0, r1: 0, r2: 0, r3: 0,
-        done: false, err: 0,
-    );
-    local fin = loop {
-        initial cur = init_st;
-        while !cur.done && cur.err == 0;
-        if cur.pos >= data.len {
-            cur' = cur with { err = 1 };
-        } else {
-            local ctrl = codec_get_u8(data, cur.pos);
-            if ctrl == 0 {
-                cur' = cur with { pos = cur.pos + 1, done = true };
-            } else if ctrl == 1 || ctrl == 2 {
-                if cur.pos + 3 > data.len || (ctrl == 2 && cur.need_dict_reset) {
-                    cur' = cur with { err = 1 };
-                } else {
-                    local ulen = codec_u16_be(data, cur.pos + 1) + 1;
-                    if cur.pos + 3 + ulen > data.len {
-                        cur' = cur with { err = 1 };
-                    } else if cur.out.len + ulen > max_out {
-                        cur' = cur with { err = 2 };
-                    } else {
-                        local ds = if ctrl == 1 { cur.out.len } else { cur.dict_start };
-                        cur' = cur with {
-                            pos = cur.pos + 3 + ulen,
-                            out = codec_append_slice(cur.out, data, cur.pos + 3, ulen),
-                            dict_start = ds,
-                            need_dict_reset = false,
-                        };
-                    }
-                }
-            } else if ctrl >= 128 {
-                cur' = lz2_step_lzma(cur, data, ctrl, max_out);
-            } else {
-                cur' = cur with { err = 1 };
-            }
-        }
-    }.cur;
-    if fin.err == 1 { #badXz } else if fin.err == 2 { #limitExceeded } else { Lzma2Out(bytes: fin.out, next_pos: fin.pos) }
+///
+/// Returns `Lzma2Out(bytes, next_pos)` on success, `#badXz` on malformed control/range-coded data,
+/// or `#limitExceeded` when decompressed length would exceed `max_out`.
+lzma2_decode(data: [int], start_pos: int, max_out: int) -> Lzma2Out
+  | #badXz
+  | #limitExceeded = match lzma2_decode_raw(data, start_pos, max_out) {
+  #badXz -> #badXz,
+  #limitExceeded -> #limitExceeded,
+  res -> Lzma2Out(bytes: res[0], next_pos: res[1]),
 };
 
 /// Canonical `O(N)` LZMA2 encoder emitting 64 KiB uncompressed chunks (`0x01`/`0x02`) + `0x00` EOP.
-lzma2_encode_chunks(data: [int]) -> [int] =
-    loop {
-        initial p = 0; initial out = codec_empty();
-        while p < data.len;
-        local rem = data.len - p;
-        local clen = if rem > 65536 { 65536 } else { rem };
-        local ctrl = if p == 0 { 1 } else { 2 };
-        local hdr = codec_push_u16_be(out.push(ctrl), clen - 1);
-        out' = codec_append_slice(hdr, data, p, clen);
-        p' = p + clen;
-    }.out.push(0);
+lzma2_encode_chunks(data: [int]) -> [int] = lzma2_encode_chunks_raw(data);

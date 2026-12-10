@@ -1,479 +1,257 @@
 // Bourdoncle WTO chaotic fixpoint solver, Granger reduced product (`IntInterval x Congruence`),
 // and difference-bound / UTVPI relational feasibility checker (`libzed::algo::fixpoint`,
-// `PortCaps = []`). Pure, zero compiler dependencies, strictly iterative.
+// `PortCaps = []`).
+//
+// Pure, zero compiler dependencies, strictly iterative. Heavy Bellman-Ford and WTO interval
+// fixpoint sweeps live in `src.algo.fixpoint.kernels` while this module preserves the complete
+// public struct and function API.
 
-import src.core.ds.{fill_ints};
-import src.algo.graph.{
-    DiGraph,
-    WtoElem,
-    bourdoncle_wto,
-    digraph_from_edges,
-    digraph_node_count,
-    digraph_reverse,
-};
+import src.algo.fixpoint.kernels.{fp_get, mod_pos, utvpi_bellman_ford_raw, wto_solve_fixpoint_raw};
+
+import src.algo.graph.{DiGraph, digraph_from_edges};
+
 import src.math.num.{
-    Bound,
-    Congruence,
-    IntInterval,
-    cong_bottom,
-    cong_is_empty,
-    cong_meet,
-    cong_mod,
-    cong_top,
-    floor_div,
-    iv_add,
-    iv_contains,
-    iv_empty,
-    iv_is_empty,
-    iv_join,
-    iv_meet,
-    iv_range,
-    iv_singleton,
-    iv_top,
-    iv_widen,
+  Congruence,
+  IntInterval,
+  cong_bottom,
+  cong_is_empty,
+  cong_meet,
+  cong_mod,
+  cong_top,
+  floor_div,
+  iv_contains,
+  iv_empty,
+  iv_is_empty,
+  iv_join,
+  iv_meet,
+  iv_range,
+  iv_singleton,
+  iv_top,
+  iv_widen,
 };
+
+// --- 1. Granger Reduced Product (`IntInterval x Congruence`) ---
 
 /// Reduced-product abstract scalar combining an integer interval and a modular congruence.
-struct ReducedScalar {
-    local _tag: #reducedScalar = #reducedScalar,
-    iv: IntInterval,
-    cg: Congruence,
-}
+struct ReducedScalar { local _tag: #reducedScalar = #reducedScalar, iv: IntInterval, cg: Congruence }
 
+/// Canonical bottom (empty) reduced scalar.
 scalar_bottom() -> ReducedScalar = ReducedScalar(iv: iv_empty(), cg: cong_bottom());
+
+/// Canonical top (unconstrained) reduced scalar.
 scalar_top() -> ReducedScalar = ReducedScalar(iv: iv_top(), cg: cong_top());
 
-scalar_from_range_mod(lo: int, hi: int, rem: int, m: int) -> ReducedScalar =
-    scalar_reduce_granger(iv_range(lo, hi), cong_mod(rem, m));
+/// Constructs and reduces the abstract scalar `[lo, hi] intersect (rem mod m)`.
+scalar_from_range_mod(lo: int, hi: int, rem: int, m: int) -> ReducedScalar = scalar_reduce_granger(
+  iv_range(lo, hi),
+  cong_mod(rem, m),
+);
 
-local mod_pos(a: int, m: int) -> int =
-    if m > 0 { ((a mod m) + m) mod m } else { 0 };
-
-/// Granger reduced product tightening `[lo, hi]` onto congruent endpoints `x == rem (mod m)`;
-/// collapses to bottom when `lo' > hi'` and sharpens `[c, c]` to `const(c)`.
-scalar_reduce_granger(iv: IntInterval, cg: Congruence) -> ReducedScalar =
-    if iv_is_empty(iv) || cong_is_empty(cg) {
-        scalar_bottom()
-    } else if cg.modulus == 0 {
-        if iv_contains(iv, cg.rem) {
-            ReducedScalar(iv: iv_singleton(cg.rem), cg: cg)
-        } else {
-            scalar_bottom()
-        }
-    } else if cg.modulus <= 1 {
-        ReducedScalar(iv: iv, cg: cg)
-    } else {
-        local m = cg.modulus;
-        local r = mod_pos(cg.rem, m);
-        local new_lo = match iv.lo {
-            #negInf -> #negInf,
-            #posInf -> #posInf,
-            #finite(v) -> #finite(v: v + mod_pos(r - v, m)),
-        };
-        local new_hi = match iv.hi {
-            #negInf -> #negInf,
-            #posInf -> #posInf,
-            #finite(v) -> #finite(v: v - mod_pos(v - r, m)),
-        };
-        local tight = IntInterval(lo: new_lo, hi: new_hi);
-        if iv_is_empty(tight) {
-            scalar_bottom()
-        } else {
-            // If interval collapses to a singleton `[c, c]`, sharpen congruence to `const(c)`.
-            local cg2 = match tight.lo {
-                #finite(a) -> match tight.hi {
-                    #finite(b) -> if a == b { Congruence(rem: a, modulus: 0) } else { cg },
-                    _ -> cg,
-                },
-                _ -> cg,
-            };
-            ReducedScalar(iv: tight, cg: cg2)
-        }
+/// Granger reduced product tightening `[lo, hi]` inward onto congruent endpoints `x == rem (mod m)`.
+///
+/// Collapses to `scalar_bottom()` when `lo' > hi'` and sharpens singletons `[c, c]` to `const(c)`.
+scalar_reduce_granger(iv: IntInterval, cg: Congruence) -> ReducedScalar = if iv_is_empty(iv)
+  || cong_is_empty(cg) { scalar_bottom() } else if cg.modulus == 0 {
+  if iv_contains(iv, cg.rem) { ReducedScalar(iv: iv_singleton(cg.rem), cg:) } else { scalar_bottom() }
+} else if cg.modulus <= 1 { ReducedScalar(iv:, cg:) } else {
+  // Snap finite endpoints inward to the nearest integers congruent to `r (mod m)`.
+  m = cg.modulus;
+  r = mod_pos(cg.rem, m);
+  new_lo = match iv.lo {
+    #negInf -> #negInf,
+    #posInf -> #posInf,
+    #finite(v) -> #finite(v: v + mod_pos(r - v, m)),
+  };
+  new_hi = match iv.hi {
+    #negInf -> #negInf,
+    #posInf -> #posInf,
+    #finite(v) -> #finite(v: v - mod_pos(v - r, m)),
+  };
+  tight = IntInterval(lo: new_lo, hi: new_hi);
+  if iv_is_empty(tight) { scalar_bottom() } else {
+    // Exhaustive check (zero wildcards): sharpen `[a, a]` to exact constant congruence `const(a)`.
+    cg2 = match tight.lo {
+      #finite(a) -> match tight.hi {
+        #finite(b) -> if a == b { Congruence(rem: a, modulus: 0) } else { cg },
+        #negInf -> cg,
+        #posInf -> cg,
+      },
+      #negInf -> cg,
+      #posInf -> cg,
     };
-
-scalar_is_empty(s: ReducedScalar) -> bool = iv_is_empty(s.iv) || cong_is_empty(s.cg);
-
-scalar_meet(a: ReducedScalar, b: ReducedScalar) -> ReducedScalar =
-    scalar_reduce_granger(iv_meet(a.iv, b.iv), cong_meet(a.cg, b.cg));
-
-local abs_i(x: int) -> int = if x < 0 { -x } else { x };
-
-local gcd_pos(a0: int, b0: int) -> int =
-    loop {
-        initial a = abs_i(a0);
-        initial b = abs_i(b0);
-        while b > 0;
-        local rem = if b > 0 { a mod b } else { 0 };
-        a' = b;
-        b' = rem;
-    }.a;
-
-// Sound congruence join: `aZ + r1 join bZ + r2 = gcd(a, b, |r1 - r2|)Z + r1`.
-local cong_join(a: Congruence, b: Congruence) -> Congruence =
-    if cong_is_empty(a) {
-        b
-    } else if cong_is_empty(b) {
-        a
-    } else {
-        local g = gcd_pos(gcd_pos(a.modulus, b.modulus), abs_i(a.rem - b.rem));
-        if g == 0 {
-            Congruence(rem: a.rem, modulus: 0)
-        } else if g == 1 {
-            cong_top()
-        } else {
-            cong_mod(a.rem, g)
-        }
-    };
-
-scalar_join(a: ReducedScalar, b: ReducedScalar) -> ReducedScalar =
-    if scalar_is_empty(a) {
-        b
-    } else if scalar_is_empty(b) {
-        a
-    } else {
-        scalar_reduce_granger(iv_join(a.iv, b.iv), cong_join(a.cg, b.cg))
-    };
-
-scalar_widen(prev: ReducedScalar, next: ReducedScalar) -> ReducedScalar =
-    if scalar_is_empty(prev) {
-        next
-    } else {
-        scalar_reduce_granger(iv_widen(prev.iv, next.iv), cong_join(prev.cg, next.cg))
-    };
-
-// Constant-time O(1) zero-allocation membership check on concrete bounds + congruence (`ExpectZero`).
-scalar_contains_o1(lo: int, hi: int, rem: int, modulus: int, x: int) -> int = {
-    local in_iv = x >= lo && x <= hi;
-    local in_cg = if modulus < 0 {
-        false
-    } else if modulus == 0 {
-        x == rem
-    } else if modulus == 1 {
-        true
-    } else {
-        mod_pos(x - rem, modulus) == 0
-    };
-    if in_iv && in_cg { 2 } else { 1 }
+    ReducedScalar(iv: tight, cg: cg2)
+  }
 };
 
-// --- Difference-Bound / UTVPI Relational Feasibility Solver ---
-// Encodes difference constraints `x_dst - x_src <= weight` over `var_count` variables
-// (UTVPI `±x ± y <= c` embeds directly via the standard `2n`-variable doubled encoding
-// `v+ = 2*i`, `v- = 2*i + 1` where `x + y <= c` -> `v+(x) - v-(y) <= c` and `v+(y) - v-(x) <= c`).
+/// Returns `true` iff reduced scalar `s` denotes the empty integer set.
+scalar_is_empty(s: ReducedScalar) -> bool = iv_is_empty(s.iv) || cong_is_empty(s.cg);
+
+/// Sound greatest lower bound (intersection) followed by Granger reduction.
+scalar_meet(a: ReducedScalar, b: ReducedScalar) -> ReducedScalar = scalar_reduce_granger(
+  iv_meet(a.iv, b.iv),
+  cong_meet(a.cg, b.cg),
+);
+
+/// Sound congruence least upper bound: `(aZ + r1) join (bZ + r2) = gcd(a, b, |r1 - r2|)Z + r1`.
+local cong_join(a: Congruence, b: Congruence) -> Congruence = if cong_is_empty(a) { b } else if cong_is_empty(
+  b,
+) { a } else {
+  g = gcd(gcd(a.modulus, b.modulus), abs(a.rem - b.rem));
+  if g == 0 { Congruence(rem: a.rem, modulus: 0) } else if g == 1 { cong_top() } else { cong_mod(a.rem, g) }
+};
+
+/// Sound least upper bound (join) on reduced scalars.
+scalar_join(a: ReducedScalar, b: ReducedScalar) -> ReducedScalar = if scalar_is_empty(a) {
+  b
+} else if scalar_is_empty(b) { a } else { scalar_reduce_granger(iv_join(a.iv, b.iv), cong_join(a.cg, b.cg)) };
+
+/// Sound widening operator preserving congruence precision while guaranteeing termination.
+scalar_widen(prev: ReducedScalar, next: ReducedScalar) -> ReducedScalar = if scalar_is_empty(prev) {
+  next
+} else { scalar_reduce_granger(iv_widen(prev.iv, next.iv), cong_join(prev.cg, next.cg)) };
+
+/// Constant-time `O(1)` zero-allocation membership check on concrete bounds and congruence
+/// (`2` if `x` is contained, `1` otherwise; `ExpectZero`).
+scalar_contains_o1(lo: int, hi: int, rem: int, modulus: int, x: int) -> int {
+  in_iv = x >= lo && x <= hi;
+  in_cg = if modulus < 0 { false } else {
+    match modulus { 0 -> x == rem, 1 -> true, _ -> mod_pos(x - rem, modulus) == 0 }
+  };
+  if in_iv && in_cg { 2 } else { 1 }
+}
+
+// --- 2. Difference-Bound / UTVPI Relational Feasibility Solver ---
 
 /// Weighted difference-constraint graph (`x_dst - x_src <= weight`) for DBM / 2N-node UTVPI solving.
 struct UtvpiGraph {
-    local _tag: #utvpiGraph = #utvpiGraph,
-    var_count: int,
-    srcs: [int],
-    dsts: [int],
-    weights: [int],
+  local _tag: #utvpiGraph = #utvpiGraph,
+  var_count: int[0..],
+  srcs: [int],
+  dsts: [int],
+  weights: [int],
 }
 
-utvpi_new(var_count: int) -> UtvpiGraph =
-    UtvpiGraph(var_count: if var_count < 0 { 0 } else { var_count }, srcs: [], dsts: [], weights: []);
+/// Creates an empty `UtvpiGraph` over `max(0, var_count)` constraint nodes.
+utvpi_new(var_count: int) -> UtvpiGraph = UtvpiGraph(
+  var_count: max(0, var_count),
+  srcs: [],
+  dsts: [],
+  weights: [],
+);
 
-// Adds difference constraint `x_dst - x_src <= weight`.
-utvpi_add_diff(g: UtvpiGraph, src: int, dst: int, weight: int) -> UtvpiGraph | #invalidVar =
-    if src < 0 || src >= g.var_count || dst < 0 || dst >= g.var_count {
-        #invalidVar
-    } else {
-        UtvpiGraph(
-            var_count: g.var_count,
-            srcs: g.srcs.push(src),
-            dsts: g.dsts.push(dst),
-            weights: g.weights.push(weight),
-        )
-    };
-
-// Adds general UTVPI constraint `sx * x + sy * y <= c` (`sx, sy in {-1, +1}`) on a `2*N`-node graph
-// (`pos(v) = 2*v`, `neg(v) = 2*v + 1`).
-utvpi_add_unit_two_var(
-    g: UtvpiGraph,
-    x: int,
-    sx: int,
-    y: int,
-    sy: int,
-    c: int,
-) -> UtvpiGraph | #invalidVar = {
-    local max_v = g.var_count div 2;
-    if x < 0 || x >= max_v || y < 0 || y >= max_v || (sx != 1 && sx != -1) || (sy != 1 && sy != -1) {
-        #invalidVar
-    } else {
-        local xp = 2 * x;
-        local xm = 2 * x + 1;
-        local yp = 2 * y;
-        local ym = 2 * y + 1;
-        // Integer UTVPI tightening: for unary `2*sx*x <= c`, tighten `c` to `2 * floor(c / 2)`.
-        local eff_c = if x == y && sx == sy {
-            (floor_div(c, 2) else #divByZero -> 0) * 2
-        } else {
-            c
-        };
-        local u1 = if sy > 0 { ym } else { yp };
-        local v1 = if sx > 0 { xp } else { xm };
-        local u2 = if sx > 0 { xm } else { xp };
-        local v2 = if sy > 0 { yp } else { ym };
-        UtvpiGraph(
-            var_count: g.var_count,
-            srcs: g.srcs.push(u1).push(u2),
-            dsts: g.dsts.push(v1).push(v2),
-            weights: g.weights.push(eff_c).push(eff_c),
-        )
-    }
+/// Adds difference constraint `x_dst - x_src <= weight`; returns `#invalidVar` if out of range.
+utvpi_add_diff(g: UtvpiGraph, src: int, dst: int, weight: int) -> UtvpiGraph | #invalidVar = if src < 0
+  || src >= g.var_count
+  || dst < 0
+  || dst >= g.var_count { #invalidVar } else {
+  g with { srcs = g.srcs.push(src), dsts = g.dsts.push(dst), weights = g.weights.push(weight) }
 };
 
-local fp_get(xs: [int], idx: int, def: int) -> int =
-    xs[idx] else #outOfBounds -> def;
-
-local fp_set(xs: [int], idx: int, val: int) -> [int] =
-    if idx >= 0 && idx < xs.len {
-        xs.set(idx, val) else #outOfBounds -> []
-    } else {
-        xs
-    };
+/// Adds general UTVPI constraint `sx * x + sy * y <= c` (`sx, sy in {-1, +1}`) on a `2*N`-node
+/// doubled graph (`pos(v) = 2*v`, `neg(v) = 2*v + 1`); returns `#invalidVar` on invalid inputs.
+utvpi_add_unit_two_var(g: UtvpiGraph, x: int, sx: int, y: int, sy: int, c: int) -> UtvpiGraph | #invalidVar {
+  max_v = g.var_count div 2;
+  valid_signs = (sx == 1 || sx == -1) && (sy == 1 || sy == -1);
+  if x < 0 || x >= max_v || y < 0 || y >= max_v || !valid_signs { #invalidVar } else {
+    xp = 2 * x;
+    xm = 2 * x + 1;
+    yp = 2 * y;
+    ym = 2 * y + 1;
+    // Integer UTVPI tightening: unary `2 * sx * x <= c` sharpens to `2 * floor(c / 2)`.
+    eff_c = if x == y && sx == sy { (floor_div(c, 2) else #divByZero -> 0) * 2 } else { c };
+    u1 = if sy > 0 { ym } else { yp };
+    v1 = if sx > 0 { xp } else { xm };
+    u2 = if sx > 0 { xm } else { xp };
+    v2 = if sy > 0 { yp } else { ym };
+    g with {
+      srcs = g.srcs.push(u1).push(u2),
+      dsts = g.dsts.push(v1).push(v2),
+      weights = g.weights.push(eff_c).push(eff_c),
+    }
+  }
+}
 
 /// Bounded Bellman-Ford feasibility & potential solver (zero-initialized potentials).
+///
 /// Returns feasible potentials `[p_0..p_{n-1}]`, `#infeasible` (negative cycle), or `#fuelExhausted`.
-utvpi_check_feasible(g: UtvpiGraph, max_rounds: int) -> [int] | #infeasible | #fuelExhausted =
-    if max_rounds < 1 {
-        #fuelExhausted
-    } else if g.var_count == 0 {
-        []
-    } else {
-        local n = g.var_count;
-        local m = g.srcs.len;
-        local limit = if n < max_rounds { n } else { max_rounds };
-        local run = loop {
-            initial round = 0;
-            initial dist = fill_ints(n, 0);
-            initial changed = true;
-            while round < limit && changed;
-            local relax = loop {
-                initial ei = 0;
-                initial d = dist;
-                initial ch = false;
-                while ei < m;
-                local u = fp_get(g.srcs, ei, 0);
-                local v = fp_get(g.dsts, ei, 0);
-                local w = fp_get(g.weights, ei, 0);
-                local cand = fp_get(d, u, 0) + w;
-                local cur = fp_get(d, v, 0);
-                d' = if cand < cur { fp_set(d, v, cand) } else { d };
-                ch' = ch || cand < cur;
-                ei' = ei + 1;
-            };
-            dist' = relax.d;
-            changed' = relax.ch;
-            round' = round + 1;
-        };
-        if !run.changed {
-            run.dist
-        } else if run.round >= n {
-            // Still relaxing on iteration `n` => genuine negative cycle!
-            #infeasible
-        } else {
-            #fuelExhausted
-        }
-    };
+utvpi_check_feasible(g: UtvpiGraph, max_rounds: int) -> [int]
+  | #infeasible
+  | #fuelExhausted = utvpi_bellman_ford_raw(g.var_count, g.srcs, g.dsts, g.weights, max_rounds);
 
-// --- Bourdoncle WTO Chaotic Fixpoint Solver over Interval Abstract Domain ---
+// --- 3. Bourdoncle WTO Chaotic Fixpoint Solver over Interval Abstract Domain ---
 
 /// Per-node interval fixpoint summary (`node_unbounded_hi[u] == 1` flags `+inf` upper bound).
 struct FixpointResult {
-    local _tag: #fixpointResult = #fixpointResult,
-    converged: bool,
-    iterations: int,
-    node_lo: [int],
-    node_hi: [int],
-    node_unbounded_hi: [int],
+  local _tag: #fixpointResult = #fixpointResult,
+  converged: bool,
+  iterations: int[0..],
+  node_lo: [int],
+  node_hi: [int],
+  node_unbounded_hi: [int],
 }
 
-local bound_lo_int(b: Bound) -> int = match b {
-    #finite(v) -> v,
-    _ -> -1000000000,
-};
-
-local bound_hi_int(b: Bound) -> int = match b {
-    #finite(v) -> v,
-    _ -> 1000000000,
-};
-
-local bound_is_pos_inf(b: Bound) -> int = match b {
-    #posInf -> 1,
-    _ -> 0,
-};
-
-local iv_eq(a: IntInterval, b: IntInterval) -> bool = {
-    local lo_same = match a.lo {
-        #negInf -> match b.lo { #negInf -> true, _ -> false },
-        #posInf -> match b.lo { #posInf -> true, _ -> false },
-        #finite(va) -> match b.lo { #finite(vb) -> va == vb, _ -> false },
-    };
-    local hi_same = match a.hi {
-        #negInf -> match b.hi { #negInf -> true, _ -> false },
-        #posInf -> match b.hi { #posInf -> true, _ -> false },
-        #finite(va) -> match b.hi { #finite(vb) -> va == vb, _ -> false },
-    };
-    lo_same && hi_same
-};
-
-local iv_set(xs: [IntInterval], idx: int, v: IntInterval) -> [IntInterval] =
-    if idx >= 0 && idx < xs.len {
-        xs.set(idx, v) else #outOfBounds -> []
-    } else {
-        xs
-    };
-
-struct WtoPrepStep {
-    ord: [int],
-    hd: [int],
-}
+/// Intermediate schedule pair holding flat WTO visit order and loop-head markers.
+struct WtoPrepStep { ord: [int], hd: [int] }
 
 /// Solves interval dataflow over CFG `g` from `entry` in Bourdoncle WTO order: joins
 /// predecessors, adds `step_add[u]`, and widens WTO heads after `widen_after` rounds.
 wto_solve_fixpoint(
-    g: DiGraph,
-    entry: int,
-    init_lo: int,
-    init_hi: int,
-    step_add: [int],
-    widen_after: int,
-    max_iters: int,
-) -> FixpointResult | #invalidCfg = {
-    local n = digraph_node_count(g);
-    if n < 1 || entry < 0 || entry >= n || step_add.len != n || max_iters < 1 {
-        #invalidCfg
-    } else {
-        local rev = digraph_reverse(g);
-        local wto = bourdoncle_wto(g, entry);
-        // Extract flat vertex visit order + mark WTO loop heads (`#openComp(head)`).
-        local prep = loop {
-            initial i = 0;
-            initial order: [int] = [];
-            initial is_head = fill_ints(n, 0);
-            while i < wto.len;
-            local el = wto[i] else #outOfBounds -> #vertex(id: -1);
-            local st = match el {
-                #vertex(id) -> WtoPrepStep(ord: order.push(id), hd: is_head),
-                #openComp(h) -> WtoPrepStep(ord: order.push(h), hd: fp_set(is_head, h, 1)),
-                #closeComp(_) -> WtoPrepStep(ord: order, hd: is_head),
-            };
-            order' = st.ord;
-            is_head' = st.hd;
-            i' = i + 1;
-        };
-        local init_iv = iv_range(init_lo, init_hi);
-        local state0 = loop {
-            initial i = 0;
-            initial arr: [IntInterval] = [];
-            while i < n;
-            arr' = arr.push(if i == entry { init_iv } else { iv_empty() });
-            i' = i + 1;
-        }.arr;
-        local run = loop {
-            initial iter = 0;
-            initial states = state0;
-            initial changed = true;
-            while iter < max_iters && changed;
-            local sweep = loop {
-                initial k = 0;
-                initial st = states;
-                initial ch = false;
-                while k < prep.order.len;
-                local u = fp_get(prep.order, k, 0);
-                local prev = st[u] else #outOfBounds -> iv_empty();
-                local lo = fp_get(rev.offsets, u, 0);
-                local hi = fp_get(rev.offsets, u + 1, lo);
-                local joined = loop {
-                    initial ei = lo;
-                    initial acc = if u == entry { init_iv } else { iv_empty() };
-                    while ei < hi;
-                    local p = fp_get(rev.targets, ei, 0);
-                    local piv = st[p] else #outOfBounds -> iv_empty();
-                    acc' = iv_join(acc, piv);
-                    ei' = ei + 1;
-                }.acc;
-                local delta = fp_get(step_add, u, 0);
-                local transferred = if iv_is_empty(joined) {
-                    iv_empty()
-                } else if u == entry && hi == lo {
-                    joined
-                } else {
-                    iv_add(joined, iv_singleton(delta))
-                };
-                local is_h = fp_get(prep.is_head, u, 0) == 1;
-                local next_iv = if is_h && iter >= widen_after {
-                    iv_widen(prev, transferred)
-                } else {
-                    iv_join(prev, transferred)
-                };
-                local diff = !iv_eq(prev, next_iv);
-                st' = if diff { iv_set(st, u, next_iv) } else { st };
-                ch' = ch || diff;
-                k' = k + 1;
-            };
-            states' = sweep.st;
-            changed' = sweep.ch;
-            iter' = iter + 1;
-        };
-        local out = loop {
-            initial i = 0;
-            initial los: [int] = [];
-            initial his: [int] = [];
-            initial unb: [int] = [];
-            while i < n;
-            local iv = run.states[i] else #outOfBounds -> iv_empty();
-            los' = los.push(bound_lo_int(iv.lo));
-            his' = his.push(bound_hi_int(iv.hi));
-            unb' = unb.push(bound_is_pos_inf(iv.hi));
-            i' = i + 1;
-        };
-        FixpointResult(
-            converged: !run.changed,
-            iterations: run.iter,
-            node_lo: out.los,
-            node_hi: out.his,
-            node_unbounded_hi: out.unb,
-        )
-    }
+  g: DiGraph,
+  entry: int,
+  init_lo: int,
+  init_hi: int,
+  step_add: [int],
+  widen_after: int,
+  max_iters: int,
+) -> FixpointResult | #invalidCfg = match wto_solve_fixpoint_raw(
+  g,
+  entry,
+  init_lo,
+  init_hi,
+  step_add,
+  widen_after,
+  max_iters,
+) {
+  #invalidCfg -> #invalidCfg,
+  res -> FixpointResult(
+    converged: res[0],
+    iterations: res[1],
+    node_lo: res[2],
+    node_hi: res[3],
+    node_unbounded_hi: res[4],
+  ),
 };
 
-// Convenience edge-list entry for Bourdoncle WTO chaotic fixpoint solving.
+/// Convenience edge-list entry validating endpoints and solving Bourdoncle WTO interval fixpoint.
 wto_solve_edges(
-    node_count: int,
-    srcs: [int],
-    dsts: [int],
-    entry: int,
-    init_lo: int,
-    init_hi: int,
-    step_add: [int],
-    widen_after: int,
-    max_iters: int,
-) -> FixpointResult | #invalidCfg =
-    if node_count < 1 || srcs.len != dsts.len {
-        #invalidCfg
-    } else {
-        local edges_ok = loop {
-            initial i = 0;
-            initial ok = true;
-            while i < srcs.len && ok;
-            local s = fp_get(srcs, i, -1);
-            local d = fp_get(dsts, i, -1);
-            ok' = s >= 0 && s < node_count && d >= 0 && d < node_count;
-            i' = i + 1;
-        }.ok;
-        if !edges_ok {
-            #invalidCfg
-        } else {
-            wto_solve_fixpoint(
-                digraph_from_edges(node_count, srcs, dsts),
-                entry,
-                init_lo,
-                init_hi,
-                step_add,
-                widen_after,
-                max_iters,
-            )
-        }
-    };
+  node_count: int,
+  srcs: [int],
+  dsts: [int],
+  entry: int,
+  init_lo: int,
+  init_hi: int,
+  step_add: [int],
+  widen_after: int,
+  max_iters: int,
+) -> FixpointResult | #invalidCfg = if node_count < 1 || srcs.len != dsts.len { #invalidCfg } else {
+  edges_ok = loop {
+    initial i = 0;
+    initial .ok = true;
+    while i < srcs.len && ok;
+    s = fp_get(srcs, i, -1);
+    d = fp_get(dsts, i, -1);
+    ok' = s >= 0 && s < node_count && d >= 0 && d < node_count;
+    i' = i + 1;
+  }.ok;
+  if !edges_ok { #invalidCfg } else {
+    wto_solve_fixpoint(
+      digraph_from_edges(node_count, srcs, dsts),
+      entry,
+      init_lo,
+      init_hi,
+      step_add,
+      widen_after,
+      max_iters,
+    )
+  }
+};

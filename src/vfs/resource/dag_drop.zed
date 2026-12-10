@@ -1,0 +1,135 @@
+// Iterative Perceus dependency-DAG teardown kernel (`libzed::vfs::resource::dag_drop`, `PortCaps = []`).
+//
+// Executes constant-stack, `O(V + E)` reverse-dependency release over the flat SoA tables owned by
+// `ResPool`: once a resource's refcount hits `0`, it is physically finalized (unless borrowed or
+// already closed) and its retained parent dependency handles are decremented in reverse order so
+// children always close strictly before their parents without risking call-stack overflow.
+
+import src.codec.crc.{codec_set_i};
+
+/// Validates all dependency handle IDs in `deps` (in-range and live `rc > 0`), then retains each
+/// parent (`rc[d] += 1`) and appends CSR edges to `dep_edges`. Returns `(new_rc, new_edges)` or
+/// `#invalidResource`.
+res_retain_deps(rc_in: [int], dep_edges_in: [int], deps: [int]) -> ([int], [int]) | #invalidResource {
+  // First pass: fail-closed check before mutating any parent refcount.
+  bad = loop {
+    initial i = 0;
+    initial .err = false;
+    while i < deps.len && !err;
+    d = deps[i] else #outOfBounds -> -1;
+    err' = d < 0 || d >= rc_in.len || (rc_in[d] else #outOfBounds -> 0) <= 0;
+    i' = i + 1;
+  }.err;
+  if bad { #invalidResource } else {
+    // Second pass: increment each parent's RC and append CSR edges in order.
+    st = loop {
+      initial i = 0;
+      initial .nrc = rc_in;
+      initial .nedges = dep_edges_in;
+      while i < deps.len;
+      d = deps[i] else #outOfBounds -> 0;
+      nrc' = codec_set_i(nrc, d, (nrc[d] else #outOfBounds -> 0) + 1);
+      nedges' = nedges.push(d);
+      i' = i + 1;
+    };
+    (st.nrc, st.nedges)
+  }
+}
+
+/// Decrements every dependency edge of `nid` in reverse order, pushing newly zero-RC parents onto `stk`.
+local res_push_zero_deps(
+  rc_in: [int],
+  stk_in: [int],
+  sp_in: int,
+  dep_edges: [int],
+  dep_start: int,
+  dep_len: int,
+) -> ([int], [int], int) {
+  st = loop {
+    // Walk dependencies from last to first so stack pop order matches forward dependency order.
+    initial k = dep_len - 1;
+    initial .rca = rc_in;
+    initial .sa = stk_in;
+    initial .spa = sp_in;
+    while k >= 0;
+    dep = dep_edges[dep_start + k] else #outOfBounds -> -1;
+    drc = rca[dep] else #outOfBounds -> 0;
+    if drc > 1 {
+      // Dependency still has other live owners: decrement refcount without closing.
+      rca' = codec_set_i(rca, dep, drc - 1);
+    } else if drc == 1 {
+      // Final reference released: transition `dep` to RC=0 and push it onto the worklist stack.
+      rca' = codec_set_i(rca, dep, 0);
+      sa' = if spa < sa.len { codec_set_i(sa, spa, dep) } else { sa.push(dep) };
+      spa' = spa + 1;
+    };
+    k' = k - 1;
+  };
+  (st.rca, st.sa, st.spa)
+}
+
+/// Runs the iterative dependency-DAG drop loop starting from root handle `id` (whose RC reached 0).
+///
+/// Returns `(rc, closed, phys_closed, open_resources, physical_close_count, open_fds,
+/// live_spill_files, live_spill_bytes, close_order)`.
+res_dag_drop_run(
+  id: int,
+  rc0: [int],
+  cl0: [int],
+  pc0: [int],
+  brw: [int],
+  isfd: [int],
+  spb: [int],
+  ds0: [int],
+  dl0: [int],
+  de0: [int],
+  or0: int,
+  pcc0: int,
+  ofd0: int,
+  lsf0: int,
+  lsb0: int,
+  ord0: [int],
+  rec: bool,
+) -> ([int], [int], [int], int, int, int, int, int, [int]) {
+  fin = loop {
+    initial .rc = codec_set_i(rc0, id, 0);
+    initial .cl = cl0;
+    initial .pc = pc0;
+    initial .or_c = or0;
+    initial .pcc = pcc0;
+    initial .ofd = ofd0;
+    initial .lsf = lsf0;
+    initial .lsb = lsb0;
+    initial .ord = ord0;
+    initial stk = [id];
+    initial sp = 1;
+    while sp > 0;
+    // Pop the next zero-RC resource handle from the iterative teardown worklist.
+    nsp = sp - 1;
+    nid = stk[nsp] else #outOfBounds -> -1;
+    // Mark handle logically closed and determine whether physical teardown runs now.
+    cl1 = if (cl[nid] else #outOfBounds -> 1) == 0 { codec_set_i(cl, nid, 1) } else { cl };
+    do_fin = (brw[nid] else #outOfBounds -> 0) == 0 && (pc[nid] else #outOfBounds -> 1) == 0;
+    fd_dec = if do_fin { isfd[nid] else #outOfBounds -> 0 } else { 0 };
+    sb = if do_fin { spb[nid] else #outOfBounds -> 0 } else { 0 };
+    sp_dec = if do_fin && sb > 0 { 1 } else { 0 };
+    pc1 = if do_fin { codec_set_i(pc, nid, 1) } else { pc };
+    ord1 = if do_fin && rec { ord.push(nid) } else { ord };
+    // Decrement all retained parent handles and enqueue any whose refcount reaches zero.
+    ds = ds0[nid] else #outOfBounds -> 0;
+    dl = dl0[nid] else #outOfBounds -> 0;
+    pushed = res_push_zero_deps(rc, stk, nsp, de0, ds, dl);
+    rc' = pushed[0];
+    cl' = cl1;
+    pc' = pc1;
+    or_c' = if do_fin && or_c > 0 { or_c - 1 } else { or_c };
+    pcc' = if do_fin { pcc + 1 } else { pcc };
+    ofd' = max(ofd - fd_dec, 0);
+    lsf' = max(lsf - sp_dec, 0);
+    lsb' = max(lsb - sb, 0);
+    ord' = ord1;
+    stk' = pushed[1];
+    sp' = pushed[2];
+  };
+  (fin.rc, fin.cl, fin.pc, fin.or_c, fin.pcc, fin.ofd, fin.lsf, fin.lsb, fin.ord)
+}

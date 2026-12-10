@@ -1,0 +1,206 @@
+// Compressed Sparse Row (CSR) directed-graph construction, transpose, DFS ordering,
+// and reusable-scratch induced subgraphs (`libzed::algo::graph::csr`, `PortCaps = []`).
+//
+// Operates directly on raw `(node_count, offsets, targets)` CSR tuples so higher-level
+// graph algorithms (`topo`, `scc`, `dom`, `cycle`) share one cycle-free foundation. Every
+// `.set` uses an empty-array unreachable arm (`-> []`) after bounds checks for Perceus `RC = 1`.
+
+import src.core.ds.{fill_bools, fill_ints};
+
+/// Updates `xs[idx] = val` in-place (`RC = 1`) when `0 <= idx < xs.len`; returns `xs` unchanged
+/// otherwise.
+set_int_in_bounds(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Updates `xs[idx] = val` in-place (`RC = 1`) when `0 <= idx < xs.len`; returns `xs` unchanged
+/// otherwise.
+set_bool_in_bounds(xs: [bool], idx: int, val: bool) -> [bool] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Counts valid out-degrees per vertex (`0 <= u, v < n`) in a single `O(E)` pass.
+local csr_count_out_degrees(n: int[0..], srcs: [int], dsts: [int], m: int[0..]) -> [int] = loop {
+  initial i = 0;
+  initial .d = fill_ints(n, 0);
+  while i < m;
+  u = srcs[i] else #outOfBounds -> -1;
+  v = dsts[i] else #outOfBounds -> -1;
+  d' = if u >= 0 && u < n && v >= 0 && v < n {
+    cur = d[u] else #outOfBounds -> 0;
+    set_int_in_bounds(d, u, cur + 1)
+  } else { d };
+  i' = i + 1;
+}.d;
+
+/// Builds a flat CSR representation `(n, offsets, targets)` from parallel edge arrays in `O(V + E)`.
+///
+/// Edges with out-of-range endpoints (`< 0` or `>= n`) are silently skipped.
+csr_build_raw(node_count: int, srcs: [int], dsts: [int]) -> (int[0..], [int], [int]) {
+  n = max(0, node_count);
+  m = min(srcs.len, dsts.len);
+  // Phase 1: tally per-vertex out-degrees.
+  deg = csr_count_out_degrees(n, srcs, dsts, m);
+  // Phase 2: exclusive prefix sums yield the `(n + 1)`-element CSR row-pointer array.
+  offs = loop {
+    initial u = 0;
+    initial .acc = 0;
+    initial .off = fill_ints(n + 1, 0);
+    while u < n;
+    du = deg[u] else #outOfBounds -> 0;
+    off' = set_int_in_bounds(off, u, acc);
+    acc' = acc + du;
+    u' = u + 1;
+  };
+  offsets = set_int_in_bounds(offs.off, n, offs.acc);
+  // Phase 3: scatter edge targets into each source vertex's contiguous slice.
+  scattered = loop {
+    initial i = 0;
+    initial cursor = offsets;
+    initial .tgt = fill_ints(offs.acc, 0);
+    while i < m;
+    u = srcs[i] else #outOfBounds -> -1;
+    v = dsts[i] else #outOfBounds -> -1;
+    valid = u >= 0 && u < n && v >= 0 && v < n;
+    pos = if valid { cursor[u] else #outOfBounds -> 0 } else { 0 };
+    tgt' = if valid { set_int_in_bounds(tgt, pos, v) } else { tgt };
+    cursor' = if valid { set_int_in_bounds(cursor, u, pos + 1) } else { cursor };
+    i' = i + 1;
+  };
+  (n, offsets, scattered.tgt)
+}
+
+/// Builds the transpose (reversed-edge) CSR tuple `(n, rev_offsets, rev_targets)` in `O(V + E)`.
+csr_reverse_raw(n: int[0..], offsets: [int], targets: [int]) -> (int[0..], [int], [int]) {
+  // Collect reversed edges `(v -> u)` for every forward edge `(u -> v)`.
+  pairs = loop {
+    initial u = 0;
+    initial .rs = [];
+    initial .rd = [];
+    while u < n;
+    lo = offsets[u] else #outOfBounds -> 0;
+    hi = offsets[u + 1] else #outOfBounds -> lo;
+    inner = loop {
+      initial ei = lo;
+      initial .s_acc = rs;
+      initial .d_acc = rd;
+      while ei < hi;
+      v = targets[ei] else #outOfBounds -> 0;
+      s_acc' = s_acc.push(v);
+      d_acc' = d_acc.push(u);
+      ei' = ei + 1;
+    };
+    rs' = inner.s_acc;
+    rd' = inner.d_acc;
+    u' = u + 1;
+  };
+  csr_build_raw(n, pairs.rs, pairs.rd)
+}
+
+/// Returns `true` iff vertex `u` has a direct self-loop edge `u -> u`.
+csr_has_self_loop_raw(offsets: [int], targets: [int], u: int) -> bool {
+  lo = offsets[u] else #outOfBounds -> 0;
+  hi = offsets[u + 1] else #outOfBounds -> lo;
+  loop {
+    initial ei = lo;
+    initial .found = false;
+    while ei < hi && !found;
+    v = targets[ei] else #outOfBounds -> -1;
+    found' = v == u;
+    ei' = ei + 1;
+  }.found
+}
+
+/// Computes iterative DFS `(preorder, postorder)` over vertices reachable from `entry` in `O(V + E)`.
+///
+/// Uses an explicit heap stack `(dfs_u, dfs_e)` to guarantee zero native stack overflow.
+csr_dfs_orders_raw(n: int[0..], offsets: [int], targets: [int], entry: int) -> ([int], [int]) = if entry < 0
+  || entry >= n { ([], []) } else {
+  seen0 = set_bool_in_bounds(fill_bools(n, false), entry, true);
+  st = loop {
+    initial dfs_u = [entry];
+    initial dfs_e = [offsets[entry] else #outOfBounds -> 0];
+    initial seen = seen0;
+    initial .pre = [entry];
+    initial .post = [];
+    while dfs_u.len > 0;
+    top_i = dfs_u.len - 1;
+    u = dfs_u[top_i] else #outOfBounds -> 0;
+    ei = dfs_e[top_i] else #outOfBounds -> 0;
+    hi = offsets[u + 1] else #outOfBounds -> ei;
+    has_edge = ei < hi;
+    v = if has_edge { targets[ei] else #outOfBounds -> 0 } else { 0 };
+    v_unseen = has_edge && !(seen[v] else #outOfBounds -> true);
+    // Either descend into unseen `v`, advance edge cursor on `u`, or pop finished `u`.
+    dfs_u' = if v_unseen { dfs_u.push(v) } else if has_edge { dfs_u } else {
+      match dfs_u.pop() { #empty -> [], p -> p[0] }
+    };
+    dfs_e' = if v_unseen {
+      e1 = set_int_in_bounds(dfs_e, top_i, ei + 1);
+      e1.push(offsets[v] else #outOfBounds -> 0)
+    } else if has_edge { set_int_in_bounds(dfs_e, top_i, ei + 1) } else {
+      match dfs_e.pop() { #empty -> [], p -> p[0] }
+    };
+    seen' = if v_unseen { set_bool_in_bounds(seen, v, true) } else { seen };
+    pre' = if v_unseen { pre.push(v) } else { pre };
+    post' = if !has_edge { post.push(u) } else { post };
+  };
+  (st.pre, st.post)
+};
+
+/// Builds a dense induced CSR subgraph over `subset` (dropping edges targeting `exclude`) while
+/// reusing and resetting caller-supplied scratch array `g_to_l_in` in `O(|subset| + deg(subset))`.
+csr_induced_subgraph_raw(
+  n: int[0..],
+  offsets: [int],
+  targets: [int],
+  subset: [int],
+  exclude: int,
+  g_to_l_in: [int],
+) -> (int[0..], [int], [int], [int]) {
+  k = subset.len;
+  // Map global vertex IDs in `subset` to dense local IDs `0..<k` inside the scratch table.
+  g_to_l = loop {
+    initial i = 0;
+    initial .tbl = g_to_l_in;
+    while i < k;
+    u = subset[i] else #outOfBounds -> -1;
+    tbl' = if u >= 0 && u < n { set_int_in_bounds(tbl, u, i) } else { tbl };
+    i' = i + 1;
+  }.tbl;
+  // Collect induced local edges `(i -> g_to_l[v])` excluding target `exclude`.
+  edges = loop {
+    initial i = 0;
+    initial .srcs = [];
+    initial .dsts = [];
+    while i < k;
+    u = subset[i] else #outOfBounds -> -1;
+    lo = offsets[u] else #outOfBounds -> 0;
+    hi = offsets[u + 1] else #outOfBounds -> lo;
+    inner = loop {
+      initial ei = lo;
+      initial .ss = srcs;
+      initial .ds = dsts;
+      while ei < hi;
+      v = targets[ei] else #outOfBounds -> -1;
+      lv = if v >= 0 && v < n && v != exclude { g_to_l[v] else #outOfBounds -> -1 } else { -1 };
+      ss' = if lv >= 0 { ss.push(i) } else { ss };
+      ds' = if lv >= 0 { ds.push(lv) } else { ds };
+      ei' = ei + 1;
+    };
+    srcs' = inner.ss;
+    dsts' = inner.ds;
+    i' = i + 1;
+  };
+  // Reset modified entries in `g_to_l` back to `-1` in `O(|subset|)` for zero-alloc reuse.
+  cleared = loop {
+    initial i = 0;
+    initial .tbl = g_to_l;
+    while i < k;
+    u = subset[i] else #outOfBounds -> -1;
+    tbl' = if u >= 0 && u < n { set_int_in_bounds(tbl, u, -1) } else { tbl };
+    i' = i + 1;
+  }.tbl;
+  sub = csr_build_raw(k, edges.srcs, edges.dsts);
+  (sub[0], sub[1], sub[2], cleared)
+}

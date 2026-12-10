@@ -1,129 +1,179 @@
-// Full-package integration test importing all 14 core `libzed` bootstrap modules
-// simultaneously to verify acyclicity, zero symbol collisions, zero warnings, and
-// native JIT execution with zero heap leaks (`live_objects() == 0`).
+// Full-package integration test importing all 14 core `libzed` bootstrap modules simultaneously to verify
+// acyclicity, zero symbol collisions, zero warnings, and native JIT execution with zero heap leaks
+// (`live_objects() == 0`).
+
+import src.algo.graph.{digraph_from_edges, tarjan_scc};
+
+import src.codec.base.{
+  bin_read_uleb128,
+  bin_reader_new,
+  bin_write_uleb128,
+  bin_writer_finish,
+  bin_writer_new,
+};
 
 import src.core.brand.{arena_idx, arena_raw, file_idx, line_raw};
-import src.sys.cli.{CommandSpec, FlagSpec, cli_has_flag, parse_cli};
-import src.codec.base.{
-    bin_read_uleb128,
-    bin_reader_new,
-    bin_write_uleb128,
-    bin_writer_finish,
-    bin_writer_new,
-};
-import src.text.diag.{DiagDoc, diag_bag_error_count, diag_bag_new, diag_bag_push, render_diag_plain};
+
 import src.core.ds.{BitSet, bitset_count, bitset_new, bitset_set, bitset_test, radix_sort_nonneg};
-import src.sys.fs.{fs_cap_new, stage_commit, stage_new, stage_write, vfs_new, vfs_read};
-import src.algo.graph.{digraph_from_edges, tarjan_scc};
+
 import src.core.hash.{blake3_u8, digest_to_hex};
+
 import src.core.intern.{interner_intern, interner_new, interner_resolve};
-import src.text.log.{LogField, log_emit, log_sink_len, log_sink_new};
+
 import src.math.num.{broadcast_shapes, rat_add, rat_from_int, rat_new, shape_new, shape_numel};
+
+import src.sys.cli.{CommandSpec, FlagSpec, cli_has_flag, parse_cli};
+
+import src.sys.fs.{fs_cap_new, stage_commit, stage_new, stage_write, vfs_new, vfs_read};
+
 import src.sys.parallel.{reduce_tree_add, schedule_dag_waves};
+
+import src.sys.pmu.{PmuSample, bench_eval_samples, bench_verdict_passed, pmu_cap_allowed, pmu_cap_grant};
+
 import src.sys.proc.{env_filter_apply, env_filter_hermetic, env_lookup, exit_ok};
+
+import src.text.diag.{DiagDoc, diag_bag_error_count, diag_bag_new, diag_bag_push, render_diag_plain};
+
+import src.text.log.{LogField, log_emit, log_sink_len, log_sink_new};
+
 import src.text.text.{
-    LineIndex,
-    line_index_build,
-    line_index_line_at,
-    source_map_add,
-    source_map_new,
-    span_new,
-    u8_eq,
+  LineIndex,
+  line_index_build,
+  line_index_line_at,
+  source_map_add,
+  source_map_new,
+  span_new,
+  u8_eq,
 };
 
-test_all_14_modules_integrated() -> bool = {
-    local b_ok = arena_raw(arena_idx(5)) == 5;
-    local bs = bitset_set(bitset_new(64), 7);
-    local sorted = radix_sort_nonneg([4, 1, 3]);
+/// Exercises Layer-0/1/2 pure modules (`brand`, `ds`, `graph`, `parallel`, `num`, `hash`).
+local check_core_graph_math_hash() -> bool {
+  // Nominal index brand roundtrip, BitSet point mutation, and LSD radix sort.
+  b_ok = arena_raw(arena_idx(5)) == 5;
+  bs = bitset_set(bitset_new(64), 7);
+  sorted = radix_sort_nonneg([4, 1, 3]);
 
-    local g = digraph_from_edges(3, [0, 1], [1, 2]);
-    local scc = tarjan_scc(g);
-    local waves_ok = match schedule_dag_waves(g) {
-        #cyclic -> false,
-        dw -> dw.waves.len == 3,
-    };
+  // 3-node chain graph: 3 singleton SCCs and 3 sequential Kahn DAG waves.
+  g = digraph_from_edges(3, [0, 1], [1, 2]);
+  scc = tarjan_scc(g);
+  waves_ok = match schedule_dag_waves(g) { #cyclic -> false, dw -> dw.waves.len == 3 };
 
-    local r = rat_add(
-        rat_new(1, 2) else #divByZero -> rat_from_int(0),
-        rat_new(1, 3) else #divByZero -> rat_from_int(0),
+  // Exact rational sum `1/2 + 1/3 == 5/6`, shape broadcast `[2, 1] x [1, 3] -> [2, 3]`.
+  r = rat_add(
+    rat_new(1, 2) else #divByZero -> rat_from_int(0),
+    rat_new(1, 3) else #divByZero -> rat_from_int(0),
+  );
+  sb = broadcast_shapes(shape_new([2, 1]), shape_new([1, 3])) else #shapeMismatch -> shape_new([]);
+  // Official BLAKE3-256 vector for empty input `""`.
+  h_empty = digest_to_hex(blake3_u8([]));
+
+  b_ok
+    && bitset_count(bs) == 1
+    && bitset_test(bs, 7)
+    && !bitset_test(bs, 8)
+    && (sorted[0] else #outOfBounds -> 0) == 1
+    && scc.comp_count == 3
+    && waves_ok
+    && r.num == 5
+    && r.den == 6
+    && shape_numel(sb) == 6
+    && h_empty == "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+    && reduce_tree_add([1, 2, 3, 4]) == 10
+}
+
+/// Exercises `text`, `intern`, `diag`, `codec.base`, and `sys.cli` together.
+local check_text_diag_codec_cli() -> bool {
+  // SourceMap registration, O(log L) LineIndex lookup, and StringInterner roundtrip.
+  sm_pair = source_map_add(source_map_new(), "all.zed", [49, 10, 50]);
+  li_ok = line_raw(line_index_line_at(line_index_build([97, 10, 98, 10, 99]), 2)) == 1;
+  it_pair = interner_intern(interner_new(), "libzed");
+
+  // Structured diagnostic bag + plain-text rendering.
+  d = DiagDoc(
+    code: "I_OK",
+    severity: #note,
+    title: "integrated",
+    primary_span: span_new(file_idx(0), 0, 1),
+    labels: [],
+    notes: [],
+    repairs: [],
+  );
+  bag = diag_bag_push(diag_bag_new(), d);
+
+  // Binary ULEB128 roundtrip for `300`.
+  enc = bin_writer_finish(bin_write_uleb128(bin_writer_new(), 300));
+  dec_ok = match bin_read_uleb128(bin_reader_new(enc, 0)) {
+    #badEncoding(_, _, _) -> false,
+    res -> res[1] == 300,
+  };
+
+  // Pure CLI flag parsing against a minimal `CommandSpec`.
+  spec = CommandSpec(
+    name: "libzed",
+    summary: "smoke",
+    flags: [FlagSpec(long_name: "ok", short_name: "k", kind: #boolFlag, help: "ok")],
+    subcommands: [],
+  );
+  cli_ok = match parse_cli(spec, ["--ok"]) {
+    #unknownFlag(_, _) -> false,
+    #missingValue(_) -> false,
+    #unexpectedValue(_) -> false,
+    #unknownCommand(_, _) -> false,
+    p -> cli_has_flag(p, "ok"),
+  };
+
+  (interner_resolve(it_pair[0], it_pair[1]) else #outOfBounds -> "") == "libzed"
+    && li_ok
+    && diag_bag_error_count(bag) == 0
+    && len(render_diag_plain(d, sm_pair[0])) > 10
+    && dec_ok
+    && cli_ok
+}
+
+/// Exercises capability-safe `sys.fs`, `sys.proc`, and `text.log`.
+local check_sys_io_and_log() -> bool {
+  // Allowlist-checked VirtualFs atomic staging write and readback.
+  cap = fs_cap_new([[115, 114, 99]], false);
+  stage = stage_write(stage_new(), [115, 114, 99, 47, 120], [7]);
+  fs_ok = match stage_commit(stage, vfs_new(cap)) {
+    #pathTraversal -> false,
+    #permissionDenied -> false,
+    #notFound -> false,
+    #readOnly -> false,
+    #digestMismatch -> false,
+    v -> match vfs_read(v, [115, 114, 99, 47, 120]) {
+      #pathTraversal -> false,
+      #permissionDenied -> false,
+      #notFound -> false,
+      #readOnly -> false,
+      #digestMismatch -> false,
+      bs_out -> u8_eq(bs_out, [7]),
+    },
+  };
+  // Hermetic environment baseline (`PATH=/nonexistent`), structured LogSink, and PMU verdict check.
+  env = env_filter_apply(env_filter_hermetic(), []);
+  fields = [LogField(key: "n", val: "15")];
+  sink = log_emit(log_sink_new(#info, 0, 1, 4), #info, "all", "ready", fields);
+  pmu_ok = pmu_cap_allowed(pmu_cap_grant())
+    && bench_verdict_passed(
+      bench_eval_samples(
+        PmuSample(count: 1000, time_enabled: 500, time_running: 500),
+        PmuSample(count: 8100, time_enabled: 4000, time_running: 4000),
+        64,
+        512,
+        0,
+        #linear,
+        #mustAllocate,
+      ),
     );
-    local sb = broadcast_shapes(shape_new([2, 1]), shape_new([1, 3])) else #shapeMismatch -> shape_new([]);
-    local h_empty = digest_to_hex(blake3_u8([]));
+  fs_ok
+    && (env_lookup(env, "PATH") else #notFound -> "") == "/nonexistent"
+    && exit_ok() == 0
+    && log_sink_len(sink) == 1
+    && pmu_ok
+}
 
-    local sm_pair = source_map_add(source_map_new(), "all.zed", [49, 10, 50]);
-    local li_ok = line_raw(line_index_line_at(line_index_build([97, 10, 98, 10, 99]), 2)) == 1;
-    local it_pair = interner_intern(interner_new(), "libzed");
-    local d = DiagDoc(
-        code: "I_OK",
-        severity: #note,
-        title: "integrated",
-        primary_span: span_new(file_idx(0), 0, 1),
-        labels: [],
-        notes: [],
-        repairs: [],
-    );
-    local bag = diag_bag_push(diag_bag_new(), d);
-
-    local enc = bin_writer_finish(bin_write_uleb128(bin_writer_new(), 300));
-    local dec_ok = match bin_read_uleb128(bin_reader_new(enc, 0)) {
-        #badEncoding(_, _, _) -> false,
-        res -> res[1] == 300,
-    };
-
-    local spec = CommandSpec(
-        name: "libzed",
-        summary: "smoke",
-        flags: [FlagSpec(long_name: "ok", short_name: "k", kind: #boolFlag, help: "ok")],
-        subcommands: [],
-    );
-    local cli_ok = match parse_cli(spec, ["--ok"]) {
-        #unknownFlag(_, _) -> false,
-        #missingValue(_) -> false,
-        #unexpectedValue(_) -> false,
-        #unknownCommand(_, _) -> false,
-        p -> cli_has_flag(p, "ok"),
-    };
-
-    local cap = fs_cap_new([[115, 114, 99]], false);
-    local fs_ok = match stage_commit(stage_write(stage_new(), [115, 114, 99, 47, 120], [7]), vfs_new(cap)) {
-        #pathTraversal -> false,
-        #permissionDenied -> false,
-        #notFound -> false,
-        #readOnly -> false,
-        #digestMismatch -> false,
-        v -> match vfs_read(v, [115, 114, 99, 47, 120]) {
-            #pathTraversal -> false,
-            #permissionDenied -> false,
-            #notFound -> false,
-            #readOnly -> false,
-            #digestMismatch -> false,
-            bs_out -> u8_eq(bs_out, [7]),
-        },
-    };
-
-    local env = env_filter_apply(env_filter_hermetic(), []);
-    local sink = log_emit(log_sink_new(#info, 0, 1, 4), #info, "all", "ready", [LogField(key: "n", val: "14")]);
-
-    b_ok
-        && bitset_count(bs) == 1
-        && bitset_test(bs, 7)
-        && !bitset_test(bs, 8)
-        && (sorted[0] else #outOfBounds -> -1) == 1
-        && scc.comp_count == 3
-        && waves_ok
-        && r.num == 5
-        && r.den == 6
-        && shape_numel(sb) == 6
-        && h_empty == "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
-        && (interner_resolve(it_pair[0], it_pair[1]) else #outOfBounds -> "") == "libzed"
-        && li_ok
-        && diag_bag_error_count(bag) == 0
-        && len(render_diag_plain(d, sm_pair[0])) > 10
-        && dec_ok
-        && cli_ok
-        && fs_ok
-        && (env_lookup(env, "PATH") else #notFound -> "") == "/nonexistent"
-        && exit_ok() == 0
-        && log_sink_len(sink) == 1
-        && reduce_tree_add([1, 2, 3, 4]) == 10
-};
+/// End-to-end integration test verifying all 14 core `libzed` bootstrap modules together.
+test_all_14_modules_integrated() -> bool = check_core_graph_math_hash()
+  && check_text_diag_codec_cli()
+  && check_sys_io_and_log();

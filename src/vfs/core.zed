@@ -1,300 +1,260 @@
 // Unified Container-Agnostic VFS & Universal `PerceusResource` facade (`libzed::vfs::core`,
 // `PortCaps = []`): nested `!/` chain resolution, iterative recursive archive walk, and
-// deterministic cache/spill/FD teardown with conservation audit. Pure, zero I/O.
+// deterministic cache/spill/FD teardown with conservation audit.
+//
+// Exports:
+//   - `VfsContext`, `VfsWalkItem`, `VfsWalkFrame`: unified VFS session + DFS walk records.
+//   - Session lifecycle (`vfs_state_new`, `vfs_context_new`, `vfs_context_default`,
+//     `vfs_teardown_state`, `vfs_teardown_context`, `vfs_context_is_clean`).
+//   - `vfs_resolve_chain`: delegates iterative multi-hop `!/` resolution to `src.vfs.core.chain`.
+//   - `vfs_walk_recursive`: constant-stack iterative DFS over nested containers up to
+//     `min(max_depth, remaining_budget_depth)`.
+//
+// Pure, zero ambient capabilities (`PortCaps = []`).
 
-import src.codec.crc.{codec_append, codec_empty, codec_get_u8};
-import src.vfs.cache.{VfsSliceCache, vfs_cache_clear, vfs_cache_new};
+import src.codec.crc.{codec_empty};
+
+import src.vfs.cache.{vfs_cache_clear, vfs_cache_new};
+
+import src.vfs.container.{VfsState, vfs_sniff_slice};
+
+import src.vfs.core.chain.{
+  vfs_join_vpath,
+  vfs_open_child_for_walk,
+  vfs_open_for_walk,
+  vfs_resolve_chain_impl,
+  vfs_should_probe_nested,
+};
+
 import src.vfs.policy.{
-    VFS_HINT_NESTED,
-    VfsAllowance,
-    VfsBudgetConfig,
-    VfsCachePolicy,
-    VfsTracker,
-    vfs_allowance_enter_nested,
-    vfs_allowance_new,
-    vfs_budget_default,
-    vfs_cache_policy_default,
-    vfs_tracker_is_clean,
-    vfs_tracker_new,
+  VfsBudgetConfig,
+  VfsCachePolicy,
+  vfs_allowance_new,
+  vfs_budget_default,
+  vfs_cache_policy_default,
+  vfs_tracker_is_clean,
+  vfs_tracker_new,
 };
-import src.vfs.container.{
-    VfsState,
-    vfs_open_entry,
-    vfs_open_slice,
-    vfs_sniff_slice,
-};
-import src.vfs.resource.{
-    ResPool,
-    res_is_conserved,
-    res_pool_new,
-};
-import src.vfs.slice.{
-    VfsSlice,
-    vfs_split_chain,
-};
-import src.vfs.zip_view.{
-    VFS_FMT_UNKNOWN,
-    VfsEntryRec,
-    VfsMount,
-    vfs_empty_entry_rec,
-};
+
+import src.vfs.resource.{ResPool, res_is_conserved, res_pool_new};
+
+import src.vfs.slice.{VfsSlice};
+
+import src.vfs.zip_view.{VFS_FMT_UNKNOWN, VfsEntryRec, VfsMount, vfs_empty_entry_rec};
 
 /// Combined VFS session state and `PerceusResource` pool checked together by `vfs_context_is_clean`.
 struct VfsContext {
-    state: VfsState,
-    resources: ResPool,
+  /// VFS container budget, cache policy, telemetry tracker, and two-tier LRU cache.
+  state: VfsState,
+  /// Universal Perceus resource DAG pool tracking open handles and spill FDs.
+  resources: ResPool,
 }
 
-vfs_state_new(policy: VfsCachePolicy, budget: VfsBudgetConfig) -> VfsState =
-    VfsState(
-        allowance: vfs_allowance_new(budget),
-        policy: policy,
-        tracker: vfs_tracker_new(),
-        cache: vfs_cache_new(policy.max_mem_cache_bytes, policy.max_spill_bytes),
-        next_spill_id: 1,
-    );
+/// Constructs a fresh `VfsState` from explicit cache `policy` and anti-bomb `budget`.
+/// Initializes `next_spill_id` at `1` so spill IDs stay distinct from memory slices (`0`).
+vfs_state_new(policy: VfsCachePolicy, budget: VfsBudgetConfig) -> VfsState = VfsState(
+  allowance: vfs_allowance_new(budget),
+  policy:,
+  tracker: vfs_tracker_new(),
+  cache: vfs_cache_new(policy.max_mem_cache_bytes, policy.max_spill_bytes),
+  next_spill_id: 1,
+);
 
-vfs_context_new(policy: VfsCachePolicy, budget: VfsBudgetConfig) -> VfsContext =
-    VfsContext(state: vfs_state_new(policy, budget), resources: res_pool_new(false));
+/// Constructs a fresh `VfsContext` pairing a clean `VfsState` with an empty `ResPool`.
+vfs_context_new(policy: VfsCachePolicy, budget: VfsBudgetConfig) -> VfsContext = VfsContext(
+  state: vfs_state_new(policy, budget),
+  resources: res_pool_new(false),
+);
 
-vfs_context_default() -> VfsContext =
-    vfs_context_new(vfs_cache_policy_default(), vfs_budget_default());
+/// Constructs a default `VfsContext` using `vfs_cache_policy_default()` and `vfs_budget_default()`.
+vfs_context_default() -> VfsContext = vfs_context_new(vfs_cache_policy_default(), vfs_budget_default());
 
-// Deterministic teardown clearing all cached slices & spill handles cleanly.
-vfs_teardown_state(st: VfsState) -> VfsState = {
-    local cl = vfs_cache_clear(st.cache, st.tracker);
-    st with { cache = cl[0], tracker = cl[1] }
-};
+/// Deterministically clears both LRU cache tiers and accounts for every closed/unlinked spill FD.
+vfs_teardown_state(st: VfsState) -> VfsState {
+  cl = vfs_cache_clear(st.cache, st.tracker);
+  st with { cache = cl[0], tracker = cl[1] }
+}
 
-vfs_teardown_context(ctx: VfsContext) -> VfsContext =
-    ctx with { state = vfs_teardown_state(ctx.state) };
+/// Deterministically tears down the VFS state inside `ctx`, releasing all cached spill handles.
+vfs_teardown_context(ctx: VfsContext) -> VfsContext = ctx with { state = vfs_teardown_state(ctx.state) };
 
-vfs_context_is_clean(ctx: VfsContext) -> bool =
-    vfs_tracker_is_clean(ctx.state.tracker) && res_is_conserved(ctx.resources);
+/// Returns `true` iff both the VFS spill/FD tracker and the `PerceusResource` pool are conserved.
+vfs_context_is_clean(ctx: VfsContext) -> bool = vfs_tracker_is_clean(ctx.state.tracker)
+  && res_is_conserved(ctx.resources);
 
 /// Resolves a nested `!/` chain (`inner.zip!/nested.tar!/hello.txt`) over `root_slice`,
 /// staying zero-copy across stored chains and enforcing nesting/inflation budgets.
-vfs_resolve_chain(
-    root_slice: VfsSlice,
-    chain: [int],
-    leaf_hint: int,
-    expected_reads: int,
-    st0: VfsState,
-) -> (VfsSlice, VfsState)
-    | #notAContainer | #badZip | #badTar | #badRar | #badGzip | #badBzip2 | #badXz | #badDeflate
-    | #encryptedArchive | #unsupportedMethod | #unsupportedRarMethod | #unsupportedCompression
-    | #unsafeArchivePath | #entryNotFound | #notAFile | #outOfBounds
-    | #corruptChecksum | #limitExceeded | #missingTempDirCap =
-    match vfs_split_chain(chain) {
-        #unsafeArchivePath -> #unsafeArchivePath,
-        segs -> {
-            local last_i = segs.len - 1;
-            local step_res = loop {
-                initial i = 0;
-                initial cur_slice = root_slice;
-                initial cur_st = st0;
-                initial err = 0;
-                while i < last_i && err == 0;
-                local seg = segs[i] else #outOfBounds -> codec_empty();
-                match vfs_open_slice(cur_slice, cur_st) {
-                    #notAContainer -> { err' = 1; cur_slice' = cur_slice; cur_st' = cur_st; i' = i + 1; },
-                    #badZip -> { err' = 2; cur_slice' = cur_slice; cur_st' = cur_st; i' = i + 1; },
-                    #badTar -> { err' = 3; cur_slice' = cur_slice; cur_st' = cur_st; i' = i + 1; },
-                    #badRar -> { err' = 4; cur_slice' = cur_slice; cur_st' = cur_st; i' = i + 1; },
-                    #badGzip -> { err' = 5; cur_slice' = cur_slice; cur_st' = cur_st; i' = i + 1; },
-                    #badBzip2 -> { err' = 6; cur_slice' = cur_slice; cur_st' = cur_st; i' = i + 1; },
-                    #badXz -> { err' = 7; cur_slice' = cur_slice; cur_st' = cur_st; i' = i + 1; },
-                    #badDeflate -> { err' = 8; cur_slice' = cur_slice; cur_st' = cur_st; i' = i + 1; },
-                    #encryptedArchive -> { err' = 9; cur_slice' = cur_slice; cur_st' = cur_st; i' = i + 1; },
-                    #unsupportedMethod -> { err' = 10; cur_slice' = cur_slice; cur_st' = cur_st; i' = i + 1; },
-                    #unsupportedRarMethod -> { err' = 11; cur_slice' = cur_slice; cur_st' = cur_st; i' = i + 1; },
-                    #unsupportedCompression -> { err' = 12; cur_slice' = cur_slice; cur_st' = cur_st; i' = i + 1; },
-                    #unsafeArchivePath -> { err' = 13; cur_slice' = cur_slice; cur_st' = cur_st; i' = i + 1; },
-                    #corruptChecksum -> { err' = 14; cur_slice' = cur_slice; cur_st' = cur_st; i' = i + 1; },
-                    #limitExceeded -> { err' = 15; cur_slice' = cur_slice; cur_st' = cur_st; i' = i + 1; },
-                    #missingTempDirCap -> { err' = 16; cur_slice' = cur_slice; cur_st' = cur_st; i' = i + 1; },
-                    opened -> match vfs_allowance_enter_nested(opened[1].allowance) {
-                        #limitExceeded -> { err' = 15; cur_slice' = cur_slice; cur_st' = opened[1]; i' = i + 1; },
-                        na -> {
-                            local next_st = opened[1] with { allowance = na };
-                            match vfs_open_entry(opened[0], seg, VFS_HINT_NESTED(), 2, next_st) {
-                                #unsafeArchivePath -> { err' = 13; cur_slice' = cur_slice; cur_st' = next_st; i' = i + 1; },
-                                #entryNotFound -> { err' = 17; cur_slice' = cur_slice; cur_st' = next_st; i' = i + 1; },
-                                #notAFile -> { err' = 18; cur_slice' = cur_slice; cur_st' = next_st; i' = i + 1; },
-                                #outOfBounds -> { err' = 19; cur_slice' = cur_slice; cur_st' = next_st; i' = i + 1; },
-                                #badZip -> { err' = 2; cur_slice' = cur_slice; cur_st' = next_st; i' = i + 1; },
-                                #badRar -> { err' = 4; cur_slice' = cur_slice; cur_st' = next_st; i' = i + 1; },
-                                #unsupportedRarMethod -> { err' = 11; cur_slice' = cur_slice; cur_st' = next_st; i' = i + 1; },
-                                #corruptChecksum -> { err' = 14; cur_slice' = cur_slice; cur_st' = next_st; i' = i + 1; },
-                                #limitExceeded -> { err' = 15; cur_slice' = cur_slice; cur_st' = next_st; i' = i + 1; },
-                                #missingTempDirCap -> { err' = 16; cur_slice' = cur_slice; cur_st' = next_st; i' = i + 1; },
-                                child -> { err' = 0; cur_slice' = child[0]; cur_st' = child[1]; i' = i + 1; },
-                            }
-                        },
-                    },
-                }
-            };
-            if step_res.err != 0 {
-                vfs_map_chain_err(step_res.err)
-            } else {
-                local leaf_seg = segs[last_i] else #outOfBounds -> codec_empty();
-                match vfs_open_slice(step_res.cur_slice, step_res.cur_st) {
-                    #notAContainer -> #notAContainer, #badZip -> #badZip, #badTar -> #badTar,
-                    #badRar -> #badRar, #badGzip -> #badGzip, #badBzip2 -> #badBzip2,
-                    #badXz -> #badXz, #badDeflate -> #badDeflate, #encryptedArchive -> #encryptedArchive,
-                    #unsupportedMethod -> #unsupportedMethod, #unsupportedRarMethod -> #unsupportedRarMethod,
-                    #unsupportedCompression -> #unsupportedCompression, #unsafeArchivePath -> #unsafeArchivePath,
-                    #corruptChecksum -> #corruptChecksum, #limitExceeded -> #limitExceeded,
-                    #missingTempDirCap -> #missingTempDirCap,
-                    fin_m -> vfs_open_entry(fin_m[0], leaf_seg, leaf_hint, expected_reads, fin_m[1]),
-                }
-            }
-        },
-    };
-
-local vfs_map_chain_err(
-    code: int,
-) -> (VfsSlice, VfsState)
-    | #notAContainer | #badZip | #badTar | #badRar | #badGzip | #badBzip2 | #badXz | #badDeflate
-    | #encryptedArchive | #unsupportedMethod | #unsupportedRarMethod | #unsupportedCompression
-    | #unsafeArchivePath | #entryNotFound | #notAFile | #outOfBounds
-    | #corruptChecksum | #limitExceeded | #missingTempDirCap =
-    if code == 1 { #notAContainer } else if code == 2 { #badZip } else if code == 3 { #badTar }
-    else if code == 4 { #badRar } else if code == 5 { #badGzip } else if code == 6 { #badBzip2 }
-    else if code == 7 { #badXz } else if code == 8 { #badDeflate } else if code == 9 { #encryptedArchive }
-    else if code == 10 { #unsupportedMethod } else if code == 11 { #unsupportedRarMethod }
-    else if code == 12 { #unsupportedCompression } else if code == 13 { #unsafeArchivePath }
-    else if code == 14 { #corruptChecksum } else if code == 15 { #limitExceeded }
-    else if code == 16 { #missingTempDirCap } else if code == 17 { #entryNotFound }
-    else if code == 18 { #notAFile } else { #outOfBounds };
+vfs_resolve_chain(root_slice: VfsSlice, chain: [int], leaf_hint: int, expected_reads: int, st0: VfsState) -> (
+  VfsSlice,
+  VfsState,
+)
+  | #notAContainer
+  | #badZip
+  | #badTar
+  | #badRar
+  | #badGzip
+  | #badBzip2
+  | #badXz
+  | #badDeflate
+  | #encryptedArchive
+  | #unsupportedMethod
+  | #unsupportedRarMethod
+  | #unsupportedCompression
+  | #unsafeArchivePath
+  | #entryNotFound
+  | #notAFile
+  | #outOfBounds
+  | #corruptChecksum
+  | #limitExceeded
+  | #missingTempDirCap = vfs_resolve_chain_impl(root_slice, chain, leaf_hint, expected_reads, st0);
 
 /// Single flattened entry yielded by `vfs_walk_recursive` with its `!/`-joined `virtual_path`.
 struct VfsWalkItem {
-    virtual_path: [int],
-    depth: int,
-    uncomp_size: int,
-    is_dir: bool,
-    is_stored: bool,
+  /// Full `!/`-delimited virtual path from the root container to this entry.
+  virtual_path: [int],
+  /// Container nesting depth (`0` for top-level root archive entries).
+  depth: int,
+  /// Declared uncompressed payload byte length (`0` for directories).
+  uncomp_size: int,
+  /// `true` iff this entry represents a directory rather than a regular file.
+  is_dir: bool,
+  /// `true` iff this entry is stored uncompressed (`O(1)` zero-copy readable).
+  is_stored: bool,
 }
 
+/// Explicit DFS work-stack frame representing one nested container pending traversal.
 struct VfsWalkFrame {
-    slice: VfsSlice,
-    prefix: [int],
-    depth: int,
+  /// Backing byte slice of the container to mount and enumerate.
+  slice: VfsSlice,
+  /// Virtual path prefix prepended with `!/` to every entry inside `slice`.
+  prefix: [int],
+  /// Current container nesting depth (`0..=eff_max`).
+  depth: int,
 }
 
-local vfs_join_vpath(prefix: [int], name: [int]) -> [int] =
-    if prefix.len == 0 { name } else { codec_append(prefix.push(33).push(47), name) };
+/// Probes a single non-directory entry `rec` as a potential nested container when `depth < eff_max`
+/// and `vfs_should_probe_nested(rec)` holds. Returns `(next_stack, next_state, err_code)` where
+/// `err_code` is `0` on normal/skipped probe or `1..=3` on hard budget/security/checksum failure.
+local vfs_walk_probe_child(
+  m: VfsMount,
+  rec: VfsEntryRec,
+  vp: [int],
+  depth: int,
+  eff_max: int,
+  stk: [VfsWalkFrame],
+  st: VfsState,
+) -> ([VfsWalkFrame], VfsState, int[0..=3]) = if !rec.is_dir
+  && depth < eff_max
+  && vfs_should_probe_nested(rec) {
+  match vfs_open_child_for_walk(m, rec.path, st) {
+    #limitExceeded -> (stk, st, 1),
+    #unsafeArchivePath -> (stk, st, 2),
+    #corruptChecksum -> (stk, st, 3),
+    #skipNested -> (stk, st, 0),
+    ch -> {
+      // Enqueue child onto the explicit DFS stack only when its magic matches a container.
+      ns = if vfs_sniff_slice(ch[0]) != VFS_FMT_UNKNOWN() {
+        stk.push(VfsWalkFrame(slice: ch[0], prefix: vp, depth: depth + 1))
+      } else { stk };
+      (ns, ch[1], 0)
+    },
+  }
+} else { (stk, st, 0) };
 
-local vfs_ascii_lower(b: int) -> int =
-    if b >= 65 && b <= 90 { b + 32 } else { b };
-
-local vfs_ends_with_4(p: [int], c0: int, c1: int, c2: int, c3: int) -> bool =
-    p.len >= 4
-        && vfs_ascii_lower(codec_get_u8(p, p.len - 4)) == c0
-        && vfs_ascii_lower(codec_get_u8(p, p.len - 3)) == c1
-        && vfs_ascii_lower(codec_get_u8(p, p.len - 2)) == c2
-        && vfs_ascii_lower(codec_get_u8(p, p.len - 1)) == c3;
-
-local vfs_ends_with_3(p: [int], c0: int, c1: int, c2: int) -> bool =
-    p.len >= 3
-        && vfs_ascii_lower(codec_get_u8(p, p.len - 3)) == c0
-        && vfs_ascii_lower(codec_get_u8(p, p.len - 2)) == c1
-        && vfs_ascii_lower(codec_get_u8(p, p.len - 1)) == c2;
-
-local vfs_should_probe_nested(rec: VfsEntryRec) -> bool =
-    rec.is_stored
-        || vfs_ends_with_4(rec.path, 46, 122, 105, 112)
-        || vfs_ends_with_4(rec.path, 46, 116, 97, 114)
-        || vfs_ends_with_4(rec.path, 46, 114, 97, 114)
-        || vfs_ends_with_4(rec.path, 46, 106, 97, 114)
-        || vfs_ends_with_4(rec.path, 46, 119, 104, 108)
-        || vfs_ends_with_4(rec.path, 46, 98, 122, 50)
-        || vfs_ends_with_3(rec.path, 46, 103, 122)
-        || vfs_ends_with_3(rec.path, 46, 120, 122);
-
+/// Emits every entry of mounted container `m` into `out0`, probing candidate child containers
+/// up to `eff_max` depth and pushing sniffed nested containers onto the explicit DFS stack `stk0`.
 local vfs_walk_frame(
-    m: VfsMount, fr: VfsWalkFrame, eff_max: int,
-    out0: [VfsWalkItem], stk0: [VfsWalkFrame], st0: VfsState,
-) -> ([VfsWalkItem], [VfsWalkFrame], VfsState, int) = {
-    local inner = loop {
-        initial i = 0; initial acc_o = out0; initial acc_s = stk0; initial acc_st = st0; initial e = 0;
-        while i < m.entries.len && e == 0;
-        local rec = m.entries[i] else #outOfBounds -> vfs_empty_entry_rec();
-        local vp = vfs_join_vpath(fr.prefix, rec.path);
-        local no = acc_o.push(VfsWalkItem(
-            virtual_path: vp, depth: fr.depth, uncomp_size: rec.uncomp_size,
-            is_dir: rec.is_dir, is_stored: rec.is_stored,
-        ));
-        if !rec.is_dir && fr.depth < eff_max && vfs_should_probe_nested(rec) {
-            match vfs_open_entry(m, rec.path, VFS_HINT_NESTED(), 2, acc_st) {
-                #limitExceeded -> { e' = 1; acc_o' = no; acc_s' = acc_s; acc_st' = acc_st; i' = i + 1; },
-                #unsafeArchivePath -> { e' = 2; acc_o' = no; acc_s' = acc_s; acc_st' = acc_st; i' = i + 1; },
-                #corruptChecksum -> { e' = 3; acc_o' = no; acc_s' = acc_s; acc_st' = acc_st; i' = i + 1; },
-                #entryNotFound -> { e' = 0; acc_o' = no; acc_s' = acc_s; acc_st' = acc_st; i' = i + 1; },
-                #notAFile -> { e' = 0; acc_o' = no; acc_s' = acc_s; acc_st' = acc_st; i' = i + 1; },
-                #outOfBounds -> { e' = 0; acc_o' = no; acc_s' = acc_s; acc_st' = acc_st; i' = i + 1; },
-                #badZip -> { e' = 0; acc_o' = no; acc_s' = acc_s; acc_st' = acc_st; i' = i + 1; },
-                #badRar -> { e' = 0; acc_o' = no; acc_s' = acc_s; acc_st' = acc_st; i' = i + 1; },
-                #unsupportedRarMethod -> { e' = 0; acc_o' = no; acc_s' = acc_s; acc_st' = acc_st; i' = i + 1; },
-                #missingTempDirCap -> { e' = 0; acc_o' = no; acc_s' = acc_s; acc_st' = acc_st; i' = i + 1; },
-                ch -> {
-                    local ns = if vfs_sniff_slice(ch[0]) != VFS_FMT_UNKNOWN() {
-                        acc_s.push(VfsWalkFrame(slice: ch[0], prefix: vp, depth: fr.depth + 1))
-                    } else { acc_s };
-                    e' = 0; acc_o' = no; acc_s' = ns; acc_st' = ch[1]; i' = i + 1;
-                },
-            }
-        } else {
-            e' = 0; acc_o' = no; acc_s' = acc_s; acc_st' = acc_st; i' = i + 1;
-        }
-    };
-    (inner.acc_o, inner.acc_s, inner.acc_st, inner.e)
-};
+  m: VfsMount,
+  fr: VfsWalkFrame,
+  eff_max: int,
+  out0: [VfsWalkItem],
+  stk0: [VfsWalkFrame],
+  st0: VfsState,
+) -> ([VfsWalkItem], [VfsWalkFrame], VfsState, int[0..=3]) {
+  inner = loop {
+    initial i = 0;
+    initial .acc_o = out0;
+    initial .acc_s = stk0;
+    initial .acc_st = st0;
+    initial .e: int[0..=3] = 0;
+    while i < m.entries.len && e == 0;
+    rec = m.entries[i] else #outOfBounds -> vfs_empty_entry_rec();
+    vp = vfs_join_vpath(fr.prefix, rec.path);
+    // Emit the current entry into the flat output vector before descending into children.
+    acc_o' = acc_o.push(
+      VfsWalkItem(
+        virtual_path: vp,
+        depth: fr.depth,
+        uncomp_size: rec.uncomp_size,
+        is_dir: rec.is_dir,
+        is_stored: rec.is_stored,
+      ),
+    );
+    // Probe candidate nested containers and thread updated stack, state, and error status.
+    pr = vfs_walk_probe_child(m, rec, vp, fr.depth, eff_max, acc_s, acc_st);
+    acc_s' = pr[0];
+    acc_st' = pr[1];
+    e' = pr[2];
+    i' = i + 1;
+  };
+  (inner.acc_o, inner.acc_s, inner.acc_st, inner.e)
+}
 
 /// Strictly iterative DFS walk across nested containers up to `min(max_depth, budget_depth)`.
-vfs_walk_recursive(
-    root_slice: VfsSlice,
-    max_depth: int,
-    st0: VfsState,
-) -> ([VfsWalkItem], VfsState) | #limitExceeded | #unsafeArchivePath | #corruptChecksum | #badContainer = {
-    local rem_d = st0.allowance.cfg.max_nesting_depth - st0.allowance.depth;
-    local eff_max = if max_depth < rem_d { max_depth } else { rem_d };
-    local empty_w: [VfsWalkItem] = [];
-    local init_stk = [VfsWalkFrame(slice: root_slice, prefix: codec_empty(), depth: 0)];
-    local fin = loop {
-        initial stk = init_stk;
-        initial out = empty_w;
-        initial cur_st = st0;
-        initial err = 0;
-        while stk.len > 0 && err == 0;
-        local top_i = stk.len - 1;
-        local fr = stk[top_i] else #outOfBounds -> VfsWalkFrame(slice: root_slice, prefix: codec_empty(), depth: 0);
-        local stk0 = stk.slice(0, top_i);
-        match vfs_open_slice(fr.slice, cur_st) {
-            #limitExceeded -> { err' = 1; stk' = stk0; out' = out; cur_st' = cur_st; },
-            #unsafeArchivePath -> { err' = 2; stk' = stk0; out' = out; cur_st' = cur_st; },
-            #corruptChecksum -> { err' = 3; stk' = stk0; out' = out; cur_st' = cur_st; },
-            #notAContainer -> { err' = 4; stk' = stk0; out' = out; cur_st' = cur_st; },
-            #badZip -> { err' = 4; stk' = stk0; out' = out; cur_st' = cur_st; },
-            #badTar -> { err' = 4; stk' = stk0; out' = out; cur_st' = cur_st; },
-            #badRar -> { err' = 4; stk' = stk0; out' = out; cur_st' = cur_st; },
-            #badGzip -> { err' = 4; stk' = stk0; out' = out; cur_st' = cur_st; },
-            #badBzip2 -> { err' = 4; stk' = stk0; out' = out; cur_st' = cur_st; },
-            #badXz -> { err' = 4; stk' = stk0; out' = out; cur_st' = cur_st; },
-            #badDeflate -> { err' = 4; stk' = stk0; out' = out; cur_st' = cur_st; },
-            #encryptedArchive -> { err' = 4; stk' = stk0; out' = out; cur_st' = cur_st; },
-            #unsupportedMethod -> { err' = 4; stk' = stk0; out' = out; cur_st' = cur_st; },
-            #unsupportedRarMethod -> { err' = 4; stk' = stk0; out' = out; cur_st' = cur_st; },
-            #unsupportedCompression -> { err' = 4; stk' = stk0; out' = out; cur_st' = cur_st; },
-            #missingTempDirCap -> { err' = 4; stk' = stk0; out' = out; cur_st' = cur_st; },
-            om -> {
-                local r = vfs_walk_frame(om[0], fr, eff_max, out, stk0, om[1]);
-                out' = r[0]; stk' = r[1]; cur_st' = r[2]; err' = r[3];
-            },
-        }
-    };
-    if fin.err == 1 { #limitExceeded } else if fin.err == 2 { #unsafeArchivePath }
-    else if fin.err == 3 { #corruptChecksum } else if fin.err == 4 { #badContainer }
-    else { (fin.out, fin.cur_st) }
-};
+/// Never recurses on the call stack; halts immediately on budget, path, checksum, or format errors.
+vfs_walk_recursive(root_slice: VfsSlice, max_depth: int, st0: VfsState) -> ([VfsWalkItem], VfsState)
+  | #limitExceeded
+  | #unsafeArchivePath
+  | #corruptChecksum
+  | #badContainer {
+  // Clamp caller-requested depth to the remaining nesting depth permitted by `st0.allowance`.
+  rem_d = st0.allowance.cfg.max_nesting_depth - st0.allowance.depth;
+  eff_max = min(max_depth, rem_d);
+  empty_w: [VfsWalkItem] = [];
+  init_stk = [VfsWalkFrame(slice: root_slice, prefix: codec_empty(), depth: 0)];
+  // Explicit LIFO stack loop popping and mounting one container frame per iteration.
+  fin = loop {
+    initial stk = init_stk;
+    initial .out = empty_w;
+    initial .cur_st = st0;
+    initial .err: int[0..=4] = 0;
+    while stk.len > 0 && err == 0;
+    top_i = stk.len - 1;
+    fr = stk[top_i] else #outOfBounds -> VfsWalkFrame(slice: root_slice, prefix: codec_empty(), depth: 0);
+    stk0 = stk.slice(0, top_i);
+    match vfs_open_for_walk(fr.slice, cur_st) {
+      #limitExceeded -> {
+        err' = 1;
+        stk' = stk0;
+      },
+      #unsafeArchivePath -> {
+        err' = 2;
+        stk' = stk0;
+      },
+      #corruptChecksum -> {
+        err' = 3;
+        stk' = stk0;
+      },
+      #badContainer -> {
+        err' = 4;
+        stk' = stk0;
+      },
+      om -> {
+        // Enumerate mounted frame entries and enqueue any sniffed child containers.
+        r = vfs_walk_frame(om[0], fr, eff_max, out, stk0, om[1]);
+        out' = r[0];
+        stk' = r[1];
+        cur_st' = r[2];
+        err' = r[3];
+      },
+    }
+  };
+  // Exhaustive dispatch over bounded walk status `0..=4`.
+  match fin.err {
+    0 -> (fin.out, fin.cur_st),
+    1 -> #limitExceeded,
+    2 -> #unsafeArchivePath,
+    3 -> #corruptChecksum,
+    4 -> #badContainer,
+  }
+}

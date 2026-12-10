@@ -1,0 +1,96 @@
+// Iterative disjoint-set union-find kernels (`libzed::core::ds::union_find`, `PortCaps = []`).
+//
+// Implements two-pass iterative path compression and union-by-rank directly over parallel
+// `parent` and `rank` arrays (`O(alpha(N))` amortized). Every `.set` mutation uses an empty-array
+// unreachable arm (`-> []`) after bounds checking so Perceus performs `O(1)` in-place updates.
+
+/// Walks parent pointers from `x` to its canonical root without mutating `parent` (`O(log N)`).
+///
+/// Returns `-1` when `x` is outside `0..<parent.len`.
+uf_find_root_raw(parent: [int], x: int) -> int = if x < 0 || x >= parent.len { -1 } else {
+  loop {
+    // Advance `cur` until a self-loop (`parent[cur] == cur`) marks the set root.
+    initial .cur = x;
+    while (parent[cur] else #outOfBounds -> cur) != cur;
+    cur' = parent[cur] else #outOfBounds -> cur;
+  }.cur
+};
+
+/// Compresses every node on the path from `x` to `root` to point directly at `root`.
+///
+/// Assumes `0 <= x < parent.len` and `0 <= root < parent.len`.
+uf_compress_path(parent: [int], x: int[0..], root: int[0..]) -> [int] = loop {
+  // Walk from `x` toward `root`, rewiring each ancestor link in-place via `RC = 1` `.set`.
+  initial cur = x;
+  initial .par = parent;
+  while cur >= 0 && cur < par.len && (par[cur] else #outOfBounds -> cur) != root;
+  next_p = par[cur] else #outOfBounds -> root;
+  par' = par.set(cur, root) else #outOfBounds -> [];
+  cur' = next_p;
+}.par;
+
+/// Finds the canonical root of `x` and returns `(compressed_parent, root)`.
+///
+/// Returns `(parent, -1)` unchanged when `x` is out of bounds.
+uf_find_raw(parent: [int], x: int) -> ([int], int) {
+  root = uf_find_root_raw(parent, x);
+  if root < 0 || x < 0 { (parent, -1) } else {
+    // Both `x` and `root` are guaranteed non-negative here for path compression.
+    (uf_compress_path(parent, x, root), root)
+  }
+}
+
+/// Links two distinct root representatives `ra` and `rb` by rank, returning
+/// `(next_parent, next_rank, next_components)`.
+///
+/// Attaches the shallower tree under the deeper root and increments rank only on equal heights.
+local uf_link_roots(parent: [int], rank: [int], components: int[0..], ra: int[0..], rb: int[0..]) -> (
+  [int],
+  [int],
+  int[0..],
+) {
+  // Decrement component count while preserving non-negative `int[0..]` proof.
+  next_comp = if components > 0 { components - 1 } else { 0 };
+  rank_a = rank[ra] else #outOfBounds -> 0;
+  rank_b = rank[rb] else #outOfBounds -> 0;
+  if rank_a < rank_b {
+    // Attach `ra` beneath taller root `rb`; ranks stay unchanged.
+    p2 = if ra < parent.len { parent.set(ra, rb) else #outOfBounds -> [] } else { parent };
+    (p2, rank, next_comp)
+  } else if rank_a > rank_b {
+    // Attach `rb` beneath taller root `ra`; ranks stay unchanged.
+    p2 = if rb < parent.len { parent.set(rb, ra) else #outOfBounds -> [] } else { parent };
+    (p2, rank, next_comp)
+  } else {
+    // Equal ranks: attach `rb` beneath `ra` and bump `ra`'s rank by 1.
+    p2 = if rb < parent.len { parent.set(rb, ra) else #outOfBounds -> [] } else { parent };
+    r2 = if ra < rank.len { rank.set(ra, rank_a + 1) else #outOfBounds -> [] } else { rank };
+    (p2, r2, next_comp)
+  }
+}
+
+/// Merges the sets containing `a` and `b` using path compression and union-by-rank.
+///
+/// Returns `(next_parent, next_rank, next_components, merged)` where `merged` is `true` iff `a`
+/// and `b` were valid indices belonging to distinct components before the call.
+uf_union_raw(parent: [int], rank: [int], components: int[0..], a: int, b: int) -> (
+  [int],
+  [int],
+  int[0..],
+  bool,
+) {
+  // Compress path for `a`, then compress path for `b` on the updated parent array.
+  f1 = uf_find_raw(parent, a);
+  p1 = f1[0];
+  ra = f1[1];
+  f2 = uf_find_raw(p1, b);
+  p2 = f2[0];
+  rb = f2[1];
+  if ra < 0 || rb < 0 || ra == rb {
+    // Out-of-bounds index or already in the same equivalence class.
+    (p2, rank, components, false)
+  } else {
+    linked = uf_link_roots(p2, rank, components, ra, rb);
+    (linked[0], linked[1], linked[2], true)
+  }
+}

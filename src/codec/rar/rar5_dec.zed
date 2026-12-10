@@ -1,0 +1,417 @@
+// Pure-Zed RAR5 (`Rar!\x1a\x07\x01\x00`) container parser and Stored / Method 1..5
+// LZSS+Huffman extractor (`libzed::codec::rar::rar5_dec`, `PortCaps = []`).
+//
+// Zero-cycle submodule backing `src.codec.rar`:
+// - Verifies full 32-bit IEEE CRC-32 over every RAR5 header block (`#corruptChecksum`).
+// - Parses extra-area records strictly to detect per-file encryption (`rec_type == 1`)
+//   and rejects archive-level encryption headers (`htype == 4`) with `#encryptedArchive`.
+// - Rejects split-volume flags (`0x08 | 0x10`), solid archives (`comp_info & 0x40`),
+//   unsupported format versions (`comp_info & 0x3F != 0`), and unknown methods (`> 5`)
+//   with `#unsupportedRarMethod`.
+// - Enforces `archive_validate_path`, `ArchiveLimits`, and file payload CRC-32.
+
+import src.codec.archive_base.{
+  ArchiveEntry,
+  ArchiveLimits,
+  archive_empty_entries,
+  archive_ratio_ok,
+  archive_validate_path,
+};
+
+import src.codec.crc.{codec_empty, codec_slice_bytes, codec_u32_le, crc32_ieee, crc32_ieee_slice};
+
+import src.codec.rar.vint.{rar_read_vint};
+
+import src.codec.rar_lzss.{rar5_unpack_huff_lzss};
+
+/// Scans a RAR5 file header's extra area (`data[start..end]`) for an encryption record
+/// (`rec_type == 1`), failing closed with `#badRar` on truncated or zero-length records.
+local rar5_extra_has_crypt(data: [int], start: int, end: int) -> bool | #badRar {
+  // Walk consecutive `[vint(rec_size), vint(rec_type), rec_body...]` records up to `end`.
+  st = loop {
+    initial p = start;
+    initial .enc = false;
+    initial .bad = false;
+    while p < end && !enc && !bad;
+    match rar_read_vint(data, p, end) {
+      #badRar -> {
+        p' = end;
+        bad' = true;
+      },
+      rs -> {
+        rec_end = rs[0] + rs[1];
+        // Every extra record must be non-empty (`rs[1] > 0`) and fit strictly within `end`.
+        if rs[1] <= 0 || rec_end > end {
+          p' = end;
+          bad' = true;
+        } else {
+          match rar_read_vint(data, rs[0], rec_end) {
+            #badRar -> {
+              p' = end;
+              bad' = true;
+            },
+            rt -> {
+              // Extra record type `1` denotes RAR5 AES-256 per-file encryption.
+              enc' = rt[1] == 1;
+              p' = rec_end;
+            },
+          }
+        }
+      },
+    }
+  };
+  // Surface any extra-area framing error as `#badRar` rather than ignoring records.
+  if st.bad { #badRar } else { st.enc }
+}
+
+/// Computes the byte offset immediately after a skipped non-file RAR5 block (`hend + ds`),
+/// validating optional extra-area (`hflags & 1`) and data-area (`hflags & 2`) vints.
+local rar5_skip_block_end(data: [int], p_after_flags: int, hflags: int, hend: int) -> int | #badRar {
+  // Header flag bit 0 (`1`) indicates an optional extra-area size vint.
+  r_ex = if bitAnd(hflags, 1) != 0 { rar_read_vint(data, p_after_flags, hend) } else { (p_after_flags, 0) };
+  match r_ex {
+    #badRar -> #badRar,
+    ex -> {
+      // Header flag bit 1 (`2`) indicates an optional trailing data-area size vint.
+      r_ds = if bitAnd(hflags, 2) != 0 { rar_read_vint(data, ex[0], hend) } else { (ex[0], 0) };
+      match r_ds {
+        #badRar -> #badRar,
+        // Ensure extra area stays inside header (`hend`) and data area stays inside `data`.
+        ds -> if ex[1] < 0 || ds[1] < 0 || ds[0] + ex[1] > hend || hend + ds[1] > data.len { #badRar } else {
+          hend + ds[1]
+        },
+      }
+    },
+  }
+}
+
+/// Decompresses a non-directory RAR5 file payload according to `comp_info`, enforcing
+/// format version 0, non-solid encoding, Stored (`0`) vs LZSS/Huffman (`1..=5`), and
+/// `max_out` bounds.
+local rar5_decode_body(raw_comp: [int], comp_info: int, unp_sz: int, max_out: int) -> [int]
+  | #badRar
+  | #unsupportedRarMethod
+  | #limitExceeded {
+  // Bits 7..9 of `comp_info` store compression method (`0` Stored, `1..=5` LZSS/Huffman).
+  method = bitAnd(shr(comp_info, 7), 7);
+  // Reject non-zero compression version bits (`0..5`, mask 63) or solid flag (`6`, mask 64).
+  if bitAnd(comp_info, 127) != 0 { #unsupportedRarMethod } else if method == 0 {
+    // Stored payload length must match declared `unp_sz` byte-for-byte.
+    if raw_comp.len != unp_sz { #badRar } else { raw_comp }
+  } else if method is int[1..=5] {
+    // Methods 1..=5 use RAR5 `0x5A`-framed canonical Huffman + LZSS decompression.
+    rar5_unpack_huff_lzss(raw_comp, unp_sz, max_out)
+  } else {
+    // Reserved methods `6..=7` fail closed.
+    #unsupportedRarMethod
+  }
+}
+
+/// Validates and extracts a RAR5 file block's payload once all header vints have been read.
+/// Checks extra-area encryption, path traversal, limits/ratio, Stored or Method 1..5
+/// LZSS/Huffman decompression, and IEEE CRC-32 when `has_crc` is set.
+local rar5_finish_file(
+  data: [int],
+  name_pos: int,
+  name_len: int,
+  hend: int,
+  ex_sz: int,
+  data_sz: int,
+  fflags: int,
+  unp_sz: int,
+  has_crc: bool,
+  fcrc: int,
+  comp_info: int,
+  limits: ArchiveLimits,
+  cur_count: int,
+  cur_total: int,
+) -> (ArchiveEntry, int)
+  | #badRar
+  | #encryptedArchive
+  | #unsupportedRarMethod
+  | #unsafeArchivePath
+  | #corruptChecksum
+  | #limitExceeded = if ex_sz < 0
+  || name_len < 0
+  || data_sz < 0
+  || unp_sz < 0
+  || name_pos + name_len > hend - ex_sz
+  || hend + data_sz > data.len {
+  // Reject negative vints, filename overlapping extra area, or payload past EOF.
+  #badRar
+} else {
+  // Inspect optional extra area strictly before decompressing any bytes.
+  enc_res = if ex_sz > 0 { rar5_extra_has_crypt(data, hend - ex_sz, hend) } else { false };
+  match enc_res {
+    #badRar -> #badRar,
+    is_enc -> if is_enc { #encryptedArchive } else {
+      path = codec_slice_bytes(data, name_pos, name_len);
+      // File flag bit 0 (`0x01`) marks a directory entry.
+      is_dir = bitAnd(fflags, 1) != 0;
+      if !archive_validate_path(path) { #unsafeArchivePath } else if cur_count >= limits.max_entry_count
+        || cur_total + unp_sz > limits.max_uncompressed_bytes
+        || !archive_ratio_ok(data_sz, unp_sz, limits.max_compression_ratio) {
+        // Reject entry-count, cumulative-size, and compression-ratio zip-bombs.
+        #limitExceeded
+      } else if is_dir { (ArchiveEntry(path:, data: codec_empty(), is_dir: true), hend + data_sz) } else {
+        raw_comp = codec_slice_bytes(data, hend, data_sz);
+        rem_cap = limits.max_uncompressed_bytes - cur_total;
+        match rar5_decode_body(raw_comp, comp_info, unp_sz, rem_cap) {
+          #badRar -> #badRar,
+          #unsupportedRarMethod -> #unsupportedRarMethod,
+          #limitExceeded -> #limitExceeded,
+          body -> if has_crc && crc32_ieee(body) != fcrc {
+            // Verify IEEE CRC-32 when file flag bit 2 (`0x04`) was present.
+            #corruptChecksum
+          } else { (ArchiveEntry(path:, data: body, is_dir: false), hend + data_sz) },
+        }
+      }
+    },
+  }
+};
+
+/// Parses the trailing `(comp_info, host_os, name_len)` vints of a RAR5 file block
+/// starting at `p_ci` and forwards all parsed fields to `rar5_finish_file`.
+local rar5_parse_file_tail(
+  data: [int],
+  p_ci: int,
+  hend: int,
+  ex_sz: int,
+  data_sz: int,
+  fflags: int,
+  unp_sz: int,
+  has_crc: bool,
+  fcrc: int,
+  limits: ArchiveLimits,
+  cur_count: int,
+  cur_total: int,
+) -> (ArchiveEntry, int)
+  | #badRar
+  | #encryptedArchive
+  | #unsupportedRarMethod
+  | #unsafeArchivePath
+  | #corruptChecksum
+  | #limitExceeded = match rar_read_vint(data, p_ci, hend) {
+  #badRar -> #badRar,
+  ci -> match rar_read_vint(data, ci[0], hend) {
+    #badRar -> #badRar,
+    // Skip `host_os` vint (`0` Windows, `1` UNIX) and read UTF-8 `name_len` vint.
+    hos -> match rar_read_vint(data, hos[0], hend) {
+      #badRar -> #badRar,
+      nl -> rar5_finish_file(
+        data,
+        nl[0],
+        nl[1],
+        hend,
+        ex_sz,
+        data_sz,
+        fflags,
+        unp_sz,
+        has_crc,
+        fcrc,
+        ci[1],
+        limits,
+        cur_count,
+        cur_total,
+      ),
+    },
+  },
+};
+
+/// Parses the leading vints of a RAR5 file header block (`htype == 2`) starting after
+/// `(htype, hflags)`. Rejects split-volume flags (`0x08 | 0x10`) and decodes optional
+/// `extra_sz`, `data_sz`, `fflags`, `unp_sz`, `attr`, `mtime`, and `crc32` fields.
+local rar5_parse_file_block(
+  data: [int],
+  p_after_hdr_flags: int,
+  hflags: int,
+  hend: int,
+  limits: ArchiveLimits,
+  cur_count: int,
+  cur_total: int,
+) -> (ArchiveEntry, int)
+  | #badRar
+  | #encryptedArchive
+  | #unsupportedRarMethod
+  | #unsafeArchivePath
+  | #corruptChecksum
+  | #limitExceeded = if bitAnd(hflags, 24) != 0 {
+  // Reject RAR5 split-volume continuation flags (`0x08` prev | `0x10` next).
+  #unsupportedRarMethod
+} else {
+  // Read optional extra-area size (`hflags & 1`) and data-area size (`hflags & 2`).
+  r_ex = if bitAnd(hflags, 1) != 0 { rar_read_vint(data, p_after_hdr_flags, hend) } else {
+    (p_after_hdr_flags, 0)
+  };
+  match r_ex {
+    #badRar -> #badRar,
+    ex -> {
+      r_ds = if bitAnd(hflags, 2) != 0 { rar_read_vint(data, ex[0], hend) } else { (ex[0], 0) };
+      match r_ds {
+        #badRar -> #badRar,
+        // Read mandatory file_flags (`ff`), unpacked_size (`us`), and OS attributes (`at`).
+        ds -> match rar_read_vint(data, ds[0], hend) {
+          #badRar -> #badRar,
+          ff -> match rar_read_vint(data, ff[0], hend) {
+            #badRar -> #badRar,
+            us -> match rar_read_vint(data, us[0], hend) {
+              #badRar -> #badRar,
+              at -> {
+                // File flag bit 1 (`0x02`) adds a 4-byte UNIX mtime; bit 2 (`0x04`) adds CRC-32.
+                p_mt = if bitAnd(ff[1], 2) != 0 { at[0] + 4 } else { at[0] };
+                has_crc = bitAnd(ff[1], 4) != 0;
+                fcrc = if has_crc && p_mt + 4 <= hend { codec_u32_le(data, p_mt) } else { 0 };
+                p_ci = if has_crc { p_mt + 4 } else { p_mt };
+                rar5_parse_file_tail(
+                  data,
+                  p_ci,
+                  hend,
+                  ex[1],
+                  ds[1],
+                  ff[1],
+                  us[1],
+                  has_crc,
+                  fcrc,
+                  limits,
+                  cur_count,
+                  cur_total,
+                )
+              },
+            },
+          },
+        },
+      }
+    },
+  }
+};
+
+/// Reads and CRC-verifies a RAR5 block header preamble at `p`, returning
+/// `(htype, hflags, p_after_flags, hend)` or `#badRar` / `#corruptChecksum`.
+local rar5_read_block_preamble(data: [int], p: int) -> (int, int, int, int)
+  | #badRar
+  | #corruptChecksum = if p + 7 > data.len {
+  // Every valid RAR5 block requires at least 4-byte CRC + 1-byte size + type + flags.
+  #badRar
+} else {
+  want_crc = codec_u32_le(data, p);
+  match rar_read_vint(data, p + 4, data.len) {
+    #badRar -> #badRar,
+    hs -> {
+      hend = hs[0] + hs[1];
+      // Header body must be non-empty and lie strictly inside the input buffer.
+      if hs[1] <= 0 || hend > data.len { #badRar } else if crc32_ieee_slice(data, p + 4, hend - (p + 4))
+        != want_crc {
+        // Header CRC-32 covers `[vint(header_size) || header_body]`.
+        #corruptChecksum
+      } else {
+        // Decode block type (`1` main, `2` file, `3` service, `4` crypt, `5` end) and flags.
+        match rar_read_vint(data, hs[0], hend) {
+          #badRar -> #badRar,
+          ht -> match rar_read_vint(data, ht[0], hend) {
+            #badRar -> #badRar,
+            hf -> (ht[1], hf[1], hf[0], hend),
+          },
+        }
+      }
+    },
+  }
+};
+
+/// Maps the internal RAR5 scan error code (`0..=6`) to the public fail-closed union.
+local rar5_finish_result(err: int, entries: [ArchiveEntry]) -> [ArchiveEntry]
+  | #badRar
+  | #encryptedArchive
+  | #unsupportedRarMethod
+  | #unsafeArchivePath
+  | #corruptChecksum
+  | #limitExceeded = match err {
+  // Translate loop error tags `1..=6` into exact public error atoms; `0` returns `entries`.
+  1 -> #badRar,
+  2 -> #encryptedArchive,
+  3 -> #unsupportedRarMethod,
+  4 -> #unsafeArchivePath,
+  5 -> #corruptChecksum,
+  6 -> #limitExceeded,
+  _ -> entries,
+};
+
+/// Unpacks a verified RAR5 archive (starting right after the 8-byte magic signature)
+/// under `limits`, supporting Stored (`method 0`) and LZSS/Huffman (`methods 1..=5`).
+rar5_unpack(data: [int], limits: ArchiveLimits) -> [ArchiveEntry]
+  | #badRar
+  | #encryptedArchive
+  | #unsupportedRarMethod
+  | #unsafeArchivePath
+  | #corruptChecksum
+  | #limitExceeded {
+  // Scan framed RAR5 blocks starting at byte 8 immediately after `Rar!\x1a\x07\x01\x00`.
+  st = loop {
+    initial p = 8;
+    initial .entries = archive_empty_entries();
+    initial tot_u = 0;
+    initial .err = 0;
+    initial done = false;
+    while p < data.len && !done && err == 0;
+    match rar5_read_block_preamble(data, p) {
+      #badRar -> {
+        err' = 1;
+      },
+      #corruptChecksum -> {
+        err' = 5;
+      },
+      hdr -> {
+        htype = hdr[0];
+        hflags = hdr[1];
+        p_after = hdr[2];
+        hend = hdr[3];
+        match htype {
+          // Block type 4: Archive encryption header -> fail closed immediately.
+          4 -> {
+            err' = 2;
+          },
+          // Block type 5: End-of-archive header -> terminate scan cleanly.
+          5 -> {
+            done' = true;
+            p' = hend;
+          },
+          // Block type 2: File header -> validate metadata and unpack payload.
+          2 -> match rar5_parse_file_block(data, p_after, hflags, hend, limits, entries.len, tot_u) {
+            #badRar -> {
+              err' = 1;
+            },
+            #encryptedArchive -> {
+              err' = 2;
+            },
+            #unsupportedRarMethod -> {
+              err' = 3;
+            },
+            #unsafeArchivePath -> {
+              err' = 4;
+            },
+            #corruptChecksum -> {
+              err' = 5;
+            },
+            #limitExceeded -> {
+              err' = 6;
+            },
+            fe -> {
+              p' = fe[1];
+              entries' = entries.push(fe[0]);
+              tot_u' = tot_u + fe[0].data.len;
+            },
+          },
+          // Main (1), service (3), or unknown non-file block -> skip past data area.
+          _ -> match rar5_skip_block_end(data, p_after, hflags, hend) {
+            #badRar -> {
+              err' = 1;
+            },
+            next_p -> {
+              p' = next_p;
+            },
+          },
+        }
+      },
+    }
+  };
+  rar5_finish_result(st.err, st.entries)
+}

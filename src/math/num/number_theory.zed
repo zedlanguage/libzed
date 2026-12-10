@@ -1,0 +1,152 @@
+// Exact unbounded integer division, extended Euclidean GCD, CRT, modular exponentiation,
+// rational reduction, binary `int -> f64` conversion, and binomial Revolve capacity
+// (`libzed::math::num::number_theory`, `PortCaps = []`).
+//
+// Isolated as a pure primitive/tuple submodule so `src.math.num` stays modular and cycle-free.
+
+/// Exact mathematical floor division `floor(a / b)`, invariant to runtime `div` rounding.
+///
+/// Returns `#divByZero` when `b == 0`.
+floor_div_impl(a: int, b: int) -> int | #divByZero = if b == 0 { #divByZero } else {
+  q = a div b;
+  rem = a - q * b;
+  // Adjust quotient downward by 1 whenever `rem` and `b` have opposite signs.
+  if rem == 0 { q } else if rem > 0 == b > 0 { q } else { q - 1 }
+};
+
+/// Exact mathematical ceiling division `ceil(a / b)`.
+///
+/// Returns `#divByZero` when `b == 0`.
+ceil_div_impl(a: int, b: int) -> int | #divByZero = if b == 0 { #divByZero } else {
+  q = a div b;
+  rem = a - q * b;
+  // Adjust quotient upward by 1 whenever `rem` and `b` share the same sign.
+  if rem == 0 { q } else if rem > 0 == b > 0 { q + 1 } else { q }
+};
+
+/// Strictly iterative extended Euclidean algorithm returning `(g, x, y)` such that
+/// `a * x + b * y == g` with `g >= 0` in `O(log min(|a|, |b|))` steps.
+egcd_raw(a: int, b: int) -> (int, int, int) {
+  // Maintain invariants `a * old_s + b * old_t == old_r` and `a * s + b * t == r`.
+  st = loop {
+    initial .old_r = a;
+    initial r = b;
+    initial .old_s = 1;
+    initial s = 0;
+    initial .old_t = 0;
+    initial t = 1;
+    while r != 0;
+    q = old_r div r else #divByZero -> 0;
+    old_r' = r;
+    r' = old_r - q * r;
+    old_s' = s;
+    s' = old_s - q * s;
+    old_t' = t;
+    t' = old_t - q * t;
+  };
+  // Normalize `g` to be non-negative, negating Bezout coefficients in lockstep.
+  if st.old_r < 0 { (-st.old_r, -st.old_s, -st.old_t) } else { (st.old_r, st.old_s, st.old_t) }
+}
+
+/// Computes the canonical non-negative Euclidean residue `a mod m` (`0 <= r < m`) for `m > 0`.
+///
+/// Returns `#divByZero` when `m <= 0`.
+rem_euclid_impl(a: int, m: int) -> int | #divByZero = if m <= 0 { #divByZero } else {
+  q = floor_div_impl(a, m) else #divByZero -> 0;
+  a - q * m
+};
+
+/// Computes the modular multiplicative inverse `x in 0..<m` satisfying `(a * x) mod m == 1`.
+///
+/// Returns `#noInverse` when `m <= 0` or `gcd(a, m) != 1`.
+mod_inv_impl(a: int, m: int) -> int | #noInverse = if m <= 0 { #noInverse } else {
+  res = egcd_raw(a, m);
+  if res[0] != 1 { #noInverse } else { rem_euclid_impl(res[1], m) else #divByZero -> #noInverse }
+};
+
+/// Solves simultaneous congruences `x == r1 (mod m1)` and `x == r2 (mod m2)` for `m1, m2 > 0`.
+///
+/// Returns `(rem, lcm(m1, m2))`, or `#incompatibleModuli` if `(r2 - r1) mod gcd(m1, m2) != 0`.
+crt_raw(r1: int, m1: int, r2: int, m2: int) -> (int, int) | #incompatibleModuli = if m1 <= 0 || m2 <= 0 {
+  #incompatibleModuli
+} else {
+  e = egcd_raw(m1, m2);
+  g = e[0];
+  diff = r2 - r1;
+  rem_check = diff mod g else #divByZero -> 1;
+  if rem_check != 0 { #incompatibleModuli } else {
+    // Scale Bezout witness `e[1]` by `diff / g` reduced modulo `m2 / g`.
+    m2_red = m2 div g else #divByZero -> 1;
+    k_raw = (diff div g else #divByZero -> 0) * e[1];
+    k = rem_euclid_impl(k_raw, m2_red) else #divByZero -> 0;
+    lcm_m = m1 * m2_red;
+    x = rem_euclid_impl(r1 + m1 * k, lcm_m) else #divByZero -> 0;
+    (x, lcm_m)
+  }
+};
+
+/// Iterative binary modular exponentiation `(base^exp) mod modulus` in `O(log exp)` steps.
+///
+/// Fails closed with `#divByZero` if `modulus <= 0` and `#negativeExponent` if `exp < 0`.
+pow_mod_impl(base: int, exp: int, modulus: int) -> int | #divByZero | #negativeExponent = if modulus <= 0 {
+  #divByZero
+} else if exp < 0 { #negativeExponent } else if modulus == 1 { 0 } else {
+  // Square-and-multiply loop over bits of `exp` from LSB to MSB.
+  b0 = rem_euclid_impl(base, modulus) else #divByZero -> 0;
+  loop {
+    initial b = b0;
+    initial e = exp;
+    initial .acc = 1;
+    while e > 0;
+    acc' = if e mod 2 != 0 { rem_euclid_impl(acc * b, modulus) else #divByZero -> 0 } else { acc };
+    b' = rem_euclid_impl(b * b, modulus) else #divByZero -> 0;
+    e' = e div 2;
+  }.acc
+};
+
+/// Normalizes fraction `num / den` into canonical reduced pair `(rn, rd)` with `rd > 0`
+/// and `gcd(|rn|, rd) == 1`. Returns `#divByZero` when `den == 0`.
+rat_reduce_raw(num: int, den: int) -> (int, int) | #divByZero = if den == 0 { #divByZero } else if num == 0 {
+  (0, 1)
+} else {
+  // Move sign strictly into numerator `n` so denominator `d` is always positive.
+  n = if den < 0 { -num } else { num };
+  d = abs(den);
+  g = gcd(n, d);
+  rn = n div g else #divByZero -> n;
+  rd = d div g else #divByZero -> d;
+  (rn, rd)
+};
+
+/// Exact binary `int -> f64` conversion in `O(log |n|)` bit steps.
+int_to_f64_impl(n: int) -> f64 = if n == 0 { 0.0 } else if n < 0 { -int_to_f64_impl(-n) } else {
+  // Accumulate exact powers of two corresponding to each set bit of `n`.
+  loop {
+    initial rem = n;
+    initial bit_val = 1.0;
+    initial .acc = 0.0;
+    while rem > 0;
+    acc' = if rem mod 2 != 0 { acc + bit_val } else { acc };
+    bit_val' = bit_val * 2.0;
+    rem' = rem div 2;
+  }.acc
+};
+
+/// Exact Griewank-Walther binomial Revolve capacity `C(snaps + reps, snaps)`
+/// computed iteratively in `O(min(snaps, reps))` integer steps.
+revolve_max_steps_impl(snaps: int, reps: int) -> int[0..] = if snaps < 0 || reps < 0 { 0 } else if snaps == 0
+  || reps == 0 { 1 } else {
+  // Multiplicative recurrence `acc = acc * (n - k + i) / i` stays exact at every step.
+  k = min(snaps, reps);
+  n = snaps + reps;
+  max(
+    0,
+    loop {
+      initial i = 1;
+      initial .acc = 1;
+      while i <= k;
+      acc' = acc * (n - k + i) div i else #divByZero -> acc;
+      i' = i + 1;
+    }.acc,
+  )
+};

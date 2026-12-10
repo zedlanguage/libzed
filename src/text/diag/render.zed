@@ -1,0 +1,149 @@
+// Deterministic diagnostic control/bidi sanitization, source-location formatting,
+// ANSI header styling, and JSON diagnostic serialization helpers (`src.text.diag.render`,
+// `PortCaps = []`).
+//
+// Imported by the public `src.text.diag` facade. Uses `src.text.text` and
+// `src.codec.base` directly with primitive/array parameters to avoid module cycles.
+
+import src.codec.base.{
+  JsonWriter,
+  json_begin_arr,
+  json_begin_obj,
+  json_end_arr,
+  json_end_obj,
+  json_field_int,
+  json_field_key,
+  json_field_str,
+  json_val_str,
+};
+
+import src.core.brand.{byte_off_raw, file_raw};
+
+import src.text.text.{
+  LineCol,
+  SourceMap,
+  Span,
+  ascii_byte_str,
+  int_to_dec,
+  int_to_hex_padded,
+  join_str,
+  source_map_get,
+  source_map_line_col,
+};
+
+// --- Control-Character & Bidi Scalar Sanitizer ---
+
+/// Formats a single Unicode codepoint for diagnostic display: invalid or surrogate values
+/// become `\u{fffd}`, TAB/LF stay literal, control/bidi/non-ASCII scalars become
+/// `\u{XXXX}`, and printable ASCII passes through unchanged.
+local sanitize_scalar(b: int) -> Utf8String = if b < 0 || b > 1114111 || b is int[55296..=57343] {
+  // Out-of-range scalars and UTF-16 surrogates (`U+D800..U+DFFF`) map to U+FFFD.
+  "\\u{fffd}"
+} else if b == 9 || b == 10 {
+  // Preserve horizontal tab and newline so multi-line snippets remain readable.
+  ascii_byte_str(b)
+} else if b >= 127 || text_escape_needed(b) {
+  // Escape DEL, non-ASCII, C0/C1 controls, bidi overrides, and noncharacters.
+  "\\u{" ++ int_to_hex_padded(b, 4) ++ "}"
+} else { ascii_byte_str(b) };
+
+/// Replaces invalid surrogates with `\u{fffd}` and escapes control/bidi scalars via
+/// prelude `text_escape_needed` using an `O(N)` fragment array and balanced join.
+diag_sanitize_u8(bs: [int]) -> Utf8String {
+  frags = loop {
+    initial i = 0;
+    initial .out: [Utf8String] = [];
+    while i < bs.len;
+    b = bs[i] else #outOfBounds -> 0;
+    out' = out.push(sanitize_scalar(b));
+    i' = i + 1;
+  }.out;
+  join_str(frags, "")
+}
+
+// --- Plain & ANSI Header / Location Formatting ---
+
+/// Formats `sp` as `<filename>:<line>:<col>` using `sm` (falling back to `<unknown>:1:1`).
+diag_span_location_str(sm: SourceMap, sp: Span) -> Utf8String {
+  fname = match source_map_get(sm, sp.file) { #outOfBounds -> "<unknown>", sf -> sf.name };
+  lc = source_map_line_col(sm, sp.file, sp.start) else #outOfBounds -> LineCol(line: 1, col: 1);
+  fname ++ ":" ++ int_to_dec(lc.line) ++ ":" ++ int_to_dec(lc.col)
+}
+
+/// Returns the bold ANSI SGR color escape sequence for closed severity rank `0..=3`:
+/// `3=error (red)`, `2=warning (yellow)`, `1=note (cyan)`, `0=remark (blue)`.
+local severity_ansi_color(rank: int[0..=3]) -> Utf8String = match rank {
+  3 -> "\u{1b}[1;31m",
+  2 -> "\u{1b}[1;33m",
+  1 -> "\u{1b}[1;36m",
+  0 -> "\u{1b}[1;34m",
+};
+
+/// Formats the leading diagnostic line (`<sev>[<code>]: <title>`) with optional ANSI color.
+diag_format_header(
+  sev_label: Utf8String,
+  sev_rank: int[0..=3],
+  code: Utf8String,
+  title: Utf8String,
+  use_ansi: bool,
+) -> Utf8String = if use_ansi {
+  severity_ansi_color(sev_rank) ++ sev_label ++ "[" ++ code ++ "]\u{1b}[0m: " ++ title
+} else { sev_label ++ "[" ++ code ++ "]: " ++ title };
+
+// --- Structured JSON Span & Diagnostic Field Writers ---
+
+/// Serializes `sp` as a JSON object `{file, start, end, line, col}` into `w`.
+diag_write_span_json(w: JsonWriter, sm: SourceMap, sp: Span) -> JsonWriter {
+  lc = source_map_line_col(sm, sp.file, sp.start) else #outOfBounds -> LineCol(line: 1, col: 1);
+  w1 = json_begin_obj(w);
+  w2 = json_field_int(w1, "file", file_raw(sp.file));
+  w3 = json_field_int(w2, "start", byte_off_raw(sp.start));
+  w4 = json_field_int(w3, "end", byte_off_raw(sp.end));
+  w5 = json_field_int(w4, "line", lc.line);
+  w6 = json_field_int(w5, "col", lc.col);
+  json_end_obj(w6)
+}
+
+/// Serializes one diagnostic document's JSON fields (`code`, `severity`, `title`,
+/// `span`, `notes`, `repairs`) into `w` using parallel repair-title/safety arrays.
+diag_write_fields_json(
+  w: JsonWriter,
+  code: Utf8String,
+  sev_label: Utf8String,
+  title: Utf8String,
+  primary_span: Span,
+  notes: [Utf8String],
+  repair_titles: [Utf8String],
+  repair_safeties: [Utf8String],
+  sm: SourceMap,
+) -> JsonWriter {
+  // Emit top-level scalar metadata and primary source span.
+  w1 = json_begin_obj(w);
+  w2 = json_field_str(w1, "code", code);
+  w3 = json_field_str(w2, "severity", sev_label);
+  w4 = json_field_str(w3, "title", title);
+  w5 = diag_write_span_json(json_field_key(w4, "span"), sm, primary_span);
+  // Emit ordered notes array.
+  w6 = json_begin_arr(json_field_key(w5, "notes"));
+  w7 = loop {
+    initial i = 0;
+    initial .cur = w6;
+    while i < notes.len;
+    cur' = json_val_str(cur, notes[i] else #outOfBounds -> "");
+    i' = i + 1;
+  }.cur;
+  // Emit ordered closed repair-option summary objects `{title, safety}`.
+  w8 = json_begin_arr(json_field_key(json_end_arr(w7), "repairs"));
+  w9 = loop {
+    initial i = 0;
+    initial .cur = w8;
+    while i < repair_titles.len;
+    rt = repair_titles[i] else #outOfBounds -> "";
+    rs = repair_safeties[i] else #outOfBounds -> "";
+    r1 = json_field_str(json_begin_obj(cur), "title", rt);
+    r2 = json_field_str(r1, "safety", rs);
+    cur' = json_end_obj(r2);
+    i' = i + 1;
+  }.cur;
+  json_end_obj(json_end_arr(w9))
+}

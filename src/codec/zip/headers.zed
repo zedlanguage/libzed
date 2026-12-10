@@ -1,0 +1,229 @@
+// Pure-Zed PKZIP binary header readers (EOCD, ZIP64 Locator/EOCD64, ZIP64 extra
+// field `0x0001`) and canonical LFH/CDH/EOCD wire serializers
+// (`libzed::codec::zip::headers`, `PortCaps = []`).
+//
+// Zero-cycle submodule backing `src.codec.zip` and `src.codec.zip.pack`:
+// - Rejects bit-63 signed overflow in ZIP64 64-bit unsigned fields (`zip_u64_checked`).
+// - Scans backwards up to the 64 KiB PKZIP comment window to locate the End of
+//   Central Directory signature `0x06054b50` (`zip_find_eocd`).
+// - Resolves ZIP64 Central Directory offsets/sizes/counts (`zip_resolve_cd`) and
+//   per-entry ZIP64 extra records (`zip_apply_zip64_extra`), failing closed on
+//   unresolved `0xFFFF`/`0xFFFFFFFF` sentinels or truncated payloads (`#badZip`).
+// - Emits canonical UTF-8 (bit 11) LFH, CDH, and EOCD byte frames (`zip_push_lfh`,
+//   `zip_push_cdh`, `zip_build_eocd`).
+
+import src.codec.crc.{
+  codec_append,
+  codec_empty,
+  codec_push_u16_le,
+  codec_push_u32_le,
+  codec_u16_le,
+  codec_u32_le,
+};
+
+/// Reads an unsigned 64-bit little-endian ZIP64 integer at `pos`, failing closed with
+/// `#badZip` on bounds violation or when bit 63 is set (`hi >= 2^31`, preventing
+/// signed negative wrap in 64-bit signed arithmetic).
+zip_u64_checked(data: [int], pos: int) -> int | #badZip = if pos < 0 || pos + 8 > data.len { #badZip } else {
+  hi = codec_u32_le(data, pos + 4);
+  if hi >= 2147483648 { #badZip } else { bitOr(codec_u32_le(data, pos), shl(hi, 32)) }
+};
+
+/// Locates the PKZIP End of Central Directory record (`PK\x05\x06` = `0x06054b50` =
+/// `101010256`) by scanning backwards up to `65557` bytes (22-byte header + 65535-byte
+/// max archive comment) and verifying `eocd + 22 + comment_len == data.len`.
+/// Returns the EOCD byte offset or `#notFound` if no valid EOCD exists.
+zip_find_eocd(data: [int]) -> int | #notFound = if data.len < 22 { #notFound } else {
+  // Clamp lower bound of backward scan to PKZIP's 64 KiB maximum archive comment tail.
+  min_pos = max(data.len - 65557, 0);
+  st = loop {
+    initial p = data.len - 22;
+    initial .has_found = false;
+    initial .found = 0;
+    while p >= min_pos && !has_found;
+    if codec_u32_le(data, p) == 101010256 {
+      clen = codec_u16_le(data, p + 20);
+      // Accept only an EOCD whose declared comment length reaches exact EOF.
+      if p + 22 + clen == data.len {
+        found' = p;
+        has_found' = true;
+      };
+    };
+    p' = p - 1;
+  };
+  if st.has_found { st.found } else { #notFound }
+};
+
+/// Parses a single ZIP64 extra-field body (`header_id == 0x0001`) spanning `body..bend`,
+/// resolving `0xFFFFFFFF` (`4294967295`) sentinels in strict APPNOTE order:
+/// `uncompressed_size`, then `compressed_size`, then `local_header_offset`.
+local zip_parse_z64_record(data: [int], body: int, bend: int, uncomp: int, comp: int, loff: int) -> (
+  int,
+  int,
+  int,
+)
+  | #badZip {
+  need_u = uncomp == 4294967295;
+  need_c = comp == 4294967295;
+  need_o = loff == 4294967295;
+  need_bytes = if need_u { 8 } else { 0 } + if need_c { 8 } else { 0 } + if need_o { 8 } else { 0 };
+  if body + need_bytes > bend { #badZip } else {
+    // Read each present 8-byte ZIP64 field with bit-63 overflow checks.
+    ru = if need_u { zip_u64_checked(data, body) } else { uncomp };
+    q1 = if need_u { body + 8 } else { body };
+    match ru {
+      #badZip -> #badZip,
+      nu -> {
+        rc = if need_c { zip_u64_checked(data, q1) } else { comp };
+        q2 = if need_c { q1 + 8 } else { q1 };
+        match rc {
+          #badZip -> #badZip,
+          nc -> {
+            ro = if need_o { zip_u64_checked(data, q2) } else { loff };
+            match ro { #badZip -> #badZip, no -> (nu, nc, no) }
+          },
+        }
+      },
+    }
+  }
+}
+
+/// Resolves any `0xFFFFFFFF` ZIP64 sentinels in `(uncomp, comp, loff)` by walking
+/// the Central Directory entry's extra-field TLV list at `data[ex_start..ex_start+ex_len]`.
+/// Returns `(uncomp, comp, loff)` unchanged when no sentinel is set, or fails closed
+/// with `#badZip` on truncation, missing `0x0001` record, or invalid 64-bit values.
+zip_apply_zip64_extra(data: [int], ex_start: int, ex_len: int, uncomp: int, comp: int, loff: int) -> (
+  int,
+  int,
+  int,
+)
+  | #badZip {
+  end = ex_start + ex_len;
+  need_any = uncomp == 4294967295 || comp == 4294967295 || loff == 4294967295;
+  if !need_any { (uncomp, comp, loff) } else {
+    // Walk `[header_id: u16, data_size: u16, payload...]` records until `0x0001` resolves.
+    st = loop {
+      initial p = ex_start;
+      initial .u = uncomp;
+      initial .c = comp;
+      initial .o = loff;
+      initial .resolved = false;
+      initial .bad = false;
+      while p + 4 <= end && !bad && !resolved;
+      hid = codec_u16_le(data, p);
+      hsz = codec_u16_le(data, p + 2);
+      body = p + 4;
+      if body + hsz > end {
+        bad' = true;
+        p' = end;
+      } else if hid == 1 {
+        match zip_parse_z64_record(data, body, body + hsz, u, c, o) {
+          #badZip -> {
+            bad' = true;
+            p' = end;
+          },
+          r -> {
+            resolved' = true;
+            u' = r[0];
+            c' = r[1];
+            o' = r[2];
+            p' = body + hsz;
+          },
+        }
+      } else {
+        p' = body + hsz;
+      }
+    };
+    if st.bad || !st.resolved || st.u < 0 || st.c < 0 || st.o < 0 { #badZip } else { (st.u, st.c, st.o) }
+  }
+}
+
+/// Resolves Central Directory `(cd_offset, cd_size, cd_entries)` from the EOCD record
+/// at `eocd`, transparently reading the 20-byte ZIP64 EOCD Locator (`0x07064b50`) and
+/// 56-byte ZIP64 EOCD (`0x06064b50`) whenever any 32-bit/16-bit sentinel is present.
+zip_resolve_cd(data: [int], eocd: int) -> (int, int, int) | #badZip {
+  // Standard 32-bit EOCD fields: total entries (+10), CD byte size (+12), CD offset (+16).
+  count32 = codec_u16_le(data, eocd + 10);
+  sz32 = codec_u32_le(data, eocd + 12);
+  off32 = codec_u32_le(data, eocd + 16);
+  if count32 != 65535 && sz32 != 4294967295 && off32 != 4294967295 {
+    if off32 < 0 || sz32 < 0 || off32 + sz32 > eocd { #badZip } else { (off32, sz32, count32) }
+  } else if eocd < 20 || codec_u32_le(data, eocd - 20) != 117853008 {
+    // ZIP64 sentinel requires a valid `PK\x06\x07` (`117853008`) locator immediately before EOCD.
+    #badZip
+  } else {
+    match zip_u64_checked(data, eocd - 12) {
+      #badZip -> #badZip,
+      // Verify `PK\x06\x06` (`101075792`) ZIP64 EOCD signature and 56-byte minimum record size.
+      z64_off -> if z64_off < 0 || z64_off + 56 > eocd || codec_u32_le(data, z64_off) != 101075792 {
+        #badZip
+      } else {
+        // Read 64-bit entry count (+32), CD byte size (+40), and CD start offset (+48).
+        match zip_u64_checked(data, z64_off + 32) {
+          #badZip -> #badZip,
+          z_cnt -> match zip_u64_checked(data, z64_off + 40) {
+            #badZip -> #badZip,
+            z_sz -> match zip_u64_checked(data, z64_off + 48) {
+              #badZip -> #badZip,
+              z_off -> {
+                cnt = if count32 == 65535 { z_cnt } else { count32 };
+                sz = if sz32 == 4294967295 { z_sz } else { sz32 };
+                off = if off32 == 4294967295 { z_off } else { off32 };
+                if off < 0 || sz < 0 || cnt < 0 || off + sz > eocd { #badZip } else { (off, sz, cnt) }
+              },
+            },
+          },
+        }
+      },
+    }
+  }
+}
+
+/// Appends a canonical 30-byte PKZIP Local File Header (`PK\x03\x04` = `0x04034b50`)
+/// plus UTF-8 filename `name` to `buf` (version 2.0, UTF-8 bit 11, DOS date 1980-01-01).
+zip_push_lfh(buf: [int], method: int, crc: int, comp_len: int, raw_len: int, name: [int]) -> [int] {
+  // Signature `0x04034b50` (67324752), version needed 20, general flags 2048 (UTF-8), method.
+  b0 = codec_push_u32_le(buf, 67324752);
+  b1 = codec_push_u16_le(codec_push_u16_le(codec_push_u16_le(b0, 20), 2048), method);
+  // Deterministic DOS mod time (0) and mod date (33 = 1980-01-01), followed by CRC-32.
+  b2 = codec_push_u32_le(codec_push_u16_le(codec_push_u16_le(b1, 0), 33), crc);
+  // Compressed size, uncompressed size, filename length, extra length (0), then filename.
+  b3 = codec_push_u32_le(codec_push_u32_le(b2, comp_len), raw_len);
+  b4 = codec_push_u16_le(codec_push_u16_le(b3, name.len), 0);
+  codec_append(b4, name)
+}
+
+/// Appends a canonical 46-byte PKZIP Central Directory Header (`PK\x01\x02` = `0x02014b50`)
+/// plus UTF-8 filename `name` pointing at Local File Header offset `loff`.
+zip_push_cdh(
+  buf: [int],
+  method: int,
+  crc: int,
+  comp_len: int,
+  raw_len: int,
+  loff: int,
+  name: [int],
+) -> [int] {
+  // Signature `0x02014b50` (33639248), version made/needed 20/20, UTF-8 flag 2048.
+  c0 = codec_push_u32_le(buf, 33639248);
+  c1 = codec_push_u16_le(codec_push_u16_le(codec_push_u16_le(c0, 20), 20), 2048);
+  // Compression method, DOS time (0), DOS date (33), and IEEE CRC-32.
+  c2 = codec_push_u32_le(codec_push_u16_le(codec_push_u16_le(codec_push_u16_le(c1, method), 0), 33), crc);
+  // Sizes, filename length, zero extra/comment lengths, disk/attrs (0), and local header offset.
+  c3 = codec_push_u32_le(codec_push_u32_le(c2, comp_len), raw_len);
+  c4 = codec_push_u16_le(codec_push_u16_le(codec_push_u16_le(c3, name.len), 0), 0);
+  c5 = codec_push_u16_le(codec_push_u16_le(c4, 0), 0);
+  c6 = codec_push_u32_le(codec_push_u32_le(c5, 0), loff);
+  codec_append(c6, name)
+}
+
+/// Builds a canonical 22-byte PKZIP End of Central Directory record (`PK\x05\x06` =
+/// `0x06054b50`) for `entry_count` entries with Central Directory span `(cd_off, cd_len)`.
+zip_build_eocd(entry_count: int, cd_len: int, cd_off: int) -> [int] {
+  // Signature `0x06054b50` (101010256), disk 0, CD disk 0, entries on disk, total entries.
+  e0 = codec_push_u32_le(codec_empty(), 101010256);
+  e1 = codec_push_u16_le(codec_push_u16_le(e0, 0), 0);
+  e2 = codec_push_u16_le(codec_push_u16_le(e1, entry_count), entry_count);
+  // Central Directory byte size, Central Directory start offset, and 0-byte archive comment.
+  codec_push_u16_le(codec_push_u32_le(codec_push_u32_le(e2, cd_len), cd_off), 0)
+}

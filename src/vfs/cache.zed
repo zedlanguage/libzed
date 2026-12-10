@@ -1,421 +1,445 @@
 // Genuine `O(log K)` binary min-heap + backward-shift open-addressed hash-indexed LRU
-// transient decompression cache (`libzed::vfs::cache`, `PortCaps = []`). Pure, zero I/O.
+// transient decompression cache (`libzed::vfs::cache`, `PortCaps = []`).
+//
+// Maintains two byte-budgeted LRU tiers (`mem` for RAM slices and `spill` for temp spill files)
+// sharing a monotonic logical `clock`. Heavy open-addressing and heap sift kernels live in
+// `src.vfs.cache.index`; this facade defines `VfsLruTier` and `VfsSliceCache` and enforces exact
+// FD/spill conservation accounting against `VfsTracker`.
 
-import src.codec.crc.{
-    codec_bytes_eq,
-    codec_empty,
-    codec_set_i,
-    codec_zeros,
+import src.codec.crc.{codec_empty, codec_set_i, codec_zeros};
+
+import src.vfs.cache.index.{
+  vfs_heap_sift_down,
+  vfs_heap_sift_up,
+  vfs_ht_delete,
+  vfs_ht_find,
+  vfs_ht_insert,
+  vfs_ht_rehash,
+  vfs_key_hash,
+  vfs_set_path,
 };
+
 import src.vfs.policy.{VfsTracker, vfs_tracker_drop_spill, vfs_tracker_new};
-import src.vfs.slice.{
-    SLICE_BACKING_BYTES,
-    SLICE_BACKING_SPILL,
-    VfsSlice,
-    vfs_path_hash,
-    vfs_slice_from_bytes,
-};
+
+import src.vfs.slice.{SLICE_BACKING_BYTES, SLICE_BACKING_SPILL, VfsSlice, vfs_slice_from_bytes};
+
+// --- 1. Single-Tier `O(log K)` Indexed Min-Heap LRU ---
 
 /// Single LRU tier backed by a parallel-array min-heap (keyed by logical `ticks`) and a
 /// linear-probing hash table (`ht` stores `slot_id + 1`, `0 = empty`) with free-slot reuse.
 struct VfsLruTier {
-    cap_bytes: int,
-    used_bytes: int,
-    live_count: int,
-    key_parent: [int],
-    key_path: [[int]],
-    key_hash: [int],
-    vals: [VfsSlice],
-    ticks: [int],
-    heap: [int],
-    heap_pos: [int],
-    ht: [int],
-    free_slots: [int],
-    free_len: int,
+  /// Maximum aggregate payload bytes permitted in this tier.
+  cap_bytes: int,
+  /// Current live payload bytes stored across all active slots.
+  used_bytes: int,
+  /// Number of live entries (`heap[0..live_count]` is the active min-heap).
+  live_count: int,
+  /// Parallel slot table: owning container identity for each slot.
+  key_parent: [int],
+  /// Parallel slot table: normalized entry path bytes for each slot.
+  key_path: [[int]],
+  /// Parallel slot table: cached 61-bit hash of `(key_parent, key_path)`.
+  key_hash: [int],
+  /// Parallel slot table: cached `VfsSlice` values.
+  vals: [VfsSlice],
+  /// Parallel slot table: logical last-access tick (smallest tick sits at `heap[0]`).
+  ticks: [int],
+  /// Binary min-heap of live slot IDs (`heap[0]` is always the LRU eviction victim).
+  heap: [int],
+  /// Inverse heap map: `heap_pos[sid]` gives `sid`'s index in `heap` (`-1` when free).
+  heap_pos: [int],
+  /// Power-of-two linear-probing hash table mapping `(parent, path)` -> `sid + 1`.
+  ht: [int],
+  /// Stack of recycled slot IDs for `O(1)` slot reuse without growing parallel tables.
+  free_slots: [int],
+  /// Active depth of `free_slots`.
+  free_len: int,
 }
 
-local vfs_empty_slice() -> VfsSlice =
-    vfs_slice_from_bytes(codec_empty());
+/// Returns an empty zero-byte `VfsSlice` placeholder for misses and error arms.
+local vfs_empty_slice() -> VfsSlice = vfs_slice_from_bytes(codec_empty());
 
-vfs_lru_tier_new(cap_bytes: int) -> VfsLruTier = {
-    local empty_p: [[int]] = [];
-    local empty_v: [VfsSlice] = [];
-    VfsLruTier(
-        cap_bytes: cap_bytes, used_bytes: 0, live_count: 0,
-        key_parent: [], key_path: empty_p, key_hash: [], vals: empty_v,
-        ticks: [], heap: [], heap_pos: [], ht: codec_zeros(16), free_slots: [], free_len: 0,
-    )
+/// Replaces `xs[idx]` with `v` in place when in bounds (`else #outOfBounds -> []` keeps `RC == 1`).
+local vfs_set_slice(xs: [VfsSlice], idx: int, v: VfsSlice) -> [VfsSlice] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, v) else #outOfBounds -> []
+} else { xs };
+
+/// Constructs an empty `VfsLruTier` with byte capacity `cap_bytes` and a 16-bucket hash table.
+vfs_lru_tier_new(cap_bytes: int) -> VfsLruTier {
+  empty_p: [[int]] = [];
+  empty_v: [VfsSlice] = [];
+  VfsLruTier(
+    cap_bytes:,
+    used_bytes: 0,
+    live_count: 0,
+    key_parent: [],
+    key_path: empty_p,
+    key_hash: [],
+    vals: empty_v,
+    ticks: [],
+    heap: [],
+    heap_pos: [],
+    ht: codec_zeros(16),
+    free_slots: [],
+    free_len: 0,
+  )
+}
+
+/// Removes active slot `sid` from `tier`'s hash table and min-heap in `O(log K)` and recycles `sid`.
+local vfs_lru_remove_at(tier: VfsLruTier, sid: int) -> (VfsLruTier, VfsSlice) {
+  // Unpack fields up front so Perceus keeps every updated array uniquely referenced (`RC == 1`).
+  cap = tier.cap_bytes;
+  used = tier.used_bytes;
+  live = tier.live_count;
+  kp = tier.key_parent;
+  kpa = tier.key_path;
+  kh = tier.key_hash;
+  vs = tier.vals;
+  tk = tier.ticks;
+  hp = tier.heap;
+  hpos = tier.heap_pos;
+  ht = tier.ht;
+  fs = tier.free_slots;
+  fl = tier.free_len;
+  pos = hpos[sid] else #outOfBounds -> -1;
+  old_v = vs[sid] else #outOfBounds -> vfs_empty_slice();
+  h = kh[sid] else #outOfBounds -> 0;
+  // Remove `sid` from hash table via backward-shift compaction.
+  nht = vfs_ht_delete(ht, kh, sid, h);
+  last_i = live - 1;
+  last_sid = hp[last_i] else #outOfBounds -> 0;
+  hp0 = codec_set_i(hpos, sid, -1);
+  // Swap the final heap slot into `pos` and restore heap order in both directions.
+  adj = if pos >= 0 && pos < last_i {
+    h1 = codec_set_i(hp, pos, last_sid);
+    hp1 = codec_set_i(hp0, last_sid, pos);
+    up = vfs_heap_sift_up(h1, hp1, tk, pos);
+    vfs_heap_sift_down(up[0], up[1], tk, last_i, pos)
+  } else { (hp, hp0) };
+  nfs = if fl < fs.len { codec_set_i(fs, fl, sid) } else { fs.push(sid) };
+  rem_used = max(used - old_v.len, 0);
+  nt = VfsLruTier(
+    cap_bytes: cap,
+    used_bytes: rem_used,
+    live_count: last_i,
+    key_parent: kp,
+    key_path: kpa,
+    key_hash: kh,
+    vals: vs,
+    ticks: tk,
+    heap: adj[0],
+    heap_pos: adj[1],
+    ht: nht,
+    free_slots: nfs,
+    free_len: fl + 1,
+  );
+  (nt, old_v)
+}
+
+/// Evicts and returns the least-recently-used slice (`heap[0]`) in `O(log K)` (`false` if empty).
+vfs_lru_pop_oldest(tier: VfsLruTier) -> (VfsLruTier, VfsSlice, bool) = if tier.live_count == 0 {
+  (tier, vfs_empty_slice(), false)
+} else {
+  sid = tier.heap[0] else #outOfBounds -> 0;
+  rem = vfs_lru_remove_at(tier, sid);
+  (rem[0], rem[1], true)
 };
 
-local vfs_key_hash(parent_id: int, path: [int]) -> int =
-    bitAnd(bitXor(parent_id * 16777619, vfs_path_hash(path)) + 1, 2305843009213693951);
+/// Looks up `(parent_id, path)` in `O(1)` and refreshes its LRU timestamp to `tick` in `O(log K)`.
+vfs_lru_get_and_touch(tier: VfsLruTier, parent_id: int, path: [int], tick: int) -> (
+  VfsLruTier,
+  VfsSlice,
+  bool,
+) {
+  cap = tier.cap_bytes;
+  used = tier.used_bytes;
+  live = tier.live_count;
+  kp = tier.key_parent;
+  kpa = tier.key_path;
+  kh = tier.key_hash;
+  vs = tier.vals;
+  tk = tier.ticks;
+  hp = tier.heap;
+  hpos = tier.heap_pos;
+  ht = tier.ht;
+  fs = tier.free_slots;
+  fl = tier.free_len;
+  h = vfs_key_hash(parent_id, path);
+  match vfs_ht_find(ht, kp, kpa, kh, parent_id, path, h) {
+    #notFound -> (
+      VfsLruTier(
+        cap_bytes: cap,
+        used_bytes: used,
+        live_count: live,
+        key_parent: kp,
+        key_path: kpa,
+        key_hash: kh,
+        vals: vs,
+        ticks: tk,
+        heap: hp,
+        heap_pos: hpos,
+        ht:,
+        free_slots: fs,
+        free_len: fl,
+      ),
+      vfs_empty_slice(),
+      false,
+    ),
+    sid -> {
+      pos = hpos[sid] else #outOfBounds -> 0;
+      old_t = tk[sid] else #outOfBounds -> 0;
+      nt = codec_set_i(tk, sid, tick);
+      // Sift up if tick decreased, or sift down when tick advanced monotonically.
+      sd = if tick < old_t { vfs_heap_sift_up(hp, hpos, nt, pos) } else {
+        vfs_heap_sift_down(hp, hpos, nt, live, pos)
+      };
+      v = vs[sid] else #outOfBounds -> vfs_empty_slice();
+      (
+        VfsLruTier(
+          cap_bytes: cap,
+          used_bytes: used,
+          live_count: live,
+          key_parent: kp,
+          key_path: kpa,
+          key_hash: kh,
+          vals: vs,
+          ticks: nt,
+          heap: sd[0],
+          heap_pos: sd[1],
+          ht:,
+          free_slots: fs,
+          free_len: fl,
+        ),
+        v,
+        true,
+      )
+    },
+  }
+}
 
-local vfs_ht_find_rec(
-    ht: [int], mask: int, kp: [int], kpath: [[int]], kh: [int],
-    parent_id: int, path: [int], h: int, slot: int, steps: int,
-) -> int =
-    if steps > mask {
-        -1
-    } else {
-        local b = ht[slot] else #outOfBounds -> 0;
-        if b == 0 {
-            -1
-        } else {
-            local sid = b - 1;
-            local sh = kh[sid] else #outOfBounds -> -1;
-            local sp = kp[sid] else #outOfBounds -> -1;
-            if sh == h && sp == parent_id
-                && codec_bytes_eq(kpath[sid] else #outOfBounds -> codec_empty(), path)
-            {
-                sid
-            } else {
-                vfs_ht_find_rec(ht, mask, kp, kpath, kh, parent_id, path, h, bitAnd(slot + 1, mask), steps + 1)
-            }
-        }
-    };
-
-local vfs_ht_insert(ht: [int], sid: int, h: int) -> [int] = {
-    local mask = ht.len - 1;
-    local pos = loop {
-        initial s = bitAnd(h, mask);
-        initial st = 0;
-        while (ht[s] else #outOfBounds -> 0) != 0 && st <= mask;
-        s' = bitAnd(s + 1, mask);
-        st' = st + 1;
-    }.s;
-    codec_set_i(ht, pos, sid + 1)
-};
-
-local vfs_ht_rehash(kh: [int], heap: [int], heap_len: int, new_cap: int) -> [int] =
-    loop {
-        initial i = 0;
-        initial nh = codec_zeros(new_cap);
-        while i < heap_len;
-        local sid = heap[i] else #outOfBounds -> 0;
-        nh' = vfs_ht_insert(nh, sid, kh[sid] else #outOfBounds -> 0);
-        i' = i + 1;
-    }.nh;
-
-// Backward-shift deletion from linear-probing `ht` so subsequent probes never need tombstones.
-local vfs_ht_delete(ht: [int], kh: [int], sid: int, h: int) -> [int] = {
-    local mask = ht.len - 1;
-    local found = loop {
-        initial s = bitAnd(h, mask);
-        initial st = 0;
-        initial hit = -1;
-        while hit < 0 && st <= mask;
-        local b = ht[s] else #outOfBounds -> 0;
-        if b == 0 {
-            hit' = -2; s' = s; st' = mask + 1;
-        } else if b - 1 == sid {
-            hit' = s; s' = s; st' = st + 1;
-        } else {
-            hit' = -1; s' = bitAnd(s + 1, mask); st' = st + 1;
-        }
-    }.hit;
-    if found < 0 {
-        ht
-    } else {
-        loop {
-            initial hole = found;
-            initial cur = bitAnd(found + 1, mask);
-            initial arr = codec_set_i(ht, found, 0);
-            initial done = false;
-            while !done;
-            local b = arr[cur] else #outOfBounds -> 0;
-            if b == 0 {
-                done' = true; arr' = arr; hole' = hole; cur' = cur;
-            } else {
-                local home = bitAnd(kh[b - 1] else #outOfBounds -> 0, mask);
-                local d_cur = bitAnd(cur - home, mask);
-                local d_hole = bitAnd(hole - home, mask);
-                if d_hole < d_cur {
-                    arr' = codec_set_i(codec_set_i(arr, hole, b), cur, 0);
-                    hole' = cur; cur' = bitAnd(cur + 1, mask); done' = false;
-                } else {
-                    arr' = arr; hole' = hole; cur' = bitAnd(cur + 1, mask); done' = false;
-                }
-            }
-        }.arr
-    }
-};
-
-local vfs_heap_sift_up(heap: [int], hpos: [int], ticks: [int], idx: int) -> ([int], [int]) = {
-    local st = loop {
-        initial h = heap; initial hp = hpos; initial i = idx; initial done = false;
-        while i > 0 && !done;
-        local par = (i - 1) div 2;
-        local ci = h[i] else #outOfBounds -> 0;
-        local pi = h[par] else #outOfBounds -> 0;
-        if (ticks[ci] else #outOfBounds -> 0) < (ticks[pi] else #outOfBounds -> 0) {
-            h' = codec_set_i(codec_set_i(h, i, pi), par, ci);
-            hp' = codec_set_i(codec_set_i(hp, pi, i), ci, par);
-            i' = par; done' = false;
-        } else {
-            h' = h; hp' = hp; i' = i; done' = true;
-        }
-    };
-    (st.h, st.hp)
-};
-
-local vfs_heap_sift_down(heap: [int], hpos: [int], ticks: [int], hlen: int, idx: int) -> ([int], [int]) = {
-    local st = loop {
-        initial h = heap; initial hp = hpos; initial i = idx; initial done = false;
-        while !done;
-        local l = i * 2 + 1;
-        local r = l + 1;
-        if l >= hlen {
-            h' = h; hp' = hp; i' = i; done' = true;
-        } else {
-            local ci = h[i] else #outOfBounds -> 0;
-            local li = h[l] else #outOfBounds -> 0;
-            local best0 = if (ticks[li] else #outOfBounds -> 0) < (ticks[ci] else #outOfBounds -> 0) { l } else { i };
-            local bi0 = h[best0] else #outOfBounds -> 0;
-            local best = if r < hlen {
-                local ri = h[r] else #outOfBounds -> 0;
-                if (ticks[ri] else #outOfBounds -> 0) < (ticks[bi0] else #outOfBounds -> 0) { r } else { best0 }
-            } else { best0 };
-            if best == i {
-                h' = h; hp' = hp; i' = i; done' = true;
-            } else {
-                local bi = h[best] else #outOfBounds -> 0;
-                h' = codec_set_i(codec_set_i(h, i, bi), best, ci);
-                hp' = codec_set_i(codec_set_i(hp, bi, i), ci, best);
-                i' = best; done' = false;
-            }
-        }
-    };
-    (st.h, st.hp)
-};
-
-local vfs_lru_remove_at(tier: VfsLruTier, sid: int) -> (VfsLruTier, VfsSlice) = {
-    local cap = tier.cap_bytes; local used = tier.used_bytes; local live = tier.live_count;
-    local kp = tier.key_parent; local kpa = tier.key_path; local kh = tier.key_hash;
-    local vs = tier.vals; local tk = tier.ticks; local hp = tier.heap;
-    local hpos = tier.heap_pos; local ht = tier.ht; local fs = tier.free_slots; local fl = tier.free_len;
-    local pos = hpos[sid] else #outOfBounds -> -1;
-    local old_v = vs[sid] else #outOfBounds -> vfs_empty_slice();
-    local h = kh[sid] else #outOfBounds -> 0;
-    local nht = vfs_ht_delete(ht, kh, sid, h);
-    local last_i = live - 1;
-    local last_sid = hp[last_i] else #outOfBounds -> 0;
-    local hp0 = codec_set_i(hpos, sid, -1);
-    local adj = if pos >= 0 && pos < last_i {
-        local h1 = codec_set_i(hp, pos, last_sid);
-        local hp1 = codec_set_i(hp0, last_sid, pos);
-        local up = vfs_heap_sift_up(h1, hp1, tk, pos);
-        local uh = up[0]; local uhp = up[1];
-        vfs_heap_sift_down(uh, uhp, tk, last_i, pos)
-    } else {
-        (hp, hp0)
-    };
-    local nfs = if fl < fs.len { codec_set_i(fs, fl, sid) } else { fs.push(sid) };
-    local rem_used = if used >= old_v.len { used - old_v.len } else { 0 };
-    local nt = VfsLruTier(
-        cap_bytes: cap, used_bytes: rem_used, live_count: last_i,
-        key_parent: kp, key_path: kpa, key_hash: kh, vals: vs, ticks: tk,
-        heap: adj[0], heap_pos: adj[1], ht: nht, free_slots: nfs, free_len: fl + 1,
-    );
-    (nt, old_v)
-};
-
-vfs_lru_pop_oldest(tier: VfsLruTier) -> (VfsLruTier, VfsSlice, bool) =
-    if tier.live_count == 0 {
-        (tier, vfs_empty_slice(), false)
-    } else {
-        local sid = tier.heap[0] else #outOfBounds -> 0;
-        local rem = vfs_lru_remove_at(tier, sid);
-        (rem[0], rem[1], true)
-    };
-
-/// Looks up `(parent_id, path)` in `O(1)` and refreshes its LRU timestamp in `O(log K)`.
-vfs_lru_get_and_touch(tier: VfsLruTier, parent_id: int, path: [int], tick: int) -> (VfsLruTier, VfsSlice, bool) = {
-    local cap = tier.cap_bytes; local used = tier.used_bytes; local live = tier.live_count;
-    local kp = tier.key_parent; local kpa = tier.key_path; local kh = tier.key_hash;
-    local vs = tier.vals; local tk = tier.ticks; local hp = tier.heap;
-    local hpos = tier.heap_pos; local ht = tier.ht; local fs = tier.free_slots; local fl = tier.free_len;
-    local h = vfs_key_hash(parent_id, path);
-    local mask = ht.len - 1;
-    local sid = vfs_ht_find_rec(ht, mask, kp, kpa, kh, parent_id, path, h, bitAnd(h, mask), 0);
-    if sid < 0 {
-        (VfsLruTier(
-            cap_bytes: cap, used_bytes: used, live_count: live,
-            key_parent: kp, key_path: kpa, key_hash: kh, vals: vs, ticks: tk,
-            heap: hp, heap_pos: hpos, ht: ht, free_slots: fs, free_len: fl,
-        ), vfs_empty_slice(), false)
-    } else {
-        local pos = hpos[sid] else #outOfBounds -> 0;
-        local old_t = tk[sid] else #outOfBounds -> 0;
-        local nt = codec_set_i(tk, sid, tick);
-        local sd = if tick < old_t {
-            vfs_heap_sift_up(hp, hpos, nt, pos)
-        } else {
-            vfs_heap_sift_down(hp, hpos, nt, live, pos)
-        };
-        local v = vs[sid] else #outOfBounds -> vfs_empty_slice();
-        (VfsLruTier(
-            cap_bytes: cap, used_bytes: used, live_count: live,
-            key_parent: kp, key_path: kpa, key_hash: kh, vals: vs, ticks: nt,
-            heap: sd[0], heap_pos: sd[1], ht: ht, free_slots: fs, free_len: fl,
-        ), v, true)
-    }
-};
-
-local vfs_lru_put_slot(tier: VfsLruTier, parent_id: int, path: [int], h: int, s: VfsSlice, tick: int) -> VfsLruTier = {
-    local cap = tier.cap_bytes; local used = tier.used_bytes; local live = tier.live_count;
-    local kp0 = tier.key_parent; local kpa0 = tier.key_path; local kh0 = tier.key_hash;
-    local vs0 = tier.vals; local tk0 = tier.ticks; local hp_arr = tier.heap;
-    local hpos0 = tier.heap_pos; local ht_in = tier.ht; local fs = tier.free_slots; local fl = tier.free_len;
-    local nlive = live + 1;
-    local ht0 = if nlive * 2 >= ht_in.len {
-        vfs_ht_rehash(kh0, hp_arr, live, ht_in.len * 2)
-    } else { ht_in };
-    local alloc = if fl > 0 {
-        local nfl = fl - 1;
-        local sid = fs[nfl] else #outOfBounds -> 0;
-        local kp = codec_set_i(kp0, sid, parent_id);
-        local kpa = kpa0.set(sid, path) else #outOfBounds -> kpa0;
-        local kh = codec_set_i(kh0, sid, h);
-        local vs = vs0.set(sid, s) else #outOfBounds -> vs0;
-        local tk = codec_set_i(tk0, sid, tick);
-        local hp = codec_set_i(hpos0, sid, live);
-        (sid, kp, kpa, kh, vs, tk, hp, nfl)
-    } else {
-        local sid = kp0.len;
-        (sid, kp0.push(parent_id), kpa0.push(path), kh0.push(h),
-         vs0.push(s), tk0.push(tick), hpos0.push(live), 0)
-    };
-    local sid = alloc[0]; local kp1 = alloc[1]; local kpa1 = alloc[2]; local kh1 = alloc[3];
-    local vs1 = alloc[4]; local tk1 = alloc[5]; local hp1 = alloc[6]; local nfl = alloc[7];
-    local heap0 = if live < hp_arr.len {
-        codec_set_i(hp_arr, live, sid)
-    } else { hp_arr.push(sid) };
-    local su = vfs_heap_sift_up(heap0, hp1, tk1, live);
-    local ht1 = vfs_ht_insert(ht0, sid, h);
-    VfsLruTier(
-        cap_bytes: cap, used_bytes: used + s.len, live_count: nlive,
-        key_parent: kp1, key_path: kpa1, key_hash: kh1, vals: vs1,
-        ticks: tk1, heap: su[0], heap_pos: su[1], ht: ht1, free_slots: fs, free_len: nfl,
-    )
-};
+/// Allocates or reuses a slot for `(parent_id, path, s)` and inserts it into the heap and hash table.
+local vfs_lru_put_slot(
+  tier: VfsLruTier,
+  parent_id: int,
+  path: [int],
+  h: int,
+  s: VfsSlice,
+  tick: int,
+) -> VfsLruTier {
+  cap = tier.cap_bytes;
+  used = tier.used_bytes;
+  live = tier.live_count;
+  kp0 = tier.key_parent;
+  kpa0 = tier.key_path;
+  kh0 = tier.key_hash;
+  vs0 = tier.vals;
+  tk0 = tier.ticks;
+  hp_arr = tier.heap;
+  hpos0 = tier.heap_pos;
+  ht_in = tier.ht;
+  fs = tier.free_slots;
+  fl = tier.free_len;
+  nlive = live + 1;
+  // Double hash-table capacity whenever load reaches 50% to guarantee `O(1)` probe length.
+  ht0 = if nlive * 2 >= ht_in.len { vfs_ht_rehash(kh0, hp_arr, live, ht_in.len * 2) } else { ht_in };
+  // Pop a recycled slot ID if available; otherwise append a fresh slot at the end of all arrays.
+  alloc = if fl > 0 {
+    nfl = fl - 1;
+    sid = fs[nfl] else #outOfBounds -> 0;
+    kp = codec_set_i(kp0, sid, parent_id);
+    kpa = vfs_set_path(kpa0, sid, path);
+    kh = codec_set_i(kh0, sid, h);
+    vs = vfs_set_slice(vs0, sid, s);
+    tk = codec_set_i(tk0, sid, tick);
+    hp = codec_set_i(hpos0, sid, live);
+    (sid, kp, kpa, kh, vs, tk, hp, nfl)
+  } else {
+    sid = kp0.len;
+    (sid, kp0.push(parent_id), kpa0.push(path), kh0.push(h), vs0.push(s), tk0.push(tick), hpos0.push(live), 0)
+  };
+  sid = alloc[0];
+  heap0 = if live < hp_arr.len { codec_set_i(hp_arr, live, sid) } else { hp_arr.push(sid) };
+  su = vfs_heap_sift_up(heap0, alloc[6], alloc[5], live);
+  ht1 = vfs_ht_insert(ht0, sid, h);
+  VfsLruTier(
+    cap_bytes: cap,
+    used_bytes: used + s.len,
+    live_count: nlive,
+    key_parent: alloc[1],
+    key_path: alloc[2],
+    key_hash: alloc[3],
+    vals: alloc[4],
+    ticks: alloc[5],
+    heap: su[0],
+    heap_pos: su[1],
+    ht: ht1,
+    free_slots: fs,
+    free_len: alloc[7],
+  )
+}
 
 /// `O(log K)` LRU insert with bounded eviction; returns `(tier, ev_cnt, ev_spill_b, repl_cnt, repl_b)`.
-vfs_lru_insert(tier: VfsLruTier, parent_id: int, path: [int], s: VfsSlice, tick: int) -> (VfsLruTier, int, int, int, int) =
-    if s.len > tier.cap_bytes {
-        (tier, 0, 0, 0, 0)
-    } else {
-        local h = vfs_key_hash(parent_id, path);
-        local mask = tier.ht.len - 1;
-        local old_sid = vfs_ht_find_rec(tier.ht, mask, tier.key_parent, tier.key_path, tier.key_hash, parent_id, path, h, bitAnd(h, mask), 0);
-        local repl = if old_sid >= 0 {
-            local rr = vfs_lru_remove_at(tier, old_sid);
-            local is_sp = rr[1].backing_kind == SLICE_BACKING_SPILL();
-            (rr[0], if is_sp { 1 } else { 0 }, if is_sp { rr[1].len } else { 0 })
-        } else {
-            (tier, 0, 0)
-        };
-        local cur0 = repl[0]; local r_sp_cnt = repl[1]; local r_sp_b = repl[2];
-        local ev = loop {
-            initial cur = cur0; initial cnt = 0; initial sp_b = 0;
-            while cur.used_bytes + s.len > cur.cap_bytes && cur.live_count > 0;
-            local pop = vfs_lru_pop_oldest(cur);
-            local next_c = pop[0]; local ev_s = pop[1];
-            cur' = next_c;
-            cnt' = cnt + 1;
-            sp_b' = sp_b + (if ev_s.backing_kind == SLICE_BACKING_SPILL() { ev_s.len } else { 0 });
-        };
-        local ev_cur = ev.cur; local ev_cnt = ev.cnt; local ev_sp = ev.sp_b;
-        (vfs_lru_put_slot(ev_cur, parent_id, path, h, s, tick), ev_cnt, ev_sp, r_sp_cnt, r_sp_b)
-    };
+vfs_lru_insert(tier: VfsLruTier, parent_id: int, path: [int], s: VfsSlice, tick: int) -> (
+  VfsLruTier,
+  int,
+  int,
+  int,
+  int,
+) = if s.len > tier.cap_bytes {
+  // Entries larger than the tier budget cannot be cached.
+  (tier, 0, 0, 0, 0)
+} else {
+  h = vfs_key_hash(parent_id, path);
+  // Replace any pre-existing slot for the same `(parent_id, path)` before evicting.
+  repl = match vfs_ht_find(tier.ht, tier.key_parent, tier.key_path, tier.key_hash, parent_id, path, h) {
+    #notFound -> (tier, 0, 0),
+    old_sid -> {
+      rr = vfs_lru_remove_at(tier, old_sid);
+      is_sp = rr[1].backing_kind == SLICE_BACKING_SPILL();
+      (rr[0], if is_sp { 1 } else { 0 }, if is_sp { rr[1].len } else { 0 })
+    },
+  };
+  // Evict oldest slices until `used_bytes + s.len <= cap_bytes`.
+  ev = loop {
+    initial .cur = repl[0];
+    initial .cnt = 0;
+    initial .sp_b = 0;
+    while cur.used_bytes + s.len > cur.cap_bytes && cur.live_count > 0;
+    pop = vfs_lru_pop_oldest(cur);
+    cur' = pop[0];
+    cnt' = cnt + 1;
+    sp_b' = sp_b + if pop[1].backing_kind == SLICE_BACKING_SPILL() { pop[1].len } else { 0 };
+  };
+  (vfs_lru_put_slot(ev.cur, parent_id, path, h, s, tick), ev.cnt, ev.sp_b, repl[1], repl[2])
+};
+
+// --- 2. Two-Tier RAM + Spill `VfsSliceCache` ---
 
 /// Two-tier transient slice cache separating in-memory bytes (`mem`) from temp spill files (`spill`).
 struct VfsSliceCache {
-    clock: int,
-    mem: VfsLruTier,
-    spill: VfsLruTier,
+  /// Monotonic logical clock incremented on every `get` and `insert`.
+  clock: int,
+  /// In-memory transient decompression cache tier (`SLICE_BACKING_BYTES`).
+  mem: VfsLruTier,
+  /// Managed temporary spill-file cache tier (`SLICE_BACKING_SPILL`).
+  spill: VfsLruTier,
 }
 
-vfs_cache_new(max_mem_bytes: int, max_spill_bytes: int) -> VfsSliceCache =
-    VfsSliceCache(clock: 0, mem: vfs_lru_tier_new(max_mem_bytes), spill: vfs_lru_tier_new(max_spill_bytes));
+/// Constructs an empty two-tier cache with byte budgets `(max_mem_bytes, max_spill_bytes)`.
+vfs_cache_new(max_mem_bytes: int, max_spill_bytes: int) -> VfsSliceCache = VfsSliceCache(
+  clock: 0,
+  mem: vfs_lru_tier_new(max_mem_bytes),
+  spill: vfs_lru_tier_new(max_spill_bytes),
+);
 
+/// Convenience constructor returning a fresh `VfsTracker` paired with `VfsSliceCache`.
 vfs_cache_tracker_new() -> VfsTracker = vfs_tracker_new();
 
-vfs_cache_insert_bytes(
-    c: VfsSliceCache, t: VfsTracker, parent_id: int, path: [int], data: [int],
-) -> (VfsSliceCache, VfsTracker) =
-    vfs_cache_insert(c, t, parent_id, path, vfs_slice_from_bytes(data));
+/// Wraps raw byte slice `data` as an in-memory `VfsSlice` and inserts it into `c`.
+vfs_cache_insert_bytes(c: VfsSliceCache, t: VfsTracker, parent_id: int, path: [int], data: [int]) -> (
+  VfsSliceCache,
+  VfsTracker,
+) = vfs_cache_insert(c, t, parent_id, path, vfs_slice_from_bytes(data));
 
-vfs_cache_get(
-    c: VfsSliceCache, t: VfsTracker, parent_id: int, path: [int],
-) -> (VfsSliceCache, VfsTracker, VfsSlice, bool) = {
-    local tick = c.clock + 1; local m = c.mem; local sp = c.spill;
-    local rm = vfs_lru_get_and_touch(m, parent_id, path, tick);
-    if rm[2] {
-        (VfsSliceCache(clock: tick, mem: rm[0], spill: sp), t with { cache_hits = t.cache_hits + 1 }, rm[1], true)
+/// Queries `mem` then `spill` in `O(1)`, refreshing LRU rank in `O(log K)` and updating hit/miss telemetry.
+vfs_cache_get(c: VfsSliceCache, t: VfsTracker, parent_id: int, path: [int]) -> (
+  VfsSliceCache,
+  VfsTracker,
+  VfsSlice,
+  bool,
+) {
+  tick = c.clock + 1;
+  rm = vfs_lru_get_and_touch(c.mem, parent_id, path, tick);
+  if rm[2] {
+    (
+      VfsSliceCache(clock: tick, mem: rm[0], spill: c.spill),
+      t with { cache_hits = t.cache_hits + 1 },
+      rm[1],
+      true,
+    )
+  } else {
+    rs = vfs_lru_get_and_touch(c.spill, parent_id, path, tick);
+    if rs[2] {
+      (
+        VfsSliceCache(clock: tick, mem: rm[0], spill: rs[0]),
+        t with { cache_hits = t.cache_hits + 1 },
+        rs[1],
+        true,
+      )
     } else {
-        local rs = vfs_lru_get_and_touch(sp, parent_id, path, tick);
-        if rs[2] {
-            (VfsSliceCache(clock: tick, mem: rm[0], spill: rs[0]), t with { cache_hits = t.cache_hits + 1 }, rs[1], true)
-        } else {
-            (VfsSliceCache(clock: tick, mem: rm[0], spill: rs[0]), t with { cache_misses = t.cache_misses + 1 }, vfs_empty_slice(), false)
-        }
+      (
+        VfsSliceCache(clock: tick, mem: rm[0], spill: rs[0]),
+        t with { cache_misses = t.cache_misses + 1 },
+        vfs_empty_slice(),
+        false,
+      )
     }
-};
+  }
+}
 
-vfs_cache_insert(
-    c: VfsSliceCache, t: VfsTracker, parent_id: int, path: [int], s: VfsSlice,
-) -> (VfsSliceCache, VfsTracker) = {
-    local tick = c.clock + 1; local m = c.mem; local sp = c.spill;
-    if s.backing_kind == SLICE_BACKING_BYTES() {
-        local ins = vfs_lru_insert(m, parent_id, path, s, tick);
-        (VfsSliceCache(clock: tick, mem: ins[0], spill: sp), t with { cache_evictions = t.cache_evictions + ins[1] })
-    } else if s.backing_kind == SLICE_BACKING_SPILL() {
-        if s.len > sp.cap_bytes {
-            (VfsSliceCache(clock: tick, mem: m, spill: sp), vfs_tracker_drop_spill(t, s.len))
-        } else {
-            local ins = vfs_lru_insert(sp, parent_id, path, s, tick);
-            local drop_cnt = ins[1] + ins[3];
-            local drop_b = ins[2] + ins[4];
-            local nt = t with {
-                cache_evictions = t.cache_evictions + ins[1],
-                open_fds = if t.open_fds >= drop_cnt { t.open_fds - drop_cnt } else { 0 },
-                total_fds_closed = t.total_fds_closed + drop_cnt,
-                live_spill_files = if t.live_spill_files >= drop_cnt { t.live_spill_files - drop_cnt } else { 0 },
-                total_spill_files_unlinked = t.total_spill_files_unlinked + drop_cnt,
-                live_spill_bytes = if t.live_spill_bytes >= drop_b { t.live_spill_bytes - drop_b } else { 0 },
-            };
-            (VfsSliceCache(clock: tick, mem: m, spill: ins[0]), nt)
-        }
+/// Inserts `s` into `mem` (bytes) or `spill` (spill files), updating eviction & FD/spill telemetry.
+vfs_cache_insert(c: VfsSliceCache, t: VfsTracker, parent_id: int, path: [int], s: VfsSlice) -> (
+  VfsSliceCache,
+  VfsTracker,
+) {
+  tick = c.clock + 1;
+  if s.backing_kind == SLICE_BACKING_BYTES() {
+    ins = vfs_lru_insert(c.mem, parent_id, path, s, tick);
+    (
+      VfsSliceCache(clock: tick, mem: ins[0], spill: c.spill),
+      t with { cache_evictions = t.cache_evictions + ins[1] },
+    )
+  } else if s.backing_kind == SLICE_BACKING_SPILL() {
+    if s.len > c.spill.cap_bytes {
+      // Spill slice cannot fit in the spill tier; drop its FD/spill accounting immediately.
+      (VfsSliceCache(clock: tick, mem: c.mem, spill: c.spill), vfs_tracker_drop_spill(t, s.len))
     } else {
-        (VfsSliceCache(clock: tick, mem: m, spill: sp), t)
+      ins = vfs_lru_insert(c.spill, parent_id, path, s, tick);
+      drop_cnt = ins[1] + ins[3];
+      drop_b = ins[2] + ins[4];
+      nt = t with {
+        cache_evictions = t.cache_evictions + ins[1],
+        open_fds = max(t.open_fds - drop_cnt, 0),
+        total_fds_closed = t.total_fds_closed + drop_cnt,
+        live_spill_files = max(t.live_spill_files - drop_cnt, 0),
+        total_spill_files_unlinked = t.total_spill_files_unlinked + drop_cnt,
+        live_spill_bytes = max(t.live_spill_bytes - drop_b, 0),
+      };
+      (VfsSliceCache(clock: tick, mem: c.mem, spill: ins[0]), nt)
     }
-};
+  } else { (VfsSliceCache(clock: tick, mem: c.mem, spill: c.spill), t) }
+}
 
 /// Evicts oldest spill entries in `O(log K)` until `incoming_bytes` fits `max_spill_bytes`/`max_open_fds`.
 vfs_cache_evict_spill_for(
-    c: VfsSliceCache, t: VfsTracker, incoming_bytes: int, max_spill_bytes: int, max_open_fds: int,
-) -> (VfsSliceCache, VfsTracker) = {
-    local ck = c.clock; local m = c.mem; local sp0 = c.spill;
-    local st = loop {
-        initial sp = sp0; initial tr = t;
-        while (tr.live_spill_bytes + incoming_bytes > max_spill_bytes || tr.open_fds >= max_open_fds) && sp.live_count > 0;
-        local pop = vfs_lru_pop_oldest(sp);
-        sp' = pop[0];
-        tr' = vfs_tracker_drop_spill(tr with { cache_evictions = tr.cache_evictions + 1 }, pop[1].len);
-    };
-    (VfsSliceCache(clock: ck, mem: m, spill: st.sp), st.tr)
-};
+  c: VfsSliceCache,
+  t: VfsTracker,
+  incoming_bytes: int,
+  max_spill_bytes: int,
+  max_open_fds: int,
+) -> (VfsSliceCache, VfsTracker) {
+  st = loop {
+    initial .sp = c.spill;
+    initial .tr = t;
+    while (tr.live_spill_bytes + incoming_bytes > max_spill_bytes || tr.open_fds >= max_open_fds)
+      && sp.live_count > 0;
+    pop = vfs_lru_pop_oldest(sp);
+    sp' = pop[0];
+    tr' = vfs_tracker_drop_spill(tr with { cache_evictions = tr.cache_evictions + 1 }, pop[1].len);
+  };
+  (VfsSliceCache(clock: c.clock, mem: c.mem, spill: st.sp), st.tr)
+}
 
 /// Clears both LRU tiers deterministically and accounts for every unlinked spill handle in `t`.
-vfs_cache_clear(c: VfsSliceCache, t: VfsTracker) -> (VfsSliceCache, VfsTracker) = {
-    local sp_cnt = c.spill.live_count;
-    local sp_bytes = c.spill.used_bytes;
-    local nt = t with {
-        open_fds = if t.open_fds >= sp_cnt { t.open_fds - sp_cnt } else { 0 },
-        total_fds_closed = t.total_fds_closed + sp_cnt,
-        live_spill_files = if t.live_spill_files >= sp_cnt { t.live_spill_files - sp_cnt } else { 0 },
-        total_spill_files_unlinked = t.total_spill_files_unlinked + sp_cnt,
-        live_spill_bytes = if t.live_spill_bytes >= sp_bytes { t.live_spill_bytes - sp_bytes } else { 0 },
-    };
-    (vfs_cache_new(c.mem.cap_bytes, c.spill.cap_bytes) with { clock = c.clock }, nt)
-};
+vfs_cache_clear(c: VfsSliceCache, t: VfsTracker) -> (VfsSliceCache, VfsTracker) {
+  sp_cnt = c.spill.live_count;
+  sp_bytes = c.spill.used_bytes;
+  nt = t with {
+    open_fds = max(t.open_fds - sp_cnt, 0),
+    total_fds_closed = t.total_fds_closed + sp_cnt,
+    live_spill_files = max(t.live_spill_files - sp_cnt, 0),
+    total_spill_files_unlinked = t.total_spill_files_unlinked + sp_cnt,
+    live_spill_bytes = max(t.live_spill_bytes - sp_bytes, 0),
+  };
+  (vfs_cache_new(c.mem.cap_bytes, c.spill.cap_bytes) with { clock = c.clock }, nt)
+}

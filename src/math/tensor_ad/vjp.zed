@@ -1,0 +1,239 @@
+// Reverse-mode VJP tape validation, backward cotangent propagation, and hierarchical
+// layout coalescing / GF(2) swizzle kernels (`libzed::math::tensor_ad::vjp`, `PortCaps = []`).
+//
+// Isolated as a pure array-level submodule so `src.math.tensor_ad` remains cycle-free and
+// well under the 500 LOC / 80 LOC-per-function budgets. Every `.set` uses `-> []` after
+// bounds checks to retain Perceus `RC = 1` in-place updates.
+
+import src.math.num.{f64_is_nan};
+
+// --- Bounds-Safe Array Primitives ---
+
+/// Reads `xs[idx]`, returning `def` when out of bounds.
+tad_get_i(xs: [int], idx: int, def: int) -> int = xs[idx] else #outOfBounds -> def;
+
+/// Reads `xs[idx]`, returning `def` when out of bounds.
+tad_get_f(xs: [f64], idx: int, def: f64) -> f64 = xs[idx] else #outOfBounds -> def;
+
+/// Writes `val` at `xs[idx]` in-place (`RC = 1`) when `0 <= idx < xs.len`; no-op otherwise.
+tad_set_f(xs: [f64], idx: int, val: f64) -> [f64] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Computes `2^k` iteratively for small non-negative swizzle bit widths (`k <= 36`).
+local tad_pow2(k: int) -> int = loop {
+  initial i = 0;
+  initial .p = 1;
+  while i < k;
+  p' = p * 2;
+  i' = i + 1;
+}.p;
+
+// --- GF(2) Swizzle and Layout Kernels ---
+
+/// Validates swizzle bitfield geometry: non-overlapping (`shift >= bits`) within safe width bounds.
+swizzle_valid_raw(bits: int, base: int, shift: int) -> bool = bits >= 0
+  && bits <= 12
+  && base >= 0
+  && base <= 16
+  && shift >= bits
+  && shift <= 20;
+
+/// Evaluates `addr ^ (((addr >> (base + shift)) & ((1 << bits) - 1)) << base)`.
+///
+/// Fails closed with `#invalidSwizzle` on invalid parameters or negative addresses.
+swizzle_eval_raw(bits: int, base: int, shift: int, addr: int) -> int
+  | #invalidSwizzle = if !swizzle_valid_raw(bits, base, shift) || addr < 0 { #invalidSwizzle } else if bits
+  == 0 { addr } else {
+  // Non-overlapping source `[base+shift, base+shift+bits)` and target `[base, base+bits)`
+  // bitfields guarantee that XOR is a strict involution (`swizzle(swizzle(x)) == x`).
+  src_div = tad_pow2(base + shift);
+  dst_mul = tad_pow2(base);
+  mask = tad_pow2(bits) - 1;
+  hi_bits = if src_div > 0 { bitAnd(addr div src_div, mask) } else { 0 };
+  bitXor(addr, hi_bits * dst_mul)
+};
+
+/// Exhaustively verifies GF(2) involution `swizzle(swizzle(x)) == x` for all `x in 0..<domain_size`.
+swizzle_verify_raw(bits: int, base: int, shift: int, domain_size: int) -> bool = if !swizzle_valid_raw(
+  bits,
+  base,
+  shift,
+)
+  || domain_size < 1 { false } else {
+  loop {
+    initial x = 0;
+    initial .ok = true;
+    while x < domain_size && ok;
+    // Apply swizzle twice and reject `#invalidSwizzle` directly without magic sentinel ints.
+    step_ok = match swizzle_eval_raw(bits, base, shift, x) {
+      #invalidSwizzle -> false,
+      y -> match swizzle_eval_raw(bits, base, shift, y) { #invalidSwizzle -> false, z -> y >= 0 && z == x },
+    };
+    ok' = step_ok;
+    x' = x + 1;
+  }.ok
+};
+
+/// Merges contiguous adjacent modes where `stride[i] == shape[i + 1] * stride[i + 1]`.
+layout_coalesce_raw(shape: [int], strides: [int]) -> ([int], [int]) = if shape.len <= 1
+  || shape.len != strides.len { (shape, strides) } else {
+  run = loop {
+    initial i = 1;
+    initial .sh: [int] = [tad_get_i(shape, 0, 1)];
+    initial .st: [int] = [tad_get_i(strides, 0, 1)];
+    while i < shape.len;
+    last = sh.len - 1;
+    prev_sh = tad_get_i(sh, last, 1);
+    prev_st = tad_get_i(st, last, 1);
+    cur_sh = tad_get_i(shape, i, 1);
+    cur_st = tad_get_i(strides, i, 1);
+    // Merge mode `i` into the active coalesced mode whenever their stride boundary is contiguous.
+    if prev_st == cur_sh * cur_st {
+      sh2: [int] = sh.set(last, prev_sh * cur_sh) else #outOfBounds -> [];
+      st2: [int] = st.set(last, cur_st) else #outOfBounds -> [];
+      sh' = sh2;
+      st' = st2;
+    } else {
+      sh' = sh.push(cur_sh);
+      st' = st.push(cur_st);
+    };
+    i' = i + 1;
+  };
+  (run.sh, run.st)
+};
+
+// --- Reverse-Mode VJP Tape Validation and Backward Pass ---
+
+/// Validates tape parallel-array lengths, opcode range (`0..=7`), and strict topological
+/// parent ordering (`0 <= parent < i`) for all nodes `0..=out_id`.
+local ad_tape_validate(
+  ops: [int],
+  arg_a: [int],
+  arg_b: [int],
+  primal: [f64],
+  aux_f: [f64],
+  out_id: int,
+) -> bool {
+  n = ops.len;
+  if n < 1
+    || out_id < 0
+    || out_id >= n
+    || arg_a.len != n
+    || arg_b.len != n
+    || primal.len != n
+    || aux_f.len != n { false } else {
+    loop {
+      initial i = 0;
+      initial .ok = true;
+      while i <= out_id && ok;
+      op = tad_get_i(ops, i, -1);
+      a = tad_get_i(arg_a, i, -1);
+      b = tad_get_i(arg_b, i, -1);
+      // Verify arity-specific parent bounds: nullary (0..1), binary (2..4), unary (5..7).
+      step_ok = if op is int[0..=1] { true } else if op is int[2..=4] {
+        a >= 0 && a < i && b >= 0 && b < i
+      } else if op is int[5..=7] { a >= 0 && a < i } else { false };
+      ok' = step_ok;
+      i' = i + 1;
+    }.ok
+  }
+}
+
+/// Propagates cotangent `g` backward through one validated tape node `i` (`op in 0..=7`).
+///
+/// Returns `(next_adj, hit_kink)` where `hit_kink` is `true` iff `Abs(0.0)` or `Abs(NaN)` is hit.
+local ad_vjp_step_node(
+  op: int[0..=7],
+  a: int,
+  b: int,
+  g: f64,
+  primal: [f64],
+  aux_f: [f64],
+  i: int,
+  adj: [f64],
+) -> ([f64], bool) = match op {
+  // 0 = Input, 1 = Const: leaf nodes have no parent cotangents to accumulate.
+  0 -> (adj, false),
+  1 -> (adj, false),
+  // 2 = Add(a, b): `d(a + b)/da = 1`, `d(a + b)/db = 1`.
+  2 -> {
+    a1 = tad_set_f(adj, a, tad_get_f(adj, a, 0.0) + g);
+    (tad_set_f(a1, b, tad_get_f(a1, b, 0.0) + g), false)
+  },
+  // 3 = Sub(a, b): `d(a - b)/da = +1`, `d(a - b)/db = -1`.
+  3 -> {
+    a1 = tad_set_f(adj, a, tad_get_f(adj, a, 0.0) + g);
+    (tad_set_f(a1, b, tad_get_f(a1, b, 0.0) - g), false)
+  },
+  // 4 = Mul(a, b): product rule `da += g * b`, `db += g * a`.
+  4 -> {
+    va = tad_get_f(primal, a, 0.0);
+    vb = tad_get_f(primal, b, 0.0);
+    a1 = tad_set_f(adj, a, tad_get_f(adj, a, 0.0) + g * vb);
+    (tad_set_f(a1, b, tad_get_f(a1, b, 0.0) + g * va), false)
+  },
+  // 5 = Scale(a, s): `da += g * s`.
+  5 -> {
+    sc = tad_get_f(aux_f, i, 0.0);
+    (tad_set_f(adj, a, tad_get_f(adj, a, 0.0) + g * sc), false)
+  },
+  // 6 = Square(a): `d(a^2)/da = 2 * a`.
+  6 -> {
+    va = tad_get_f(primal, a, 0.0);
+    (tad_set_f(adj, a, tad_get_f(adj, a, 0.0) + g * 2.0 * va), false)
+  },
+  // 7 = Abs(a): fails closed at `a == 0.0` or NaN; propagates `sign(a) * g` elsewhere.
+  7 -> {
+    va = tad_get_f(primal, a, 0.0);
+    if va == 0.0 || f64_is_nan(va) { (adj, true) } else {
+      sgn = if va > 0.0 { 1.0 } else { -1.0 };
+      (tad_set_f(adj, a, tad_get_f(adj, a, 0.0) + g * sgn), false)
+    }
+  },
+};
+
+/// Executes the `O(|tape|)` reverse-mode VJP sweep starting from `out_id` seeded with
+/// `seed_cotangent`, returning `#invalidTape` or `#notDifferentiable` fail-closed.
+ad_tape_vjp_reverse_raw(
+  ops: [int],
+  arg_a: [int],
+  arg_b: [int],
+  primal: [f64],
+  aux_f: [f64],
+  out_id: int,
+  seed_cotangent: f64,
+) -> [f64] | #invalidTape | #notDifferentiable = if !ad_tape_validate(
+  ops,
+  arg_a,
+  arg_b,
+  primal,
+  aux_f,
+  out_id,
+) { #invalidTape } else {
+  n = ops.len;
+  // Initialize adjoint vector with `seed_cotangent` at `out_id` and `0.0` elsewhere.
+  zeros = loop {
+    initial i = 0;
+    initial .zs: [f64] = [];
+    while i < n;
+    zs' = zs.push(if i == out_id { seed_cotangent } else { 0.0 });
+    i' = i + 1;
+  }.zs;
+  // Sweep backward from `out_id` down to `0` in strict reverse topological order.
+  run = loop {
+    initial i = out_id;
+    initial .adj = zeros;
+    initial .kink = false;
+    while i >= 0 && !kink;
+    g = tad_get_f(adj, i, 0.0);
+    op = min(max(tad_get_i(ops, i, 0), 0), 7);
+    a = tad_get_i(arg_a, i, -1);
+    b = tad_get_i(arg_b, i, -1);
+    step = ad_vjp_step_node(op, a, b, g, primal, aux_f, i, adj);
+    adj' = step[0];
+    kink' = step[1];
+    i' = i - 1;
+  };
+  if run.kink { #notDifferentiable } else { run.adj }
+};

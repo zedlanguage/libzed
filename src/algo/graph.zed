@@ -1,937 +1,148 @@
-// Flat CSR directed graphs and strictly iterative graph algorithms (`libzed::algo::graph`,
-// `PortCaps = []`): `DiGraph` build/transpose (`O(V + E)`), Kahn min-heap `topo_sort`,
-// iterative Tarjan SCC, Bourdoncle WTO, Cooper-Harvey-Kennedy dominators, and BFS cycle finder.
+// Flat CSR directed graphs and strictly iterative graph algorithms facade
+// (`libzed::algo::graph`, `PortCaps = []`).
+//
+// Exports `DiGraph` build/transpose (`O(V + E)`), Kahn min-heap `topo_sort`, iterative Tarjan
+// SCC, Bourdoncle WTO, Cooper-Harvey-Kennedy immediate dominators & dominance frontiers, and
+// canonical BFS shortest directed cycle extraction. Heavy kernels live in
+// `src.algo.graph.{csr,topo,scc,dom,cycle}` while preserving 100% of public types and functions.
 
-import src.core.ds.{fill_bools, fill_ints};
+import src.algo.graph.csr.{csr_build_raw, csr_reverse_raw};
+
+import src.algo.graph.cycle.{shortest_cycle_raw};
+
+import src.algo.graph.dom.{compute_dominators_raw, dominates_raw};
+
+import src.algo.graph.scc.{bourdoncle_wto_raw, scc_slice_nodes, tarjan_scc_raw};
+
+import src.algo.graph.topo.{topo_sort_raw};
+
+import src.core.ds.{fill_ints};
 
 // --- Flat Compressed Sparse Row Directed Graph ---
 
-/// Compressed Sparse Row directed graph (`offsets[u]..offsets[u+1]` slices `targets`).
-struct DiGraph {
-    local _tag: #diGraph = #diGraph,
-    node_count: int,
-    offsets: [int],
-    targets: [int],
+/// Compressed Sparse Row directed graph (`offsets[u]..offsets[u + 1]` slices `targets`).
+struct DiGraph { local _tag: #diGraph = #diGraph, node_count: int[0..], offsets: [int], targets: [int] }
+
+/// Creates an edgeless `DiGraph` with `max(0, node_count)` vertices.
+digraph_empty(node_count: int) -> DiGraph {
+  n = max(0, node_count);
+  DiGraph(node_count: n, offsets: fill_ints(n + 1, 0), targets: [])
 }
 
-digraph_empty(node_count: int) -> DiGraph = {
-    local n = if node_count < 0 { 0 } else { node_count };
-    DiGraph(node_count: n, offsets: fill_ints(n + 1, 0), targets: [])
+/// Builds a flat CSR `DiGraph` from parallel `(srcs, dsts)` edge arrays in `O(V + E)` time.
+digraph_from_edges(node_count: int, srcs: [int], dsts: [int]) -> DiGraph {
+  built = csr_build_raw(node_count, srcs, dsts);
+  DiGraph(node_count: built[0], offsets: built[1], targets: built[2])
+}
+
+/// Returns the number of vertices in `g`.
+digraph_node_count(g: DiGraph) -> int[0..] = g.node_count;
+
+/// Returns the number of directed edges stored in `g`.
+digraph_edge_count(g: DiGraph) -> int[0..] = g.targets.len;
+
+/// Returns the out-degree of vertex `u` (`0` if `u` is out of range).
+digraph_out_degree(g: DiGraph, u: int) -> int = if u < 0 || u >= g.node_count { 0 } else {
+  lo = g.offsets[u] else #outOfBounds -> 0;
+  hi = g.offsets[u + 1] else #outOfBounds -> lo;
+  hi - lo
 };
 
-// Linear-ownership Perceus helpers: avoid referencing `xs` inside the unreachable
-// `#outOfBounds` handler so `RC(xs) == 1` enables `O(1)` in-place PVec mutation.
-local set_int_in_bounds(xs: [int], idx: int, val: int) -> [int] =
-    if idx >= 0 && idx < xs.len {
-        xs.set(idx, val) else #outOfBounds -> fill_ints(0, 0)
-    } else {
-        xs
-    };
-
-local set_bool_in_bounds(xs: [bool], idx: int, val: bool) -> [bool] =
-    if idx >= 0 && idx < xs.len {
-        xs.set(idx, val) else #outOfBounds -> fill_bools(0, false)
-    } else {
-        xs
-    };
-
-// Builds a flat CSR `DiGraph` from parallel `(srcs, dsts)` edge arrays in `O(V + E)`.
-digraph_from_edges(node_count: int, srcs: [int], dsts: [int]) -> DiGraph = {
-    local n = if node_count < 0 { 0 } else { node_count };
-    local m = min(srcs.len, dsts.len);
-    local deg = loop {
-        initial i = 0;
-        initial d = fill_ints(n, 0);
-        while i < m;
-        local u = srcs[i] else #outOfBounds -> -1;
-        local v = dsts[i] else #outOfBounds -> -1;
-        d' = if u >= 0 && u < n && v >= 0 && v < n {
-            local cur = d[u] else #outOfBounds -> 0;
-            set_int_in_bounds(d, u, cur + 1)
-        } else {
-            d
-        };
-        i' = i + 1;
-    }.d;
-    local offs = loop {
-        initial u = 0;
-        initial acc = 0;
-        initial off = fill_ints(n + 1, 0);
-        while u < n;
-        local du = deg[u] else #outOfBounds -> 0;
-        off' = set_int_in_bounds(off, u, acc);
-        acc' = acc + du;
-        u' = u + 1;
-    };
-    local offsets = set_int_in_bounds(offs.off, n, offs.acc);
-    local total_e = offs.acc;
-    local scattered = loop {
-        initial i = 0;
-        initial cursor = offsets;
-        initial tgt = fill_ints(total_e, 0);
-        while i < m;
-        local u = srcs[i] else #outOfBounds -> -1;
-        local v = dsts[i] else #outOfBounds -> -1;
-        local valid = u >= 0 && u < n && v >= 0 && v < n;
-        local pos = if valid { cursor[u] else #outOfBounds -> 0 } else { 0 };
-        tgt' = if valid { set_int_in_bounds(tgt, pos, v) } else { tgt };
-        cursor' = if valid { set_int_in_bounds(cursor, u, pos + 1) } else { cursor };
-        i' = i + 1;
-    };
-    DiGraph(node_count: n, offsets: offsets, targets: scattered.tgt)
+/// Returns the outgoing neighbor slice of vertex `u` (`[]` if `u` is out of range).
+digraph_out_neighbors(g: DiGraph, u: int) -> [int] = if u < 0 || u >= g.node_count { [] } else {
+  lo = g.offsets[u] else #outOfBounds -> 0;
+  hi = g.offsets[u + 1] else #outOfBounds -> lo;
+  g.targets.slice(lo, hi)
 };
 
-digraph_node_count(g: DiGraph) -> int = g.node_count;
-digraph_edge_count(g: DiGraph) -> int = g.targets.len;
-
-digraph_out_degree(g: DiGraph, u: int) -> int =
-    if u < 0 || u >= g.node_count {
-        0
-    } else {
-        local lo = g.offsets[u] else #outOfBounds -> 0;
-        local hi = g.offsets[u + 1] else #outOfBounds -> lo;
-        hi - lo
-    };
-
-digraph_out_neighbors(g: DiGraph, u: int) -> [int] =
-    if u < 0 || u >= g.node_count {
-        []
-    } else {
-        local lo = g.offsets[u] else #outOfBounds -> 0;
-        local hi = g.offsets[u + 1] else #outOfBounds -> lo;
-        g.targets.slice(lo, hi)
-    };
-
-// Builds the transpose (reversed-edge) CSR graph in `O(V + E)`.
-digraph_reverse(g: DiGraph) -> DiGraph = {
-    local n = g.node_count;
-    local pairs = loop {
-        initial u = 0;
-        initial rs = [];
-        initial rd = [];
-        while u < n;
-        local lo = g.offsets[u] else #outOfBounds -> 0;
-        local hi = g.offsets[u + 1] else #outOfBounds -> lo;
-        local inner = loop {
-            initial ei = lo;
-            initial s_acc = rs;
-            initial d_acc = rd;
-            while ei < hi;
-            local v = g.targets[ei] else #outOfBounds -> 0;
-            s_acc' = s_acc.push(v);
-            d_acc' = d_acc.push(u);
-            ei' = ei + 1;
-        };
-        rs' = inner.s_acc;
-        rd' = inner.d_acc;
-        u' = u + 1;
-    };
-    digraph_from_edges(n, pairs.rs, pairs.rd)
-};
-
-// --- Internal Binary Min-Heap (`O(log V)` push/pop for canonical Kahn order) ---
-
-local heap_push(h: [int], val: int) -> [int] = {
-    local h0 = h.push(val);
-    loop {
-        initial arr = h0;
-        initial i = h0.len - 1;
-        while i > 0;
-        local p = (i - 1) div 2;
-        local cur = arr[i] else #outOfBounds -> 0;
-        local pv = arr[p] else #outOfBounds -> 0;
-        local do_swap = cur < pv;
-        arr' = if do_swap {
-            local a1 = arr.set(i, pv) else #outOfBounds -> arr;
-            a1.set(p, cur) else #outOfBounds -> a1
-        } else {
-            arr
-        };
-        i' = if do_swap { p } else { 0 };
-    }.arr
-};
-
-local heap_pop(h: [int]) -> ([int], int) =
-    if h.len == 0 {
-        ([], -1)
-    } else if h.len == 1 {
-        ([], h[0] else #outOfBounds -> -1)
-    } else {
-        local top = h[0] else #outOfBounds -> -1;
-        local pop_res = match h.pop() {
-            #empty -> (h, 0),
-            p -> p,
-        };
-        local trimmed = pop_res[0];
-        local last = pop_res[1];
-        local h0 = trimmed.set(0, last) else #outOfBounds -> trimmed;
-        local n = h0.len;
-        local settled = loop {
-            initial arr = h0;
-            initial i = 0;
-            initial done = false;
-            while !done;
-            local l = 2 * i + 1;
-            local r = 2 * i + 2;
-            local cur = arr[i] else #outOfBounds -> 0;
-            local best0 = i;
-            local best1 = if l < n && (arr[l] else #outOfBounds -> cur) < cur { l } else { best0 };
-            local bv1 = arr[best1] else #outOfBounds -> cur;
-            local best2 = if r < n && (arr[r] else #outOfBounds -> bv1) < bv1 { r } else { best1 };
-            local do_swap = best2 != i;
-            local bv2 = arr[best2] else #outOfBounds -> cur;
-            arr' = if do_swap {
-                local a1 = arr.set(i, bv2) else #outOfBounds -> arr;
-                a1.set(best2, cur) else #outOfBounds -> a1
-            } else {
-                arr
-            };
-            i' = if do_swap { best2 } else { i };
-            done' = !do_swap;
-        }.arr;
-        (settled, top)
-    };
+/// Builds the transpose (reversed-edge) CSR `DiGraph` in `O(V + E)` time.
+digraph_reverse(g: DiGraph) -> DiGraph {
+  rev = csr_reverse_raw(g.node_count, g.offsets, g.targets);
+  DiGraph(node_count: rev[0], offsets: rev[1], targets: rev[2])
+}
 
 // --- Deterministic Kahn Topological Sort (`O((V + E) log V)`) ---
 
+/// Topological sort outcome: either a canonical vertex order or the residual cyclic vertices.
 type TopoResult = #acyclic(order: [int]) | #cyclic(remaining: [int]);
 
-topo_sort(g: DiGraph) -> TopoResult = {
-    local n = g.node_count;
-    local indeg = loop {
-        initial ei = 0;
-        initial deg = fill_ints(n, 0);
-        while ei < g.targets.len;
-        local v = g.targets[ei] else #outOfBounds -> -1;
-        deg' = if v >= 0 && v < n {
-            local c = deg[v] else #outOfBounds -> 0;
-            deg.set(v, c + 1) else #outOfBounds -> deg
-        } else {
-            deg
-        };
-        ei' = ei + 1;
-    }.deg;
-    local init_heap = loop {
-        initial u = 0;
-        initial hp = [];
-        while u < n;
-        local d = indeg[u] else #outOfBounds -> 1;
-        hp' = if d == 0 { heap_push(hp, u) } else { hp };
-        u' = u + 1;
-    }.hp;
-    local st = loop {
-        initial hp = init_heap;
-        initial deg = indeg;
-        initial order = [];
-        while hp.len > 0;
-        local popped = heap_pop(hp);
-        local u = popped[1];
-        local lo = g.offsets[u] else #outOfBounds -> 0;
-        local hi = g.offsets[u + 1] else #outOfBounds -> lo;
-        local relaxed = loop {
-            initial ei = lo;
-            initial h_acc = popped[0];
-            initial d_acc = deg;
-            while ei < hi;
-            local v = g.targets[ei] else #outOfBounds -> -1;
-            local valid_v = v >= 0 && v < n;
-            local dv = if valid_v { (d_acc[v] else #outOfBounds -> 1) - 1 } else { -1 };
-            d_acc' = if valid_v { set_int_in_bounds(d_acc, v, dv) } else { d_acc };
-            h_acc' = if valid_v && dv == 0 { heap_push(h_acc, v) } else { h_acc };
-            ei' = ei + 1;
-        };
-        hp' = relaxed.h_acc;
-        deg' = relaxed.d_acc;
-        order' = order.push(u);
-    };
-    if st.order.len == n {
-        #acyclic(order: st.order)
-    } else {
-        local rem = loop {
-            initial u = 0;
-            initial out = [];
-            while u < n;
-            local d = st.deg[u] else #outOfBounds -> 0;
-            out' = if d > 0 { out.push(u) } else { out };
-            u' = u + 1;
-        }.out;
-        #cyclic(remaining: rem)
-    }
-};
+/// Computes the lexicographically smallest topological ordering via binary min-heap Kahn sort.
+topo_sort(g: DiGraph) -> TopoResult {
+  res = topo_sort_raw(g.node_count, g.offsets, g.targets);
+  if res[0] { #acyclic(order: res[1]) } else { #cyclic(remaining: res[1]) }
+}
 
 // --- Strictly Iterative Tarjan Strongly Connected Components (`O(V + E)`) ---
 
-struct SccResult {
-    comp_of: [int],
-    comp_offsets: [int],
-    comp_nodes: [int],
-    comp_count: int,
+/// Packed CSR strongly connected components in reverse topological order.
+struct SccResult { comp_of: [int], comp_offsets: [int], comp_nodes: [int], comp_count: int[0..] }
+
+/// Returns the vertex list of strongly connected component `cid` (`[]` if out of range).
+scc_nodes_of(res: SccResult, cid: int) -> [int] = scc_slice_nodes(
+  res.comp_offsets,
+  res.comp_nodes,
+  res.comp_count,
+  cid,
+);
+
+/// Computes strongly connected components in reverse topological order using an explicit stack.
+tarjan_scc(g: DiGraph) -> SccResult {
+  raw = tarjan_scc_raw(g.node_count, g.offsets, g.targets);
+  SccResult(comp_of: raw[0], comp_offsets: raw[1], comp_nodes: raw[2], comp_count: raw[3])
 }
-
-scc_nodes_of(res: SccResult, cid: int) -> [int] =
-    if cid < 0 || cid >= res.comp_count {
-        []
-    } else {
-        local lo = res.comp_offsets[cid] else #outOfBounds -> 0;
-        local hi = res.comp_offsets[cid + 1] else #outOfBounds -> lo;
-        res.comp_nodes.slice(lo, hi)
-    };
-
-// Computes strongly connected components in reverse topological order using an
-// explicit heap work stack (zero native recursion).
-tarjan_scc(g: DiGraph) -> SccResult = {
-    local n = g.node_count;
-    local st = loop {
-        initial root = 0;
-        initial timer = 0;
-        initial disc = fill_ints(n, -1);
-        initial low = fill_ints(n, 0);
-        initial on_stack = fill_bools(n, false);
-        initial t_stack = [];
-        initial comp_of = fill_ints(n, -1);
-        initial comp_offsets = [0];
-        initial comp_nodes = [];
-        initial comp_count = 0;
-        while root < n;
-        local root_seen = (disc[root] else #outOfBounds -> 0) >= 0;
-        local after = if root_seen {
-            ({
-                timer: timer,
-                disc: disc,
-                low: low,
-                on_stack: on_stack,
-                t_stack: t_stack,
-                comp_of: comp_of,
-                comp_offsets: comp_offsets,
-                comp_nodes: comp_nodes,
-                comp_count: comp_count,
-            })
-        } else {
-            local d0 = set_int_in_bounds(disc, root, timer);
-            local l0 = set_int_in_bounds(low, root, timer);
-            local os0 = set_bool_in_bounds(on_stack, root, true);
-            local r_lo = g.offsets[root] else #outOfBounds -> 0;
-            loop {
-                initial dfs_u = [root];
-                initial dfs_e = [r_lo];
-                initial timer = timer + 1;
-                initial disc = d0;
-                initial low = l0;
-                initial on_stack = os0;
-                initial t_stack = t_stack.push(root);
-                initial comp_of = comp_of;
-                initial comp_offsets = comp_offsets;
-                initial comp_nodes = comp_nodes;
-                initial comp_count = comp_count;
-                while dfs_u.len > 0;
-                local top_i = dfs_u.len - 1;
-                local u = dfs_u[top_i] else #outOfBounds -> 0;
-                local ei = dfs_e[top_i] else #outOfBounds -> 0;
-                local hi = g.offsets[u + 1] else #outOfBounds -> ei;
-                local has_edge = ei < hi;
-                local v = if has_edge { g.targets[ei] else #outOfBounds -> 0 } else { 0 };
-                local v_disc = if has_edge { disc[v] else #outOfBounds -> -1 } else { -1 };
-                local v_unseen = has_edge && v_disc < 0;
-                local v_on = has_edge && !v_unseen && (on_stack[v] else #outOfBounds -> false);
-                local du = disc[u] else #outOfBounds -> 0;
-                local lu = low[u] else #outOfBounds -> 0;
-                local parent = if !has_edge && top_i > 0 {
-                    dfs_u[top_i - 1] else #outOfBounds -> 0
-                } else {
-                    0
-                };
-                local lp = if !has_edge && top_i > 0 {
-                    low[parent] else #outOfBounds -> 0
-                } else {
-                    0
-                };
-
-                local finish_scc = !has_edge && lu == du;
-                local popped = if finish_scc {
-                    loop {
-                        initial ts = t_stack;
-                        initial os = on_stack;
-                        initial cof = comp_of;
-                        initial cn = comp_nodes;
-                        initial done = false;
-                        while !done && ts.len > 0;
-                        local ts_pop = match ts.pop() {
-                            #empty -> (fill_ints(0, 0), u),
-                            p -> p,
-                        };
-                        local w = ts_pop[1];
-                        ts' = ts_pop[0];
-                        os' = set_bool_in_bounds(os, w, false);
-                        cof' = set_int_in_bounds(cof, w, comp_count);
-                        cn' = cn.push(w);
-                        done' = w == u;
-                    }
-                } else {
-                    ({ ts: t_stack, os: on_stack, cof: comp_of, cn: comp_nodes, done: true })
-                };
-
-                local next_dfs_u = if v_unseen {
-                    dfs_u.push(v)
-                } else if has_edge {
-                    dfs_u
-                } else {
-                    match dfs_u.pop() {
-                        #empty -> fill_ints(0, 0),
-                        p -> p[0],
-                    }
-                };
-                local next_dfs_e = if v_unseen {
-                    local e1 = set_int_in_bounds(dfs_e, top_i, ei + 1);
-                    e1.push(g.offsets[v] else #outOfBounds -> 0)
-                } else if has_edge {
-                    set_int_in_bounds(dfs_e, top_i, ei + 1)
-                } else {
-                    match dfs_e.pop() {
-                        #empty -> fill_ints(0, 0),
-                        p -> p[0],
-                    }
-                };
-                local next_low = if v_unseen {
-                    set_int_in_bounds(low, v, timer)
-                } else if v_on {
-                    set_int_in_bounds(low, u, min(lu, v_disc))
-                } else if !has_edge && top_i > 0 {
-                    set_int_in_bounds(low, parent, min(lp, lu))
-                } else {
-                    low
-                };
-
-                local popped_os = popped.os;
-                local popped_ts = popped.ts;
-                local popped_cof = popped.cof;
-                local popped_cn = popped.cn;
-                local next_cn_len = popped_cn.len;
-
-                dfs_u' = next_dfs_u;
-                dfs_e' = next_dfs_e;
-                timer' = if v_unseen { timer + 1 } else { timer };
-                disc' = if v_unseen { set_int_in_bounds(disc, v, timer) } else { disc };
-                low' = next_low;
-                on_stack' = if v_unseen {
-                    set_bool_in_bounds(popped_os, v, true)
-                } else {
-                    popped_os
-                };
-                t_stack' = if v_unseen { popped_ts.push(v) } else { popped_ts };
-                comp_of' = popped_cof;
-                comp_nodes' = popped_cn;
-                comp_offsets' = if finish_scc { comp_offsets.push(next_cn_len) } else { comp_offsets };
-                comp_count' = if finish_scc { comp_count + 1 } else { comp_count };
-            }
-        };
-        timer' = after.timer;
-        disc' = after.disc;
-        low' = after.low;
-        on_stack' = after.on_stack;
-        t_stack' = after.t_stack;
-        comp_of' = after.comp_of;
-        comp_offsets' = after.comp_offsets;
-        comp_nodes' = after.comp_nodes;
-        comp_count' = after.comp_count;
-        root' = root + 1;
-    };
-    SccResult(
-        comp_of: st.comp_of,
-        comp_offsets: st.comp_offsets,
-        comp_nodes: st.comp_nodes,
-        comp_count: st.comp_count,
-    )
-};
 
 // --- Iterative Bourdoncle Weak Topological Ordering (WTO) ---
 
+/// Flat token stream representing a hierarchical Bourdoncle Weak Topological Ordering.
 type WtoElem = #vertex(id: int) | #openComp(head: int) | #closeComp(head: int);
 
-local has_self_loop(g: DiGraph, u: int) -> bool = {
-    local lo = g.offsets[u] else #outOfBounds -> 0;
-    local hi = g.offsets[u + 1] else #outOfBounds -> lo;
-    loop {
-        initial ei = lo;
-        initial found = false;
-        while ei < hi && !found;
-        local v = g.targets[ei] else #outOfBounds -> -1;
-        found' = v == u;
-        ei' = ei + 1;
-    }.found
-};
-
-// Builds a dense induced subgraph over `subset` with edges targeting `exclude` dropped,
-// reusing and resetting a caller-supplied `g_to_l` scratch table in `O(|subset| + deg(subset))`.
-local induced_subgraph_scratch(
-    g: DiGraph,
-    subset: [int],
-    exclude: int,
-    g_to_l_in: [int],
-) -> (DiGraph, [int]) = {
-    local k = subset.len;
-    local n = g.node_count;
-    local g_to_l = loop {
-        initial i = 0;
-        initial tbl = g_to_l_in;
-        while i < k;
-        local u = subset[i] else #outOfBounds -> -1;
-        tbl' = if u >= 0 && u < n { set_int_in_bounds(tbl, u, i) } else { tbl };
-        i' = i + 1;
-    }.tbl;
-    local edges = loop {
-        initial i = 0;
-        initial srcs = [];
-        initial dsts = [];
-        while i < k;
-        local u = subset[i] else #outOfBounds -> -1;
-        local lo = g.offsets[u] else #outOfBounds -> 0;
-        local hi = g.offsets[u + 1] else #outOfBounds -> lo;
-        local inner = loop {
-            initial ei = lo;
-            initial ss = srcs;
-            initial ds = dsts;
-            while ei < hi;
-            local v = g.targets[ei] else #outOfBounds -> -1;
-            local lv = if v >= 0 && v < n && v != exclude {
-                g_to_l[v] else #outOfBounds -> -1
-            } else {
-                -1
-            };
-            ss' = if lv >= 0 { ss.push(i) } else { ss };
-            ds' = if lv >= 0 { ds.push(lv) } else { ds };
-            ei' = ei + 1;
-        };
-        srcs' = inner.ss;
-        dsts' = inner.ds;
-        i' = i + 1;
-    };
-    local cleared = loop {
-        initial i = 0;
-        initial tbl = g_to_l;
-        while i < k;
-        local u = subset[i] else #outOfBounds -> -1;
-        tbl' = if u >= 0 && u < n { set_int_in_bounds(tbl, u, -1) } else { tbl };
-        i' = i + 1;
-    }.tbl;
-    (digraph_from_edges(k, edges.srcs, edges.dsts), cleared)
-};
-
-// Computes reachability DFS preorder from `entry` (used by WTO and dominators).
-local dfs_preorder_and_postorder(g: DiGraph, entry: int) -> ([int], [int]) =
-    if entry < 0 || entry >= g.node_count {
-        ([], [])
-    } else {
-        local n = g.node_count;
-        local seen0 = fill_bools(n, false).set(entry, true) else #outOfBounds -> fill_bools(n, false);
-        local st = loop {
-            initial dfs_u = [entry];
-            initial dfs_e = [g.offsets[entry] else #outOfBounds -> 0];
-            initial seen = seen0;
-            initial pre = [entry];
-            initial post = [];
-            while dfs_u.len > 0;
-            local top_i = dfs_u.len - 1;
-            local u = dfs_u[top_i] else #outOfBounds -> 0;
-            local ei = dfs_e[top_i] else #outOfBounds -> 0;
-            local hi = g.offsets[u + 1] else #outOfBounds -> ei;
-            local has_edge = ei < hi;
-            local v = if has_edge { g.targets[ei] else #outOfBounds -> 0 } else { 0 };
-            local v_unseen = has_edge && !(seen[v] else #outOfBounds -> true);
-            dfs_u' = if v_unseen {
-                dfs_u.push(v)
-            } else if has_edge {
-                dfs_u
-            } else {
-                match dfs_u.pop() {
-                    #empty -> dfs_u,
-                    p -> p[0],
-                }
-            };
-            dfs_e' = if v_unseen {
-                local e1 = dfs_e.set(top_i, ei + 1) else #outOfBounds -> dfs_e;
-                e1.push(g.offsets[v] else #outOfBounds -> 0)
-            } else if has_edge {
-                dfs_e.set(top_i, ei + 1) else #outOfBounds -> dfs_e
-            } else {
-                match dfs_e.pop() {
-                    #empty -> dfs_e,
-                    p -> p[0],
-                }
-            };
-            seen' = if v_unseen { seen.set(v, true) else #outOfBounds -> seen } else { seen };
-            pre' = if v_unseen { pre.push(v) } else { pre };
-            post' = if !has_edge { post.push(u) } else { post };
-        };
-        (st.pre, st.post)
-    };
-
+/// Worklist token representing deferred Bourdoncle WTO expansion and close steps.
 type WtoWorkItem = #expand(nodes: [int]) | #emitClose(head: int);
 
-local pop_wto_work(xs: [WtoWorkItem]) -> [WtoWorkItem] =
-    match xs.pop() {
-        #empty -> xs,
-        (rest, _) -> rest,
-    };
-
-// Iterative Bourdoncle Weak Topological Ordering over nodes reachable from `entry`.
-bourdoncle_wto(g: DiGraph, entry: int) -> [WtoElem] = {
-    local order = dfs_preorder_and_postorder(g, entry);
-    local reach = order[0];
-    if reach.len == 0 {
-        []
-    } else {
-        local pre_rank = loop {
-            initial i = 0;
-            initial rk = fill_ints(g.node_count, g.node_count);
-            while i < reach.len;
-            local u = reach[i] else #outOfBounds -> 0;
-            rk' = rk.set(u, i) else #outOfBounds -> rk;
-            i' = i + 1;
-        }.rk;
-        loop {
-            initial work = [#expand(nodes: reach)];
-            initial out = [];
-            initial scratch = fill_ints(g.node_count, -1);
-            while work.len > 0;
-            local top_i = work.len - 1;
-            local item = work[top_i] else #outOfBounds -> #emitClose(head: -1);
-            local rest = pop_wto_work(work);
-            local stepped = match item {
-                #emitClose(h) -> ({ w: rest, o: out.push(#closeComp(head: h)), sc: scratch }),
-                #expand(nodes) -> if nodes.len == 0 {
-                    ({ w: rest, o: out, sc: scratch })
-                } else if nodes.len == 1 {
-                    // Short-circuit singletons in O(1) without building an induced subgraph.
-                    local h0 = nodes[0] else #outOfBounds -> 0;
-                    if has_self_loop(g, h0) {
-                        ({
-                            w: rest.push(#emitClose(head: h0)),
-                            o: out.push(#openComp(head: h0)),
-                            sc: scratch,
-                        })
-                    } else {
-                        ({ w: rest, o: out.push(#vertex(id: h0)), sc: scratch })
-                    }
-                } else {
-                    local sub = induced_subgraph_scratch(g, nodes, -1, scratch);
-                    local scc = tarjan_scc(sub[0]);
-                    local next_sc = sub[1];
-                    if scc.comp_count == 1 {
-                        // Decomposing a single nontrivial SCC: emit `#openComp(head)` now.
-                        local best0 = nodes[0] else #outOfBounds -> 0;
-                        local best_r0 = pre_rank[best0] else #outOfBounds -> g.node_count;
-                        local head = loop {
-                            initial j = 1;
-                            initial best = best0;
-                            initial best_r = best_r0;
-                            while j < nodes.len;
-                            local cand = nodes[j] else #outOfBounds -> 0;
-                            local cr = pre_rank[cand] else #outOfBounds -> g.node_count;
-                            best' = if cr < best_r { cand } else { best };
-                            best_r' = if cr < best_r { cr } else { best_r };
-                            j' = j + 1;
-                        }.best;
-                        local body = loop {
-                            initial j = 0;
-                            initial bs = [];
-                            while j < nodes.len;
-                            local x = nodes[j] else #outOfBounds -> 0;
-                            bs' = if x != head { bs.push(x) } else { bs };
-                            j' = j + 1;
-                        }.bs;
-                        local w1 = rest.push(#emitClose(head: head));
-                        local w2 = if body.len > 0 { w1.push(#expand(nodes: body)) } else { w1 };
-                        ({ w: w2, o: out.push(#openComp(head: head)), sc: next_sc })
-                    } else {
-                        // Multiple SCCs: push each SCC in reverse topo order onto LIFO stack.
-                        local w_multi = loop {
-                            initial cid = 0;
-                            initial wa = rest;
-                            while cid < scc.comp_count;
-                            local cl = scc_nodes_of(scc, cid);
-                            local cg = loop {
-                                initial j = 0;
-                                initial gs = [];
-                                while j < cl.len;
-                                local li = cl[j] else #outOfBounds -> 0;
-                                gs' = gs.push(nodes[li] else #outOfBounds -> 0);
-                                j' = j + 1;
-                            }.gs;
-                            wa' = wa.push(#expand(nodes: cg));
-                            cid' = cid + 1;
-                        }.wa;
-                        ({ w: w_multi, o: out, sc: next_sc })
-                    }
-                },
-            };
-            work' = stepped.w;
-            out' = stepped.o;
-            scratch' = stepped.sc;
-        }.out
-    }
-};
-
-// --- Iterative Immediate Dominators & Dominance Frontiers ---
-
-/// Immediate dominators (`idom[u] = -1` if unreachable) and CSR dominance frontiers from `entry`.
-struct DomResult {
-    entry: int,
-    idom: [int],
-    rpo_order: [int],
-    df_offsets: [int],
-    df_nodes: [int],
+/// Computes the iterative Bourdoncle WTO over all vertices reachable from `entry`.
+bourdoncle_wto(g: DiGraph, entry: int) -> [WtoElem] {
+  raw = bourdoncle_wto_raw(g.node_count, g.offsets, g.targets, entry);
+  kinds = raw[0];
+  ids = raw[1];
+  // Materialize packed `(kind, id)` pairs into typed `WtoElem` atoms.
+  loop {
+    initial i = 0;
+    initial .out: [WtoElem] = [];
+    while i < kinds.len;
+    k = min(max(kinds[i] else #outOfBounds -> 0, 0), 2);
+    id = ids[i] else #outOfBounds -> 0;
+    elem = match k { 0 -> #vertex(id:), 1 -> #openComp(head: id), 2 -> #closeComp(head: id) };
+    out' = out.push(elem);
+    i' = i + 1;
+  }.out
 }
 
-local dom_intersect(idom: [int], rpo_num: [int], b1: int, b2: int) -> int = loop {
-    initial f1 = b1;
-    initial f2 = b2;
-    initial stuck = false;
-    while f1 != f2 && f1 >= 0 && f2 >= 0 && !stuck;
-    local r1 = rpo_num[f1] else #outOfBounds -> -1;
-    local r2 = rpo_num[f2] else #outOfBounds -> -1;
-    local p1 = idom[f1] else #outOfBounds -> -1;
-    local p2 = idom[f2] else #outOfBounds -> -1;
-    local step1 = r1 > r2 && p1 != f1;
-    local step2 = r2 > r1 && p2 != f2;
-    stuck' = !step1 && !step2;
-    f1' = if step1 { p1 } else { f1 };
-    f2' = if step2 { p2 } else { f2 };
-}.f1;
+// --- Iterative Immediate Dominators and Dominance Frontiers ---
 
-compute_dominators(g: DiGraph, entry: int) -> DomResult = {
-    local n = g.node_count;
-    local dfs = dfs_preorder_and_postorder(g, entry);
-    local post = dfs[1];
-    local rpo = loop {
-        initial i = post.len - 1;
-        initial out = [];
-        while i >= 0;
-        out' = out.push(post[i] else #outOfBounds -> 0);
-        i' = i - 1;
-    }.out;
-    local rpo_num = loop {
-        initial i = 0;
-        initial tbl = fill_ints(n, -1);
-        while i < rpo.len;
-        local u = rpo[i] else #outOfBounds -> 0;
-        tbl' = tbl.set(u, i) else #outOfBounds -> tbl;
-        i' = i + 1;
-    }.tbl;
-    local preds = digraph_reverse(g);
-    local idom0 = if entry >= 0 && entry < n {
-        fill_ints(n, -1).set(entry, entry) else #outOfBounds -> fill_ints(n, -1)
-    } else {
-        fill_ints(n, -1)
-    };
-    local idom = loop {
-        initial cur = idom0;
-        initial changed = true;
-        while changed;
-        local pass = loop {
-            initial idx = 1;
-            initial idm = cur;
-            initial chg = false;
-            while idx < rpo.len;
-            local b = rpo[idx] else #outOfBounds -> 0;
-            local lo = preds.offsets[b] else #outOfBounds -> 0;
-            local hi = preds.offsets[b + 1] else #outOfBounds -> lo;
-            local new_idom = loop {
-                initial ei = lo;
-                initial acc = -1;
-                while ei < hi;
-                local p = preds.targets[ei] else #outOfBounds -> -1;
-                local p_ready = p >= 0 && (idm[p] else #outOfBounds -> -1) >= 0;
-                acc' = if !p_ready {
-                    acc
-                } else if acc < 0 {
-                    p
-                } else {
-                    dom_intersect(idm, rpo_num, p, acc)
-                };
-                ei' = ei + 1;
-            }.acc;
-            local old_idom = idm[b] else #outOfBounds -> -1;
-            local upd = new_idom >= 0 && new_idom != old_idom;
-            idm' = if upd { idm.set(b, new_idom) else #outOfBounds -> idm } else { idm };
-            chg' = chg || upd;
-            idx' = idx + 1;
-        };
-        cur' = pass.idm;
-        changed' = pass.chg;
-    }.cur;
+/// Immediate dominators (`idom[u] = -1` if unreachable) and CSR dominance frontiers from `entry`.
+struct DomResult { entry: int, idom: [int], rpo_order: [int], df_offsets: [int], df_nodes: [int] }
 
-    // Collect deduplicated dominance frontier pairs `(runner, b)` and pack into CSR.
-    local df_edges = loop {
-        initial idx = 0;
-        initial srcs = [];
-        initial dsts = [];
-        initial last_df = fill_ints(n, -1);
-        while idx < rpo.len;
-        local b = rpo[idx] else #outOfBounds -> 0;
-        local lo = preds.offsets[b] else #outOfBounds -> 0;
-        local hi = preds.offsets[b + 1] else #outOfBounds -> lo;
-        local reach_preds = loop {
-            initial ei = lo;
-            initial cnt = 0;
-            while ei < hi;
-            local p = preds.targets[ei] else #outOfBounds -> -1;
-            cnt' = if p >= 0 && (rpo_num[p] else #outOfBounds -> -1) >= 0 { cnt + 1 } else { cnt };
-            ei' = ei + 1;
-        }.cnt;
-        // Entry has an implicit virtual START predecessor, so any reachable back-edge
-        // into `entry` (`reach_preds >= 1`) places `entry` in `DF(entry)` (Cytron et al.).
-        local is_join = if b == entry { reach_preds >= 1 } else { reach_preds >= 2 };
-        local next_pairs = if !is_join {
-            ({ ss: srcs, ds: dsts, ld: last_df })
-        } else {
-            local stop = if b == entry { -1 } else { idom[b] else #outOfBounds -> -1 };
-            loop {
-                initial ei = lo;
-                initial ss = srcs;
-                initial ds = dsts;
-                initial ld = last_df;
-                while ei < hi;
-                local p = preds.targets[ei] else #outOfBounds -> -1;
-                local walked = if p >= 0 && (rpo_num[p] else #outOfBounds -> -1) >= 0 {
-                    loop {
-                        initial runner = p;
-                        initial s_in = ss;
-                        initial d_in = ds;
-                        initial ld_in = ld;
-                        while runner >= 0 && runner != stop && (ld_in[runner] else #outOfBounds -> -1) != b;
-                        s_in' = s_in.push(runner);
-                        d_in' = d_in.push(b);
-                        ld_in' = set_int_in_bounds(ld_in, runner, b);
-                        local nxt = idom[runner] else #outOfBounds -> stop;
-                        runner' = if nxt == runner { stop } else { nxt };
-                    }
-                } else {
-                    ({ runner: stop, s_in: ss, d_in: ds, ld_in: ld })
-                };
-                ss' = walked.s_in;
-                ds' = walked.d_in;
-                ld' = walked.ld_in;
-                ei' = ei + 1;
-            }
-        };
-        srcs' = next_pairs.ss;
-        dsts' = next_pairs.ds;
-        last_df' = next_pairs.ld;
-        idx' = idx + 1;
-    };
-    local df_csr = digraph_from_edges(n, df_edges.srcs, df_edges.dsts);
-    DomResult(
-        entry: entry,
-        idom: idom,
-        rpo_order: rpo,
-        df_offsets: df_csr.offsets,
-        df_nodes: df_csr.targets,
-    )
+/// Computes immediate dominators and deduplicated CSR dominance frontiers rooted at `entry`.
+compute_dominators(g: DiGraph, entry: int) -> DomResult {
+  raw = compute_dominators_raw(g.node_count, g.offsets, g.targets, entry);
+  DomResult(entry:, idom: raw[0], rpo_order: raw[1], df_offsets: raw[2], df_nodes: raw[3])
+}
+
+/// Returns `true` iff vertex `a` dominates vertex `b` in `dom`.
+dominates(dom: DomResult, a: int, b: int) -> bool = dominates_raw(dom.idom, a, b);
+
+/// Returns the deduplicated dominance frontier vertices `DF(v)` (`[]` if `v` is out of range).
+dom_frontier(dom: DomResult, v: int) -> [int] = if v < 0 || v + 1 >= dom.df_offsets.len { [] } else {
+  lo = dom.df_offsets[v] else #outOfBounds -> 0;
+  hi = dom.df_offsets[v + 1] else #outOfBounds -> lo;
+  dom.df_nodes.slice(lo, hi)
 };
-
-// Returns `true` iff `a` dominates `b` in `dom`.
-dominates(dom: DomResult, a: int, b: int) -> bool =
-    if a < 0 || b < 0 || a >= dom.idom.len || b >= dom.idom.len {
-        false
-    } else if (dom.idom[b] else #outOfBounds -> -1) < 0 {
-        false
-    } else {
-        loop {
-            initial cur = b;
-            initial found = b == a;
-            initial done = b == a;
-            while !done;
-            local p = dom.idom[cur] else #outOfBounds -> -1;
-            found' = p == a;
-            done' = p == a || p < 0 || p == cur;
-            cur' = p;
-        }.found
-    };
-
-dom_frontier(dom: DomResult, v: int) -> [int] =
-    if v < 0 || v + 1 >= dom.df_offsets.len {
-        []
-    } else {
-        local lo = dom.df_offsets[v] else #outOfBounds -> 0;
-        local hi = dom.df_offsets[v + 1] else #outOfBounds -> lo;
-        dom.df_nodes.slice(lo, hi)
-    };
 
 // --- Canonical Shortest Directed Cycle Extraction (`O(V + E)` BFS) ---
 
-/// Returns `[]` if acyclic, else the shortest directed cycle starting at the smallest cyclic vertex.
-shortest_cycle(g: DiGraph) -> [int] = {
-    local scc = tarjan_scc(g);
-    local n = g.node_count;
-    // Find smallest node belonging to a nontrivial SCC (or self-loop).
-    local start = loop {
-        initial u = 0;
-        initial best = -1;
-        while u < n && best < 0;
-        local cid = scc.comp_of[u] else #outOfBounds -> -1;
-        local cnodes = scc_nodes_of(scc, cid);
-        local in_cycle = cnodes.len > 1 || has_self_loop(g, u);
-        best' = if in_cycle { u } else { -1 };
-        u' = u + 1;
-    }.best;
-    if start < 0 {
-        []
-    } else if has_self_loop(g, start) {
-        [start]
-    } else {
-        local bfs = loop {
-            initial q = [start];
-            initial head = 0;
-            initial parent = fill_ints(n, -1);
-            initial seen = fill_bools(n, false).set(start, true) else #outOfBounds -> fill_bools(n, false);
-            initial closing = -1;
-            while head < q.len && closing < 0;
-            local u = q[head] else #outOfBounds -> start;
-            local lo = g.offsets[u] else #outOfBounds -> 0;
-            local hi = g.offsets[u + 1] else #outOfBounds -> lo;
-            local step = loop {
-                initial ei = lo;
-                initial qq = q;
-                initial par = parent;
-                initial sn = seen;
-                initial cl = -1;
-                while ei < hi && cl < 0;
-                local v = g.targets[ei] else #outOfBounds -> -1;
-                local hit = v == start;
-                local unseen = !hit && v >= 0 && !(sn[v] else #outOfBounds -> true);
-                cl' = if hit { u } else { -1 };
-                sn' = if unseen { sn.set(v, true) else #outOfBounds -> sn } else { sn };
-                par' = if unseen { par.set(v, u) else #outOfBounds -> par } else { par };
-                qq' = if unseen { qq.push(v) } else { qq };
-                ei' = ei + 1;
-            };
-            q' = step.qq;
-            parent' = step.par;
-            seen' = step.sn;
-            closing' = step.cl;
-            head' = head + 1;
-        };
-        if bfs.closing < 0 {
-            []
-        } else {
-            local rev = loop {
-                initial cur = bfs.closing;
-                initial path = [];
-                while cur >= 0 && cur != start;
-                path' = path.push(cur);
-                cur' = bfs.parent[cur] else #outOfBounds -> -1;
-            }.path.push(start);
-            loop {
-                initial i = rev.len - 1;
-                initial out = [];
-                while i >= 0;
-                out' = out.push(rev[i] else #outOfBounds -> start);
-                i' = i - 1;
-            }.out
-        }
-    }
-}
-test {
-    digraph_from_edges(4, [0, 1, 2, 2], [1, 2, 1, 3]) -> [1, 2],
-    digraph_from_edges(3, [0, 1], [1, 2]) -> [],
+/// Returns `[]` if `g` is acyclic, else the shortest directed cycle starting at the smallest
+/// cyclic vertex.
+shortest_cycle(g: DiGraph) -> [int] = shortest_cycle_raw(g.node_count, g.offsets, g.targets) test {
+  digraph_from_edges(4, [0, 1, 2, 2], [1, 2, 1, 3]) -> [1, 2],
+  digraph_from_edges(3, [0, 1], [1, 2]) -> [],
 }

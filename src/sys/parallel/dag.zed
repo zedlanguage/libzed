@@ -1,0 +1,102 @@
+// Deterministic Kahn level-synchronized DAG wave scheduling (`src.sys.parallel.dag`,
+// `PortCaps = []`).
+//
+// Imported by the public `src.sys.parallel` facade. Computes per-node in-degrees and
+// peels zero-in-degree frontiers level-by-level in `O(V + E)` time, using
+// `else #outOfBounds -> []` on `.set(...)` so Perceus preserves unique `RC = 1`
+// in-place buffer updates.
+
+import src.algo.graph.{DiGraph, digraph_node_count, digraph_out_neighbors};
+
+import src.core.ds.{fill_ints};
+
+/// Bounds-checked in-place integer array update preserving Perceus `RC = 1` reuse
+/// via `else #outOfBounds -> []`.
+local par_set_int(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Computes the incoming edge count (`indeg[0..<n]`) for every node in `g` (`O(V + E)`).
+local compute_indegrees(g: DiGraph, n: int) -> [int] = loop {
+  initial u = 0;
+  initial .deg = fill_ints(n, 0);
+  while u < n;
+  nbrs = digraph_out_neighbors(g, u);
+  // Increment in-degree for every valid outgoing target `v in 0..<n`.
+  deg' = loop {
+    initial i = 0;
+    initial .d = deg;
+    while i < nbrs.len;
+    v = nbrs[i] else #outOfBounds -> n;
+    if v >= 0 && v < n {
+      cur = d[v] else #outOfBounds -> 0;
+      d' = par_set_int(d, v, cur + 1);
+    };
+    i' = i + 1;
+  }.d;
+  u' = u + 1;
+}.deg;
+
+/// Collects all root nodes whose initial in-degree is `0` in ascending node-ID order.
+local collect_zero_indegree(indeg: [int], n: int) -> [int] = loop {
+  initial u = 0;
+  initial .fr: [int] = [];
+  while u < n;
+  fr' = if (indeg[u] else #outOfBounds -> 1) == 0 { fr.push(u) } else { fr };
+  u' = u + 1;
+}.fr;
+
+/// Peels one ready `frontier` wave by decrementing every successor's remaining in-degree
+/// and collecting newly unblocked nodes into `(next_deg, next_frontier)`.
+local peel_dag_frontier(g: DiGraph, n: int, frontier: [int], deg: [int]) -> ([int], [int]) {
+  pass = loop {
+    initial i = 0;
+    initial .d = deg;
+    initial .nxt: [int] = [];
+    while i < frontier.len;
+    u = frontier[i] else #outOfBounds -> n;
+    nbrs = digraph_out_neighbors(g, u);
+    rel = loop {
+      initial j = 0;
+      initial .d_in = d;
+      initial .n_in = nxt;
+      while j < nbrs.len;
+      v = nbrs[j] else #outOfBounds -> n;
+      if v >= 0 && v < n {
+        dv = (d_in[v] else #outOfBounds -> 1) - 1;
+        d_in' = par_set_int(d_in, v, dv);
+        if dv == 0 {
+          // Node `v` now has all predecessors scheduled in earlier waves.
+          n_in' = n_in.push(v);
+        };
+      };
+      j' = j + 1;
+    };
+    d' = rel.d_in;
+    nxt' = rel.n_in;
+    i' = i + 1;
+  };
+  (pass.d, pass.nxt)
+}
+
+/// Groups an acyclic `DiGraph` into level-synchronized waves where wave `k` depends
+/// solely on waves `< k`, returning `(waves, scheduled_count)` or `#cyclic`.
+schedule_dag_waves_core(g: DiGraph) -> ([[int]], int) | #cyclic {
+  n = digraph_node_count(g);
+  indeg0 = compute_indegrees(g, n);
+  init_frontier = collect_zero_indegree(indeg0, n);
+  st = loop {
+    initial frontier = init_frontier;
+    initial deg = indeg0;
+    initial .waves: [[int]] = [];
+    initial .total = 0;
+    while frontier.len > 0;
+    step = peel_dag_frontier(g, n, frontier, deg);
+    waves' = waves.push(frontier);
+    total' = total + frontier.len;
+    deg' = step[0];
+    frontier' = step[1];
+  };
+  // Any unscheduled nodes prove the presence of at least one directed cycle.
+  if st.total != n { #cyclic } else { (st.waves, st.total) }
+}

@@ -1,0 +1,209 @@
+// Pure-Zed RFC 1951 DEFLATE block inflater (`libzed::codec::deflate::inflate`, `PortCaps = []`).
+//
+// Decodes all three RFC 1951 block types (type 0 stored, type 1 fixed Huffman, type 2 dynamic
+// Huffman) with LZ77 sliding-window back-reference expansion and strict `max_out` bounds checks.
+// Returns raw `(bytes, next_pos)` tuples so `src.codec.deflate` stays cycle-free.
+
+import src.codec.crc.{codec_append_slice, codec_empty, codec_get_u8};
+
+import src.codec.deflate_huff.{
+  DefBitR,
+  DefHuff,
+  def_br_align,
+  def_br_bits,
+  def_br_byte_pos,
+  def_br_new,
+  def_decode_sym,
+  def_dist_base,
+  def_dist_extra,
+  def_fixed_dist_huff,
+  def_fixed_lit_huff,
+  def_len_base,
+  def_len_extra,
+  def_read_dynamic_huffs,
+};
+
+/// Copies `mlen` bytes from `dist` bytes behind the current tail of `out_init`.
+///
+/// Copies one byte at a time so overlapping back-references (`dist < mlen`) repeat the pattern
+/// exactly as specified by RFC 1951 §3.2.3.
+local def_copy_backref(out_init: [int], dist: int, mlen: int) -> [int] = loop {
+  initial k = 0;
+  initial .acc = out_init;
+  while k < mlen;
+  // Reading `acc.len - dist` on each iteration handles self-overlapping runs cleanly.
+  acc' = acc.push(codec_get_u8(acc, acc.len - dist));
+  k' = k + 1;
+}.acc;
+
+/// Decodes one LZ77 length/distance pair (`sym` in `257..=285`) and appends the matched bytes.
+///
+/// Enforces valid distance symbol (`0..=29`), in-window distance (`1..=out.len`), and output
+/// budget `out.len + mlen <= max_out`, failing closed with `#badDeflate` or `#limitExceeded`.
+local def_inflate_match(br: DefBitR, out: [int], sym: int, dh: DefHuff, max_out: int) -> (DefBitR, [int])
+  | #badDeflate
+  | #limitExceeded {
+  lk = sym - 257;
+  // Read any extra length bits and add the base length from RFC 1951 §3.2.5.
+  match def_br_bits(br, def_len_extra(lk)) {
+    #badDeflate -> #badDeflate,
+    lp -> {
+      mlen = def_len_base(lk) + lp[1];
+      // Decode the distance symbol (`0..=29`; codes `30..=31` are reserved/invalid).
+      match def_decode_sym(lp[0], dh) {
+        #badDeflate -> #badDeflate,
+        dp -> if dp[1] > 29 { #badDeflate } else {
+          // Read extra distance bits to form the final backward distance `1..=32768`.
+          match def_br_bits(dp[0], def_dist_extra(dp[1])) {
+            #badDeflate -> #badDeflate,
+            dep -> {
+              dist = def_dist_base(dp[1]) + dep[1];
+              if dist <= 0 || dist > out.len {
+                // Back-reference points before the start of the decoded stream.
+                #badDeflate
+              } else if out.len + mlen > max_out {
+                // Match would exceed the caller's fail-closed output budget.
+                #limitExceeded
+              } else { (dep[0], def_copy_backref(out, dist, mlen)) }
+            },
+          }
+        },
+      }
+    },
+  }
+}
+
+/// Decodes one fixed or dynamic Huffman block until end-of-block symbol `256`.
+///
+/// Symbols `0..=255` emit literal bytes, `256` ends the block, `257..=285` invoke LZ77 match
+/// expansion via `def_inflate_match`, and `>= 286` are rejected as `#badDeflate`.
+local def_inflate_huff_block(br: DefBitR, out_init: [int], lh: DefHuff, dh: DefHuff, max_out: int) -> (
+  DefBitR,
+  [int],
+)
+  | #badDeflate
+  | #limitExceeded {
+  // Error codes inside loop state: `0 = ok`, `1 = #badDeflate`, `2 = #limitExceeded`.
+  st = loop {
+    initial .cur = br;
+    initial .out = out_init;
+    initial done = false;
+    initial .err = 0;
+    while !done && err == 0;
+    match def_decode_sym(cur, lh) {
+      #badDeflate -> {
+        err' = 1;
+      },
+      sp -> {
+        sym = sp[1];
+        if sym < 256 {
+          // Literal byte `0..=255`: check output cap before pushing.
+          if out.len >= max_out {
+            err' = 2;
+            cur' = sp[0];
+          } else {
+            cur' = sp[0];
+            out' = out.push(sym);
+          }
+        } else if sym == 256 {
+          // RFC 1951 end-of-block sentinel terminates this block cleanly.
+          cur' = sp[0];
+          done' = true;
+        } else if sym > 285 {
+          // Codes 286 and 287 are never valid inside a DEFLATE bitstream.
+          err' = 1;
+          cur' = sp[0];
+        } else {
+          // Length symbol `257..=285`: decode distance and copy from sliding window.
+          match def_inflate_match(sp[0], out, sym, dh, max_out) {
+            #badDeflate -> {
+              err' = 1;
+            },
+            #limitExceeded -> {
+              err' = 2;
+            },
+            res -> {
+              cur' = res[0];
+              out' = res[1];
+            },
+          }
+        }
+      },
+    }
+  };
+  match st.err { 1 -> #badDeflate, 2 -> #limitExceeded, _ -> (st.cur, st.out) }
+}
+
+/// Decodes an RFC 1951 type-0 uncompressed stored block after byte-aligning the bit reader.
+///
+/// Validates the 4-byte `LEN`/`NLEN` one's-complement header (`bitXor(blen, nlen) == 0xFFFF`),
+/// remaining input bounds, and `out_init.len + blen <= max_out` before copying `blen` raw bytes.
+local def_inflate_stored(br: DefBitR, out_init: [int], max_out: int) -> (DefBitR, [int])
+  | #badDeflate
+  | #limitExceeded {
+  // Discard remaining bits in the current byte so `LEN`/`NLEN` start on a byte boundary.
+  aligned = def_br_align(br);
+  p = def_br_byte_pos(aligned);
+  if p + 4 > aligned.data.len { #badDeflate } else {
+    // Parse 16-bit little-endian `LEN` and its bitwise complement `NLEN`.
+    blen = bitOr(codec_get_u8(aligned.data, p), shl(codec_get_u8(aligned.data, p + 1), 8));
+    nlen = bitOr(codec_get_u8(aligned.data, p + 2), shl(codec_get_u8(aligned.data, p + 3), 8));
+    if bitXor(blen, nlen) != 65535 || p + 4 + blen > aligned.data.len { #badDeflate } else if out_init.len
+      + blen
+      > max_out { #limitExceeded } else {
+      next_out = codec_append_slice(out_init, aligned.data, p + 4, blen);
+      (def_br_new(aligned.data, p + 4 + blen), next_out)
+    }
+  }
+}
+
+/// Inflates an RFC 1951 DEFLATE stream starting at byte `start_pos` up to `max_out` bytes.
+///
+/// Loops through blocks until `BFINAL == 1`, dispatching type 0 (stored), type 1 (fixed Huffman),
+/// and type 2 (dynamic Huffman) while rejecting reserved type 3 as `#badDeflate`. Returns
+/// `(output_bytes, aligned_next_byte_pos)` on success.
+def_inflate_raw(data: [int], start_pos: int, max_out: int) -> ([int], int) | #badDeflate | #limitExceeded {
+  // Prebuild fixed RFC 1951 tables once per stream so type-1 blocks incur zero rebuild overhead.
+  fix_l = def_fixed_lit_huff();
+  fix_d = def_fixed_dist_huff();
+  st = loop {
+    initial .cur = def_br_new(data, start_pos);
+    initial .out = codec_empty();
+    initial fin = false;
+    initial .err = 0;
+    while !fin && err == 0;
+    // Every DEFLATE block begins with a 3-bit header: bit 0 is `BFINAL`, bits 1..2 are `BTYPE`.
+    match def_br_bits(cur, 3) {
+      #badDeflate -> {
+        err' = 1;
+      },
+      hdr -> {
+        bfinal = bitAnd(hdr[1], 1) != 0;
+        btype = shr(hdr[1], 1);
+        blk = match btype {
+          0 -> def_inflate_stored(hdr[0], out, max_out),
+          1 -> def_inflate_huff_block(hdr[0], out, fix_l, fix_d, max_out),
+          2 -> match def_read_dynamic_huffs(hdr[0]) {
+            #badDeflate -> #badDeflate,
+            dh -> def_inflate_huff_block(dh[0], out, dh[1], dh[2], max_out),
+          },
+          _ -> #badDeflate,
+        };
+        match blk {
+          #badDeflate -> {
+            err' = 1;
+          },
+          #limitExceeded -> {
+            err' = 2;
+          },
+          res -> {
+            cur' = res[0];
+            out' = res[1];
+            fin' = bfinal;
+          },
+        }
+      },
+    }
+  };
+  match st.err { 1 -> #badDeflate, 2 -> #limitExceeded, _ -> (st.out, def_br_byte_pos(def_br_align(st.cur))) }
+}

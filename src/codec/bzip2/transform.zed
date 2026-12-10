@@ -1,0 +1,253 @@
+// bzip2 forward compression transforms (`libzed::codec::bzip2::transform`, `PortCaps = []`).
+//
+// Implements the three pre-entropy encoding stages of bzip2: RLE1 (runs of >= 4 identical bytes),
+// `O(N log N)` prefix-doubling cyclic Burrows-Wheeler Transform (BWT) with stable counting sort,
+// and Move-To-Front (MTF) fused with bijective base-2 RLE2 (`RUNA = 0`, `RUNB = 1`). Zero cycles.
+
+import src.codec.crc.{codec_empty, codec_get_u8, codec_set_i, codec_zeros};
+
+/// Appends `count` copies of byte `ch` onto `out` (`O(count)`).
+local bz_push_n(out: [int], ch: int, count: int) -> [int] = loop {
+  initial r = 0;
+  initial .acc = out;
+  while r < count;
+  acc' = acc.push(ch);
+  r' = r + 1;
+}.acc;
+
+/// Applies bzip2 RLE1 encoding: runs of length `>= 4` emit `c, c, c, c, (run - 4)` (max run 255).
+///
+/// Short runs of 1..=3 bytes are emitted verbatim. Splitting runs at 255 guarantees the trailing
+/// extra-count byte always fits in a single unsigned octet (`0..=251`).
+bz_rle1_encode(data: [int]) -> [int] {
+  n = data.len;
+  loop {
+    initial i = 0;
+    initial .out = codec_empty();
+    while i < n;
+    ch = codec_get_u8(data, i);
+    // Count consecutive identical bytes up to the 255-byte RLE1 run cap.
+    run = loop {
+      initial .k = 1;
+      while k < 255 && i + k < n && codec_get_u8(data, i + k) == ch;
+      k' = k + 1;
+    }.k;
+    if run >= 4 {
+      // Emit four literal copies followed by the extra repeat count `run - 4`.
+      out' = out.push(ch).push(ch).push(ch).push(ch).push(run - 4);
+    } else {
+      // Emit short runs (`1..=3`) literally without a count byte.
+      out' = bz_push_n(out, ch, run);
+    };
+    i' = i + run;
+  }.out
+}
+
+/// Performs one stable counting-sort pass of cyclic suffix indices `sa` by `rank[(idx + shift) mod n]`.
+///
+/// Runs in `O(n + alpha)` time using three flat passes: frequency histogram, exclusive prefix
+/// offsets, and left-to-right stable scatter.
+local bz_radix_pass(sa: [int], rank: [int], shift: int, alpha: int) -> [int] {
+  n = sa.len;
+  if n <= 0 { sa } else {
+    // Phase 1: count occurrences of each cyclic rank bucket in `0..<alpha`.
+    cnt = loop {
+      initial i = 0;
+      initial .c = codec_zeros(alpha);
+      while i < n;
+      idx = sa[i] else #outOfBounds -> 0;
+      k = rank[(idx + shift) mod n] else #outOfBounds -> 0;
+      c' = codec_set_i(c, k, (c[k] else #outOfBounds -> 0) + 1);
+      i' = i + 1;
+    }.c;
+    // Phase 2: convert bucket counts into exclusive starting output positions.
+    offs = loop {
+      initial k = 0;
+      initial sum = 0;
+      initial .a = codec_zeros(alpha);
+      while k < alpha;
+      a' = codec_set_i(a, k, sum);
+      sum' = sum + (cnt[k] else #outOfBounds -> 0);
+      k' = k + 1;
+    }.a;
+    // Phase 3: stably scatter suffix indices left-to-right into sorted order.
+    loop {
+      initial i = 0;
+      initial pos = offs;
+      initial .out = codec_zeros(n);
+      while i < n;
+      idx = sa[i] else #outOfBounds -> 0;
+      k = rank[(idx + shift) mod n] else #outOfBounds -> 0;
+      p = pos[k] else #outOfBounds -> 0;
+      out' = codec_set_i(out, p, idx);
+      pos' = codec_set_i(pos, k, p + 1);
+      i' = i + 1;
+    }.out
+  }
+}
+
+/// Assigns compact equivalence-class ranks after sorting cyclic suffixes by `(rank[i], rank[i + k])`.
+///
+/// Returns `(next_rank_array, max_class_id)` so prefix doubling can stop early once `cls + 1 == n`.
+local bz_bwt_rerank(s2: [int], rank: [int], k: int, n: int) -> ([int], int) {
+  nr = loop {
+    initial r = 1;
+    initial .out = codec_zeros(n);
+    initial .cls = 0;
+    while r < n;
+    cur = s2[r] else #outOfBounds -> 0;
+    prev = s2[r - 1] else #outOfBounds -> 0;
+    // Two rotations share a rank class iff both their first and `k`-shifted halves match.
+    same = (rank[cur] else #outOfBounds -> 0) == (rank[prev] else #outOfBounds -> 0)
+      && (rank[(cur + k) mod n] else #outOfBounds -> 0) == (rank[(prev + k) mod n] else #outOfBounds -> 0);
+    nc = if same { cls } else { cls + 1 };
+    out' = codec_set_i(out, cur, nc);
+    cls' = nc;
+    r' = r + 1;
+  };
+  (nr.out, nr.cls)
+}
+
+/// Computes the `O(N log N)` cyclic forward Burrows-Wheeler Transform via prefix doubling.
+///
+/// Returns `(orig_ptr, last_col)` where `orig_ptr` is the sorted row index of rotation `0` and
+/// `last_col[r]` is `s[(sa[r] + n - 1) mod n]`.
+bz_bwt_forward(s: [int]) -> (int, [int]) {
+  n = s.len;
+  if n <= 1 { (0, s) } else {
+    // Initialize suffix array `[0, 1, ..., n - 1]`.
+    init_sa = loop {
+      initial i = 0;
+      initial .a = codec_empty();
+      while i < n;
+      a' = a.push(i);
+      i' = i + 1;
+    }.a;
+    // Double comparison span `k = 1, 2, 4, ...` until all rotations have distinct ranks.
+    st = loop {
+      initial .sa = init_sa;
+      initial rank = s;
+      initial k = 1;
+      initial alpha = 256;
+      initial done = false;
+      while k < n && !done;
+      // LSD radix sort by secondary key `(idx + k) mod n`, then primary key `idx`.
+      s1 = bz_radix_pass(sa, rank, k, alpha);
+      s2 = bz_radix_pass(s1, rank, 0, alpha);
+      nr = bz_bwt_rerank(s2, rank, k, n);
+      sa' = s2;
+      rank' = nr[0];
+      alpha' = nr[1] + 1;
+      done' = nr[1] + 1 >= n;
+      k' = k * 2;
+    };
+    // Read off the last column of the sorted cyclic matrix and locate rotation `0`.
+    fin = loop {
+      initial r = 0;
+      initial .orig = 0;
+      initial .lcol = codec_empty();
+      while r < n;
+      idx = st.sa[r] else #outOfBounds -> 0;
+      if idx == 0 {
+        orig' = r;
+      };
+      lcol' = lcol.push(codec_get_u8(s, (idx + n - 1) mod n));
+      r' = r + 1;
+    };
+    (fin.orig, fin.lcol)
+  }
+}
+
+/// Encodes a positive zero-run length in bzip2 bijective base-2 (`RUNA = 0`, `RUNB = 1`).
+///
+/// Repeatedly decrements `r` by 1 and pushes `r & 1`, producing the exact LSB-first digit sequence
+/// decoded by `bz_decode_block_syms_raw`.
+local bz_push_run(syms: [int], run_len: int[0..]) -> [int] = if run_len <= 0 { syms } else {
+  loop {
+    initial r = run_len;
+    initial .out = syms;
+    while r > 0;
+    rm = r - 1;
+    out' = out.push(bitAnd(rm, 1));
+    r' = shr(rm, 1);
+  }.out
+};
+
+/// Runs the Move-To-Front + bijective base-2 RLE2 loop over `lcol` using compact symbol map `unseq`.
+local bz_mtf_encode_lcol(lcol: [int], unseq: [int], n_in_use: int) -> [int] {
+  // Initialize the MTF stack `[0, 1, ..., n_in_use - 1]`.
+  init_mtf = loop {
+    initial i = 0;
+    initial .m = codec_empty();
+    while i < n_in_use;
+    m' = m.push(i);
+    i' = i + 1;
+  }.m;
+  // Encode each BWT byte: stack position 0 extends `zrun`; position `p > 0` flushes and promotes.
+  enc = loop {
+    initial i = 0;
+    initial mtf = init_mtf;
+    initial .syms = codec_empty();
+    initial .zrun = 0;
+    while i < lcol.len;
+    target = unseq[codec_get_u8(lcol, i)] else #outOfBounds -> 0;
+    // Scan MTF list for `target`; unreachable OOB default `target + 1` avoids sentinel `-1`.
+    pos = loop {
+      initial .j = 0;
+      while j < mtf.len && (mtf[j] else #outOfBounds -> target + 1) != target;
+      j' = j + 1;
+    }.j;
+    if pos == 0 {
+      // Front-of-stack hit accumulates into the pending zero-run without emitting yet.
+      zrun' = zrun + 1;
+    } else {
+      // Flush pending zero-run, emit MTF symbol `pos + 1`, and move `target` to index 0.
+      z0 = if zrun >= 0 { zrun } else { 0 };
+      s1 = bz_push_run(syms, z0).push(pos + 1);
+      m1 = loop {
+        initial k = pos;
+        initial .a = mtf;
+        while k > 0;
+        a' = codec_set_i(a, k, a[k - 1] else #outOfBounds -> 0);
+        k' = k - 1;
+      }.a;
+      mtf' = codec_set_i(m1, 0, target);
+      syms' = s1;
+      zrun' = 0;
+    };
+    i' = i + 1;
+  };
+  // Flush any trailing zero-run and append the block end-of-block symbol (`n_in_use + 1`).
+  rz = enc.zrun;
+  zf = if rz >= 0 { rz } else { 0 };
+  bz_push_run(enc.syms, zf).push(n_in_use + 1)
+}
+
+/// Computes the active-byte bitmap, compact MTF symbol sequence with EOB, and `n_in_use` count.
+///
+/// Returns `(used_bitmap[256], mtf_symbols_with_eob, n_in_use)`.
+bz_mtf_rle2(lcol: [int]) -> ([int], [int], int) {
+  // Pass 1: mark every byte value appearing in the BWT last column.
+  used = loop {
+    initial i = 0;
+    initial .u = codec_zeros(256);
+    while i < lcol.len;
+    u' = codec_set_i(u, codec_get_u8(lcol, i), 1);
+    i' = i + 1;
+  }.u;
+  // Pass 2: assign dense indices `0..<n_in_use` to active bytes in ascending byte order.
+  map_st = loop {
+    initial c = 0;
+    initial .unseq = codec_zeros(256);
+    initial .cnt = 0;
+    while c < 256;
+    if (used[c] else #outOfBounds -> 0) != 0 {
+      unseq' = codec_set_i(unseq, c, cnt);
+      cnt' = cnt + 1;
+    };
+    c' = c + 1;
+  };
+  // Pass 3: MTF + bijective base-2 RLE2 encode `lcol` and terminate with EOB.
+  final_syms = bz_mtf_encode_lcol(lcol, map_st.unseq, map_st.cnt);
+  (used, final_syms, map_st.cnt)
+}

@@ -1,0 +1,200 @@
+// Hash-index and binary min-heap kernels for `VfsLruTier` (`libzed::vfs::cache::index`, `PortCaps = []`).
+//
+// Pure array helpers backing the `O(1)` lookup / `O(log K)` eviction LRU tier in `src.vfs.cache`:
+// - Open-addressed linear-probing hash table (`ht` stores `slot_id + 1`, `0 = empty`) with
+//   tombstone-free backward-shift deletion (`vfs_ht_delete`) and power-of-two rehashing.
+// - Indexed binary min-heap ordered by logical access `ticks` (`vfs_heap_sift_up`, `vfs_heap_sift_down`),
+//   maintaining `heap_pos[slot_id] == heap_index` for `O(log K)` arbitrary-slot touch/removal.
+// - Perceus `RC == 1`-preserving path-array update (`vfs_set_path`).
+
+import src.codec.crc.{codec_bytes_eq, codec_empty, codec_set_i, codec_zeros};
+
+import src.vfs.slice.{vfs_path_hash};
+
+/// Replaces `xs[idx]` with `v` in place when in bounds (`else #outOfBounds -> []` keeps `RC == 1`).
+vfs_set_path(xs: [[int]], idx: int, v: [int]) -> [[int]] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, v) else #outOfBounds -> []
+} else { xs };
+
+/// Computes a positive 61-bit cache key hash combining `(parent_id, path)`.
+vfs_key_hash(parent_id: int, path: [int]) -> int = bitAnd(
+  bitXor(parent_id * 16777619, vfs_path_hash(path)) + 1,
+  2305843009213693951,
+);
+
+/// Tail-recursive linear-probing lookup in `ht`, returning `slot_id >= 0` or `#notFound`.
+local vfs_ht_find_rec(
+  ht: [int],
+  mask: int,
+  kp: [int],
+  kpath: [[int]],
+  kh: [int],
+  parent_id: int,
+  path: [int],
+  h: int,
+  slot: int,
+  steps: int,
+) -> int | #notFound = if steps > mask {
+  // Full table scanned without finding the key.
+  #notFound
+} else {
+  b = ht[slot] else #outOfBounds -> 0;
+  if b == 0 {
+    // First empty bucket terminates the linear-probe cluster (no tombstones exist).
+    #notFound
+  } else {
+    sid = b - 1;
+    sh = kh[sid] else #outOfBounds -> -1;
+    sp = kp[sid] else #outOfBounds -> -1;
+    if sh == h && sp == parent_id && codec_bytes_eq(kpath[sid] else #outOfBounds -> codec_empty(), path) {
+      sid
+    } else {
+      next_slot = bitAnd(slot + 1, mask);
+      vfs_ht_find_rec(ht, mask, kp, kpath, kh, parent_id, path, h, next_slot, steps + 1)
+    }
+  }
+};
+
+/// Looks up `(parent_id, path)` with precomputed hash `h` in power-of-two table `ht`.
+vfs_ht_find(ht: [int], kp: [int], kpath: [[int]], kh: [int], parent_id: int, path: [int], h: int) -> int
+  | #notFound {
+  mask = ht.len - 1;
+  vfs_ht_find_rec(ht, mask, kp, kpath, kh, parent_id, path, h, bitAnd(h, mask), 0)
+}
+
+/// Inserts `sid + 1` into the first empty bucket starting at `h & (ht.len - 1)`.
+vfs_ht_insert(ht: [int], sid: int, h: int) -> [int] {
+  mask = ht.len - 1;
+  pos = loop {
+    initial .s = bitAnd(h, mask);
+    initial st = 0;
+    while (ht[s] else #outOfBounds -> 0) != 0 && st <= mask;
+    s' = bitAnd(s + 1, mask);
+    st' = st + 1;
+  }.s;
+  codec_set_i(ht, pos, sid + 1)
+}
+
+/// Rebuilds `ht` at power-of-two capacity `new_cap` from the `heap_len` live slot IDs in `heap`.
+vfs_ht_rehash(kh: [int], heap: [int], heap_len: int, new_cap: int) -> [int] = loop {
+  initial i = 0;
+  initial .nh = codec_zeros(new_cap);
+  while i < heap_len;
+  sid = heap[i] else #outOfBounds -> 0;
+  nh' = vfs_ht_insert(nh, sid, kh[sid] else #outOfBounds -> 0);
+  i' = i + 1;
+}.nh;
+
+/// Locates the bucket index currently storing `sid + 1` in `ht`, or `#notFound` if absent.
+local vfs_ht_find_bucket(ht: [int], sid: int, h: int) -> int | #notFound {
+  mask = ht.len - 1;
+  st = loop {
+    initial s = bitAnd(h, mask);
+    initial steps = 0;
+    // Closed status: `0 = probing`, `1 = found at pos`, `2 = hit empty bucket`.
+    initial .status = 0;
+    initial .pos = 0;
+    while status == 0 && steps <= mask;
+    b = ht[s] else #outOfBounds -> 0;
+    if b == 0 {
+      status' = 2;
+    } else if b - 1 == sid {
+      status' = 1;
+      pos' = s;
+    } else {
+      s' = bitAnd(s + 1, mask);
+    };
+    steps' = steps + 1;
+  };
+  if st.status == 1 { st.pos } else { #notFound }
+}
+
+/// Deletes `sid` from `ht` using Robin-Hood-safe backward-shift compaction (zero tombstones).
+vfs_ht_delete(ht: [int], kh: [int], sid: int, h: int) -> [int] = match vfs_ht_find_bucket(ht, sid, h) {
+  #notFound -> ht,
+  found -> {
+    mask = ht.len - 1;
+    // Clear `found`, then shift forward entries back into `hole` whenever closer to their home.
+    loop {
+      initial hole = found;
+      initial cur = bitAnd(found + 1, mask);
+      initial .arr = codec_set_i(ht, found, 0);
+      initial done = false;
+      while !done;
+      b = arr[cur] else #outOfBounds -> 0;
+      if b == 0 {
+        // End of probe cluster reached; table invariants are fully restored.
+        done' = true;
+      } else {
+        home = bitAnd(kh[b - 1] else #outOfBounds -> 0, mask);
+        // Cyclic probe distances from `home` to `hole` vs. `cur`.
+        d_cur = bitAnd(cur - home, mask);
+        d_hole = bitAnd(hole - home, mask);
+        if d_hole < d_cur {
+          arr' = codec_set_i(codec_set_i(arr, hole, b), cur, 0);
+          hole' = cur;
+        };
+        cur' = bitAnd(cur + 1, mask);
+      };
+    }.arr
+  },
+};
+
+/// Restores min-heap order upward from index `idx` in `O(log K)`, updating `hpos` in lockstep.
+vfs_heap_sift_up(heap: [int], hpos: [int], ticks: [int], idx: int) -> ([int], [int]) {
+  st = loop {
+    initial .h = heap;
+    initial .hp = hpos;
+    initial i = idx;
+    initial done = false;
+    while i > 0 && !done;
+    par = (i - 1) div 2;
+    ci = h[i] else #outOfBounds -> 0;
+    pi = h[par] else #outOfBounds -> 0;
+    // Bubble `ci` up whenever its logical tick is strictly older (smaller) than parent `pi`.
+    if (ticks[ci] else #outOfBounds -> 0) < (ticks[pi] else #outOfBounds -> 0) {
+      h' = codec_set_i(codec_set_i(h, i, pi), par, ci);
+      hp' = codec_set_i(codec_set_i(hp, pi, i), ci, par);
+      i' = par;
+    } else {
+      done' = true;
+    };
+  };
+  (st.h, st.hp)
+}
+
+/// Restores min-heap order downward from index `idx` within `heap[0..hlen]` in `O(log K)`.
+vfs_heap_sift_down(heap: [int], hpos: [int], ticks: [int], hlen: int, idx: int) -> ([int], [int]) {
+  st = loop {
+    initial .h = heap;
+    initial .hp = hpos;
+    initial i = idx;
+    initial done = false;
+    while !done;
+    l = i * 2 + 1;
+    r = l + 1;
+    if l >= hlen {
+      // Leaf node reached; heap property holds.
+      done' = true;
+    } else {
+      ci = h[i] else #outOfBounds -> 0;
+      li = h[l] else #outOfBounds -> 0;
+      // Pick the smallest-tick node among `(i, l, r)`.
+      best0 = if (ticks[li] else #outOfBounds -> 0) < (ticks[ci] else #outOfBounds -> 0) { l } else { i };
+      bi0 = h[best0] else #outOfBounds -> 0;
+      best = if r < hlen {
+        ri = h[r] else #outOfBounds -> 0;
+        if (ticks[ri] else #outOfBounds -> 0) < (ticks[bi0] else #outOfBounds -> 0) { r } else { best0 }
+      } else { best0 };
+      if best == i {
+        done' = true;
+      } else {
+        bi = h[best] else #outOfBounds -> 0;
+        h' = codec_set_i(codec_set_i(h, i, bi), best, ci);
+        hp' = codec_set_i(codec_set_i(hp, bi, i), ci, best);
+        i' = best;
+      };
+    };
+  };
+  (st.h, st.hp)
+}

@@ -1,0 +1,253 @@
+// bzip2 symbol decoding, RLE2/MTF, inverse BWT, and RLE1 (`libzed::codec::bzip2_dec::bwt`).
+//
+// Decodes 50-symbol Huffman groups with bijective base-2 RUNA/RUNB zero-runs and MTF expansion
+// into last-column BWT bytes, then performs `O(N)` LF-mapping inverse BWT fused with bzip2 RLE1
+// decoding. Pure (`PortCaps = []`), zero I/O, zero cycle with `src.codec.bzip2_dec`.
+
+import src.codec.bzip2_dec.bits.{bz_decode_sym_raw};
+
+import src.codec.bzip2_dec.tables.{bz_mtf_move_front};
+
+import src.codec.crc.{codec_empty, codec_get_u8, codec_set_i, codec_zeros};
+
+/// Appends `count` copies of byte `val` onto `out` (`O(count)`).
+local bz_push_repeat(out: [int], val: int, count: int) -> [int] = loop {
+  initial k = 0;
+  initial .acc = out;
+  while k < count;
+  acc' = acc.push(val);
+  k' = k + 1;
+}.acc;
+
+/// Builds the `O(N)` LF-mapping link vector `tt` from the last-column `bwt` and histogram `cftab`.
+///
+/// Phase 1 computes exclusive cumulative counts (`base[c]`), and Phase 2 links each sorted
+/// first-column slot `p` to the row `i` in `bwt` holding byte `ch`.
+local bz_build_bwt_tt(bwt: [int], cftab: [int]) -> [int] {
+  // Phase 1: exclusive prefix sum over byte frequencies gives first-column row offsets.
+  base = loop {
+    initial c = 0;
+    initial sum = 0;
+    initial .arr = codec_zeros(256);
+    while c < 256;
+    arr' = codec_set_i(arr, c, sum);
+    sum' = sum + (cftab[c] else #outOfBounds -> 0);
+    c' = c + 1;
+  }.arr;
+  // Phase 2: scatter last-column row indices `i` into `tt` keyed by byte `ch`.
+  loop {
+    initial i = 0;
+    initial pos = base;
+    initial .out = codec_zeros(bwt.len);
+    while i < bwt.len;
+    ch = codec_get_u8(bwt, i);
+    p = pos[ch] else #outOfBounds -> 0;
+    out' = codec_set_i(out, p, i);
+    pos' = codec_set_i(pos, ch, p + 1);
+    i' = i + 1;
+  }.out
+}
+
+/// Runs `O(N)` LF-mapping inverse BWT fused with bzip2 RLE1 decoding (runs of 4 + extra byte).
+///
+/// Tracks `has_prev` explicitly so no signed sentinel is needed. Rejects out-of-range `orig_ptr`
+/// or a truncated RLE1 repeat byte with `#badBzip2`, and output overflow with `#limitExceeded`.
+bz_inv_bwt_and_rle1(bwt: [int], cftab: [int], orig_ptr: int, max_out: int) -> [int]
+  | #badBzip2
+  | #limitExceeded = if orig_ptr < 0 || orig_ptr >= bwt.len { #badBzip2 } else {
+  tt = bz_build_bwt_tt(bwt, cftab);
+  // Follow `tt` links starting at `orig_ptr` for exactly `bwt.len` steps to recover bytes.
+  dec = loop {
+    initial step = 0;
+    initial idx = orig_ptr;
+    initial has_prev = false;
+    initial prev = 0;
+    initial run = 0;
+    initial .expect_cnt = false;
+    initial .out = codec_empty();
+    initial .ovf = false;
+    while step < bwt.len && !ovf;
+    nxt = tt[idx] else #outOfBounds -> 0;
+    ch = codec_get_u8(bwt, nxt);
+    if expect_cnt {
+      // Following 4 identical bytes, `ch` (`0..=255`) specifies extra copies of `prev`.
+      if out.len + ch > max_out {
+        ovf' = true;
+        expect_cnt' = false;
+      } else {
+        out' = bz_push_repeat(out, prev, ch);
+        has_prev' = false;
+        run' = 0;
+        expect_cnt' = false;
+      }
+    } else if out.len >= max_out {
+      // Reject before exceeding the caller's fail-closed output limit.
+      ovf' = true;
+    } else {
+      // Emit literal byte and arm RLE1 count-byte consumption after 4 consecutive matches.
+      out' = out.push(ch);
+      nr = if has_prev && ch == prev { run + 1 } else { 1 };
+      has_prev' = true;
+      prev' = ch;
+      run' = nr;
+      expect_cnt' = nr == 4;
+    };
+    idx' = nxt;
+    step' = step + 1;
+  };
+  if dec.ovf { #limitExceeded } else if dec.expect_cnt { #badBzip2 } else { dec.out }
+};
+
+/// Flushes a pending bijective base-2 RLE2 zero-run of `run_len` copies of MTF-front byte `ch`.
+///
+/// Returns `(next_bwt, next_cftab, overflowed)` without modifying `bwt` if `lim` would be exceeded.
+local bz_flush_rle2(bwt: [int], cftab: [int], ch: int, run_len: int[0..], lim: int) -> (
+  [int],
+  [int],
+  bool,
+) = if run_len <= 0 { (bwt, cftab, false) } else if bwt.len + run_len > lim {
+  // Reject runs that would exceed the stream's declared `level * 100_000` block cap.
+  (bwt, cftab, true)
+} else {
+  nb = bz_push_repeat(bwt, ch, run_len);
+  prev_cnt = cftab[ch] else #outOfBounds -> 0;
+  (nb, codec_set_i(cftab, ch, prev_cnt + run_len), false)
+};
+
+/// Decodes one symbol from the active 50-symbol Huffman group (`grp_no = sym_idx div 50`).
+///
+/// Looks up the active table id in `sels[grp_no]` and decodes one canonical codeword from it.
+local bz_decode_group_sym(
+  data: [int],
+  pos: int,
+  buf: int,
+  cnt: int,
+  sels: [int],
+  all_counts: [[int]],
+  all_syms: [[int]],
+  all_max: [int],
+  sym_idx: int,
+) -> (int, int, int, int) | #badBzip2 {
+  // Each selector entry governs a 50-symbol window of Huffman codewords.
+  grp_no = sym_idx div 50;
+  if grp_no >= sels.len { #badBzip2 } else {
+    tid = sels[grp_no] else #outOfBounds -> 0;
+    counts = all_counts[tid] else #outOfBounds -> codec_zeros(21);
+    syms = all_syms[tid] else #outOfBounds -> codec_empty();
+    max_b = all_max[tid] else #outOfBounds -> 0;
+    bz_decode_sym_raw(data, pos, buf, cnt, counts, syms, max_b)
+  }
+}
+
+/// Handles a non-RUN symbol (`sym >= 2`): flushes pending RLE2 runs, checks EOB, or steps MTF.
+///
+/// Returns `(next_mtf, next_bwt, next_cftab, done, err)` where `err` is `0 = ok`, `1 = #badBzip2`,
+/// `2 = #limitExceeded`. Extracting this step keeps the main symbol loop compact and clear.
+local bz_apply_nonrun_sym(
+  sym: int,
+  seq: [int],
+  mtf: [int],
+  bwt: [int],
+  cftab: [int],
+  run_len: int,
+  block_limit: int[0..],
+) -> ([int], [int], [int], bool, int) {
+  eob = seq.len + 1;
+  // Flush any accumulated bijective base-2 zero-run of `mtf[0]` before processing `sym`.
+  r0 = if run_len >= 0 { run_len } else { 0 };
+  front_ch = codec_get_u8(seq, mtf[0] else #outOfBounds -> 0);
+  fl = bz_flush_rle2(bwt, cftab, front_ch, r0, block_limit);
+  if fl[2] {
+    // Pending zero-run overflowed `block_limit`.
+    (mtf, fl[0], fl[1], false, 2)
+  } else if sym == eob {
+    // End-of-block symbol (`seq.len + 1`) finishes this block cleanly.
+    (mtf, fl[0], fl[1], true, 0)
+  } else if sym > seq.len {
+    // Any symbol above `eob` is out of range for the block alphabet.
+    (mtf, fl[0], fl[1], false, 1)
+  } else if fl[0].len >= block_limit {
+    // Appending one more byte would exceed `block_limit`.
+    (mtf, fl[0], fl[1], false, 2)
+  } else {
+    // Decode MTF index `sym - 1`, promote it to front in-place, and record the emitted byte.
+    mi = sym - 1;
+    ch = codec_get_u8(seq, mtf[mi] else #outOfBounds -> 0);
+    next_mtf = if mi >= 0 { bz_mtf_move_front(mtf, mi) } else { mtf };
+    next_cftab = codec_set_i(fl[1], ch, (fl[1][ch] else #outOfBounds -> 0) + 1);
+    (next_mtf, fl[0].push(ch), next_cftab, false, 0)
+  }
+}
+
+/// Decodes Huffman-coded RUNA/RUNB/MTF symbols into BWT bytes and byte histogram `cftab`.
+///
+/// Processes symbols in 50-symbol selector groups until the end-of-block symbol (`seq.len + 1`),
+/// enforcing `block_limit` on both RLE2 zero-runs and literal MTF emissions.
+bz_decode_block_syms_raw(
+  data: [int],
+  pos: int,
+  buf: int,
+  cnt: int,
+  seq: [int],
+  sels: [int],
+  all_counts: [[int]],
+  all_syms: [[int]],
+  all_max: [int],
+  block_limit: int[0..],
+) -> (int, int, int, [int], [int]) | #badBzip2 | #limitExceeded {
+  // Initialize the symbol MTF stack `[0, 1, ..., seq.len - 1]`.
+  init_mtf = loop {
+    initial i = 0;
+    initial .m = codec_empty();
+    while i < seq.len;
+    m' = m.push(i);
+    i' = i + 1;
+  }.m;
+  // Error codes inside loop state: `0 = ok`, `1 = #badBzip2`, `2 = #limitExceeded`.
+  st = loop {
+    initial .p = pos;
+    initial .b = buf;
+    initial .c = cnt;
+    initial mtf = init_mtf;
+    initial .bwt = codec_empty();
+    initial .cftab = codec_zeros(256);
+    initial sym_idx = 0;
+    initial run_len = 0;
+    initial run_pow = 1;
+    initial done = false;
+    initial .err = 0;
+    while !done && err == 0;
+    match bz_decode_group_sym(data, p, b, c, sels, all_counts, all_syms, all_max, sym_idx) {
+      #badBzip2 -> {
+        err' = 1;
+      },
+      sp -> {
+        sym = sp[3];
+        p' = sp[0];
+        b' = sp[1];
+        c' = sp[2];
+        sym_idx' = sym_idx + 1;
+        if sym is int[0..=1] {
+          // Bijective base-2 zero-run digit: `0` (RUNA) adds `2^k`, `1` (RUNB) adds `2*2^k`.
+          add = (sym + 1) * run_pow;
+          if run_len + add > block_limit {
+            err' = 2;
+          };
+          run_len' = run_len + add;
+          run_pow' = run_pow * 2;
+        } else {
+          // Non-RUN symbol flushes pending zero-runs and advances MTF/BWT state.
+          step = bz_apply_nonrun_sym(sym, seq, mtf, bwt, cftab, run_len, block_limit);
+          mtf' = step[0];
+          bwt' = step[1];
+          cftab' = step[2];
+          done' = step[3];
+          err' = step[4];
+          run_len' = 0;
+          run_pow' = 1;
+        }
+      },
+    }
+  };
+  match st.err { 1 -> #badBzip2, 2 -> #limitExceeded, _ -> (st.p, st.b, st.c, st.bwt, st.cftab) }
+}

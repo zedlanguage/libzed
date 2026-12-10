@@ -1,0 +1,402 @@
+// Iterative Packrat PEG bytecode validator, well-formedness checker, and explicit-stack
+// memoized virtual machine (`libzed::algo::peg::vm`, `PortCaps = []`).
+//
+// Isolated as a pure array/tuple submodule so `src.algo.peg` stays modular, cycle-free, and
+// within 500 LOC / 80 LOC-per-function budgets. Every `.set` uses `-> []` for Perceus `RC = 1`.
+
+import src.core.ds.{fill_ints};
+
+// --- Bounds-Safe Array Primitives ---
+
+/// Reads `xs[idx]`, returning `def` when out of bounds.
+peg_get(xs: [int], idx: int, def: int) -> int = xs[idx] else #outOfBounds -> def;
+
+/// Writes `xs[idx] = val` in-place (`RC = 1`) when `0 <= idx < xs.len`; no-op otherwise.
+peg_set(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Pops and discards the trailing element of `xs` (`[]` when empty).
+local peg_pop(xs: [int]) -> [int] = match xs.pop() { #empty -> [], p -> p[0] };
+
+// --- Rule Table Validation & Well-Formedness Analysis ---
+
+/// Validates all opcodes (`0..=8`), byte ranges (`0..=255`), and rule targets (`0..<n`).
+peg_validate_rules_raw(ops: [int], arg_a: [int], arg_b: [int]) -> bool {
+  n = ops.len;
+  if n < 1 || arg_a.len != n || arg_b.len != n { false } else {
+    loop {
+      initial i = 0;
+      initial .good = true;
+      while i < n && good;
+      op = peg_get(ops, i, -1);
+      a = peg_get(arg_a, i, -1);
+      b = peg_get(arg_b, i, -1);
+      // Check arity-specific operand bounds: bytes in `0..=255`, rule refs in `0..<n`.
+      step_ok = match op {
+        // `Eps` and `AnyByte` take no operands.
+        0 -> true,
+        3 -> true,
+        // `LitByte` requires one unsigned byte; `ByteRange` requires ordered `[a..=b]`.
+        1 -> a is int[0..=255],
+        2 -> a is int[0..=255] && b is int[0..=255] && b >= a,
+        // `Seq` and `Choice` reference two valid rule indices.
+        4 -> a >= 0 && a < n && b >= 0 && b < n,
+        5 -> a >= 0 && a < n && b >= 0 && b < n,
+        // `Star`, `NotPred`, and `RuleRef` reference one valid target rule `a`.
+        6 -> a >= 0 && a < n,
+        7 -> a >= 0 && a < n,
+        8 -> a >= 0 && a < n,
+        _ -> false,
+      };
+      good' = step_ok;
+      i' = i + 1;
+    }.good
+  }
+}
+
+/// Computes least-fixpoint nullability bitmap (`1` iff rule `i` can succeed consuming 0 bytes).
+local peg_compute_nullable(n: int[0..], ops: [int], arg_a: [int], arg_b: [int]) -> [int] = loop {
+  initial round = 0;
+  initial .nu = fill_ints(n, 0);
+  initial changed = true;
+  while round < n && changed;
+  pass = loop {
+    initial i = 0;
+    initial .cur = nu;
+    initial .ch = false;
+    while i < n;
+    op = min(max(peg_get(ops, i, 0), 0), 8);
+    a = peg_get(arg_a, i, 0);
+    b = peg_get(arg_b, i, 0);
+    // Exhaustive nullability semantics over opcodes `0..=8`.
+    is_n = match op {
+      // `Eps`, `Star`, and `NotPred` are always nullable; byte matchers never are.
+      0 -> true,
+      1 -> false,
+      2 -> false,
+      3 -> false,
+      // `Seq` is nullable iff both halves are nullable; `Choice` iff either is nullable.
+      4 -> peg_get(cur, a, 0) == 1 && peg_get(cur, b, 0) == 1,
+      5 -> peg_get(cur, a, 0) == 1 || peg_get(cur, b, 0) == 1,
+      6 -> true,
+      7 -> true,
+      // `RuleRef` inherits nullability from its target rule `a`.
+      8 -> peg_get(cur, a, 0) == 1,
+    };
+    was = peg_get(cur, i, 0) == 1;
+    cur' = if is_n && !was { peg_set(cur, i, 1) } else { cur };
+    ch' = ch || is_n && !was;
+    i' = i + 1;
+  };
+  nu' = pass.cur;
+  changed' = pass.ch;
+  round' = round + 1;
+}.nu;
+
+/// Verifies zero-width left-recursion freedom via iterative acyclicity elimination over `null_arr`.
+local peg_is_left_rec_free(n: int[0..], ops: [int], arg_a: [int], arg_b: [int], null_arr: [int]) -> bool {
+  elim = loop {
+    initial round = 0;
+    initial .done = fill_ints(n, 0);
+    initial changed = true;
+    while round < n && changed;
+    pass = loop {
+      initial i = 0;
+      initial .cur = done;
+      initial .ch = false;
+      while i < n;
+      if peg_get(cur, i, 0) == 1 {
+        i' = i + 1;
+      } else {
+        op = min(max(peg_get(ops, i, 0), 0), 8);
+        a = peg_get(arg_a, i, 0);
+        b = peg_get(arg_b, i, 0);
+        // Rule `i` is well-founded once all its zero-width leading callees are proven well-founded.
+        ready = match op {
+          // Terminal matchers (`Eps`, `LitByte`, `ByteRange`, `AnyByte`) are immediately well-founded.
+          0 -> true,
+          1 -> true,
+          2 -> true,
+          3 -> true,
+          // `Seq(a, b)` reaches `b` at zero offset only if `a` is nullable.
+          4 -> peg_get(cur, a, 0) == 1 && (peg_get(null_arr, a, 0) == 0 || peg_get(cur, b, 0) == 1),
+          // `Choice(a, b)` may enter either branch at zero offset.
+          5 -> peg_get(cur, a, 0) == 1 && peg_get(cur, b, 0) == 1,
+          // Unary combinators (`Star`, `NotPred`, `RuleRef`) invoke child `a` at zero offset.
+          6 -> peg_get(cur, a, 0) == 1,
+          7 -> peg_get(cur, a, 0) == 1,
+          8 -> peg_get(cur, a, 0) == 1,
+        };
+        cur' = if ready { peg_set(cur, i, 1) } else { cur };
+        ch' = ch || ready;
+        i' = i + 1;
+      };
+    };
+    done' = pass.cur;
+    changed' = pass.ch;
+    round' = round + 1;
+  }.done;
+  // Every rule must be eliminated; any leftover rule participates in a zero-width left cycle.
+  loop {
+    initial i = 0;
+    initial .all_ok = true;
+    while i < n && all_ok;
+    all_ok' = peg_get(elim, i, 0) == 1;
+    i' = i + 1;
+  }.all_ok
+}
+
+/// Checks both nullable-`Star` absence and zero-width left-recursion freedom for Packrat safety.
+peg_check_well_formed_raw(n: int[0..], ops: [int], arg_a: [int], arg_b: [int]) -> bool {
+  null_arr = peg_compute_nullable(n, ops, arg_a, arg_b);
+  // Reject `Star(a)` whenever body `a` is nullable (would spin infinitely without advancing pos).
+  no_null_star = loop {
+    initial i = 0;
+    initial .ok = true;
+    while i < n && ok;
+    op = peg_get(ops, i, 0);
+    a = peg_get(arg_a, i, 0);
+    ok' = !(op == 6 && peg_get(null_arr, a, 0) == 1);
+    i' = i + 1;
+  }.ok;
+  no_null_star && peg_is_left_rec_free(n, ops, arg_a, arg_b, null_arr)
+}
+
+// --- Explicit-Stack Packrat VM Transitions ---
+// Memo entries: `-3 = unseen, -2 = in_progress (cycle guard), -1 = fail, >= 0 = end_pos`.
+// Frame phases: `0=enter, 1=seq, 2=choice, 3=star, 4=not, 5=ref/finish`.
+
+/// Executes VM phase `0` (entering a rule at `pos`): checks memo table, handles leaf opcodes
+/// `0..=3` directly, or marks `in_progress (-2)` and pushes child rule `a` for compound ops `4..=8`.
+local peg_step_enter(
+  fr_r: [int],
+  fr_p: [int],
+  fr_ph: [int],
+  fr_aux: [int],
+  memo: [int],
+  input: [int],
+  top: int,
+  pos: int,
+  op: int[0..=8],
+  a: int,
+  b: int,
+  mkey: int,
+  res_ok: bool,
+  res_pos: int,
+) -> ([int], [int], [int], [int], [int], bool, int, int, bool) {
+  mv = peg_get(memo, mkey, -3);
+  if mv >= -1 {
+    // Memo hit: return cached outcome immediately without re-evaluating subrules.
+    (
+      peg_pop(fr_r),
+      peg_pop(fr_p),
+      peg_pop(fr_ph),
+      peg_pop(fr_aux),
+      memo,
+      mv >= 0,
+      if mv >= 0 { mv } else { pos },
+      1,
+      false,
+    )
+  } else if mv == -2 {
+    // Re-entered an active `(rule, pos)` frame: report cycle fail-closed.
+    ([], [], [], [], memo, false, pos, 0, true)
+  } else if op == 0 {
+    // `Eps`: always succeeds consuming zero bytes.
+    (
+      peg_pop(fr_r),
+      peg_pop(fr_p),
+      peg_pop(fr_ph),
+      peg_pop(fr_aux),
+      peg_set(memo, mkey, pos),
+      true,
+      pos,
+      0,
+      false,
+    )
+  } else if op is int[1..=3] {
+    // Leaf byte matchers (`1=LitByte`, `2=ByteRange`, `3=AnyByte`).
+    ch = peg_get(input, pos, -1);
+    byte_ok = match op { 1 -> ch == a, 2 -> ch >= a && ch <= b, 3 -> true };
+    hit = pos < input.len && byte_ok;
+    val = if hit { pos + 1 } else { -1 };
+    (
+      peg_pop(fr_r),
+      peg_pop(fr_p),
+      peg_pop(fr_ph),
+      peg_pop(fr_aux),
+      peg_set(memo, mkey, val),
+      hit,
+      if hit { pos + 1 } else { pos },
+      0,
+      false,
+    )
+  } else {
+    // Compound opcodes `4..=8`: transition current frame to resume phase `1..=5` and push `a`.
+    next_ph = match op { 4 -> 1, 5 -> 2, 6 -> 3, 7 -> 4, 8 -> 5 };
+    (
+      fr_r.push(a),
+      fr_p.push(pos),
+      peg_set(fr_ph, top, next_ph).push(0),
+      peg_set(fr_aux, top, pos).push(0),
+      peg_set(memo, mkey, -2),
+      res_ok,
+      res_pos,
+      0,
+      false,
+    )
+  }
+}
+
+/// Pops the active VM frame and records memoized result `mval` into `memo[mkey]`.
+local peg_finish_frame(
+  fr_r: [int],
+  fr_p: [int],
+  fr_ph: [int],
+  fr_aux: [int],
+  memo: [int],
+  mkey: int,
+  mval: int,
+  ok: bool,
+  ep: int,
+) -> ([int], [int], [int], [int], [int], bool, int, int, bool) = (
+  peg_pop(fr_r),
+  peg_pop(fr_p),
+  peg_pop(fr_ph),
+  peg_pop(fr_aux),
+  peg_set(memo, mkey, mval),
+  ok,
+  ep,
+  0,
+  false,
+);
+
+/// Executes VM resume phases `1..=5` after a child rule completes with `(res_ok, res_pos)`.
+local peg_step_resume(
+  fr_r: [int],
+  fr_p: [int],
+  fr_ph: [int],
+  fr_aux: [int],
+  memo: [int],
+  top: int,
+  pos: int,
+  ph: int[1..=5],
+  aux: int,
+  a: int,
+  b: int,
+  mkey: int,
+  res_ok: bool,
+  res_pos: int,
+) -> ([int], [int], [int], [int], [int], bool, int, int, bool) = match ph {
+  // Phase 1 (`Seq`): on left match, evaluate `b` from `res_pos`; else memoize failure.
+  1 -> if res_ok {
+    (
+      fr_r.push(b),
+      fr_p.push(res_pos),
+      peg_set(fr_ph, top, 5).push(0),
+      fr_aux.push(0),
+      memo,
+      false,
+      res_pos,
+      0,
+      false,
+    )
+  } else { peg_finish_frame(fr_r, fr_p, fr_ph, fr_aux, memo, mkey, -1, false, pos) },
+  // Phase 2 (`Choice`): on first match, commit `res_pos`; else try second alternative `b` at `pos`.
+  2 -> if res_ok { peg_finish_frame(fr_r, fr_p, fr_ph, fr_aux, memo, mkey, res_pos, true, res_pos) } else {
+    (fr_r.push(b), fr_p.push(pos), peg_set(fr_ph, top, 5).push(0), fr_aux.push(0), memo, false, pos, 0, false)
+  },
+  // Phase 3 (`Star`): repeat `a` strictly while advancing (`res_pos > aux`); else commit `aux`.
+  3 -> if res_ok && res_pos > aux {
+    (
+      fr_r.push(a),
+      fr_p.push(res_pos),
+      fr_ph.push(0),
+      peg_set(fr_aux, top, res_pos).push(0),
+      memo,
+      false,
+      res_pos,
+      0,
+      false,
+    )
+  } else { peg_finish_frame(fr_r, fr_p, fr_ph, fr_aux, memo, mkey, aux, true, aux) },
+  // Phase 4 (`NotPred`): invert child outcome without consuming any input bytes.
+  4 -> {
+    ok_not = !res_ok;
+    peg_finish_frame(fr_r, fr_p, fr_ph, fr_aux, memo, mkey, if ok_not { pos } else { -1 }, ok_not, pos)
+  },
+  // Phase 5 (`RuleRef` / final tail): propagate child outcome into memo slot `mkey`.
+  5 -> peg_finish_frame(
+    fr_r,
+    fr_p,
+    fr_ph,
+    fr_aux,
+    memo,
+    mkey,
+    if res_ok { res_pos } else { -1 },
+    res_ok,
+    if res_ok { res_pos } else { pos },
+  ),
+};
+
+/// Executes the iterative Packrat PEG VM from `(start_rule, start_pos)` using reusable `memo0`.
+///
+/// Returns `(matched, end_pos, memo_hits, steps, updated_memo)` or `#invalidRule` / `#cycleDetected`.
+peg_parse_packrat_raw(
+  rule_count: int[0..],
+  ops: [int],
+  arg_a: [int],
+  arg_b: [int],
+  start_rule: int,
+  start_pos: int,
+  input: [int],
+  memo0: [int],
+) -> (bool, int[0..], int[0..], int[0..], [int]) | #invalidRule | #cycleDetected = if start_rule < 0
+  || start_rule >= rule_count
+  || start_pos < 0
+  || start_pos > input.len { #invalidRule } else {
+  stride = input.len + 1;
+  run = loop {
+    initial fr_r: [int] = [start_rule];
+    initial fr_p: [int] = [start_pos];
+    initial fr_ph: [int] = [0];
+    initial fr_aux: [int] = [0];
+    initial .memo = memo0;
+    initial .res_ok = false;
+    initial .res_pos = 0;
+    initial .hits = 0;
+    initial .steps = 0;
+    initial .cyc = false;
+    initial .fuel = (rule_count + 1) * (input.len + 2) * 16 + 64;
+    while fr_r.len > 0 && !cyc && fuel > 0;
+    top = fr_r.len - 1;
+    rid = peg_get(fr_r, top, 0);
+    pos = peg_get(fr_p, top, 0);
+    ph = min(max(peg_get(fr_ph, top, 0), 0), 5);
+    aux = peg_get(fr_aux, top, 0);
+    op = min(max(peg_get(ops, rid, 0), 0), 8);
+    a = peg_get(arg_a, rid, 0);
+    b = peg_get(arg_b, rid, 0);
+    mkey = rid * stride + pos;
+    step = if ph == 0 {
+      peg_step_enter(fr_r, fr_p, fr_ph, fr_aux, memo, input, top, pos, op, a, b, mkey, res_ok, res_pos)
+    } else {
+      peg_step_resume(fr_r, fr_p, fr_ph, fr_aux, memo, top, pos, ph, aux, a, b, mkey, res_ok, res_pos)
+    };
+    fr_r' = step[0];
+    fr_p' = step[1];
+    fr_ph' = step[2];
+    fr_aux' = step[3];
+    memo' = step[4];
+    res_ok' = step[5];
+    res_pos' = step[6];
+    hits' = hits + step[7];
+    steps' = steps + 1;
+    cyc' = step[8];
+    fuel' = fuel - 1;
+  };
+  if run.cyc || run.fuel <= 0 { #cycleDetected } else {
+    (run.res_ok, max(0, run.res_pos), max(0, run.hits), max(0, run.steps), run.memo)
+  }
+};

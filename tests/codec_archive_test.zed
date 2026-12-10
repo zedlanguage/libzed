@@ -1,456 +1,680 @@
 // Verification suite covering all 15 `src.codec.*` compression & container archive
-// modules (`PortCaps = []`) plus byte-level JIT oracle entrypoints for host parity.
+// modules (`PortCaps = []`) plus byte-level JIT oracle entrypoints for bidirectional
+// host-tool differential verification (`r9_libzed_compression.rs`).
+//
+// Test bitmask layout returned by `test_all_codec_archives_integrated() -> 511`:
+// - Bit 0 (1):   Official checksum vectors (CRC-32 IEEE/MSB, CRC-64-ECMA, Adler-32).
+// - Bit 1 (2):   DEFLATE + gzip round-trips, multi-member concat, tamper & limits.
+// - Bit 2 (4):   Bzip2 round-trips (empty, run, pattern, multi-stream), tamper & limits.
+// - Bit 3 (8):   XZ / LZMA2 round-trips, multi-stream concat, CRC-64 tamper & limits.
+// - Bit 4 (16):  TAR ustar + GNU longname, traversal, checksum & entry-count guards.
+// - Bit 5 (32):  ZIP Stored + DEFLATE, `O(1)` `ZipIndex` lookup, CRC & path guards.
+// - Bit 6 (64):  RAR5 Stored + Huffman/LZSS round-trips, CRC & path guards.
+// - Bit 7 (128): Compression facade magic sniffing + composable `.then` pipelines.
+// - Bit 8 (256): Unified archive facade across `.tar`, `.tar.{gz,bz2,xz}`, `.zip`, `.rar`.
 
 import src.codec.archive.{
-    ARCH_RAR5,
-    ARCH_TAR,
-    ARCH_TAR_BZ2,
-    ARCH_TAR_GZ,
-    ARCH_TAR_XZ,
-    ARCH_ZIP,
-    arch_tar_wrapped_pack,
-    archive_find_entry,
-    archive_pack,
-    archive_unpack_auto,
-    detect_archive,
+  ARCH_RAR5,
+  ARCH_TAR,
+  ARCH_TAR_BZ2,
+  ARCH_TAR_GZ,
+  ARCH_TAR_XZ,
+  ARCH_ZIP,
+  arch_tar_wrapped_pack,
+  archive_find_entry,
+  archive_pack,
+  archive_unpack_auto,
+  detect_archive,
 };
-import src.codec.archive_base.{
-    ArchiveEntry,
-    ArchiveLimits,
-    archive_limits_default,
-    archive_validate_path,
-};
+
+import src.codec.archive_base.{ArchiveEntry, ArchiveLimits, archive_limits_default, archive_validate_path};
+
 import src.codec.bzip2.{bz2_decode, bz2_encode};
+
 import src.codec.bzip2_dec.{bz2_decode_limited};
+
 import src.codec.compress.{
-    COMP_BZIP2,
-    COMP_DEFLATE,
-    COMP_GZIP,
-    COMP_NONE,
-    COMP_XZ,
-    comp_decode_auto,
-    comp_decode_limited,
-    comp_encode,
-    comp_pipeline_decode,
-    comp_pipeline_encode,
-    comp_then,
-    detect_compression,
+  COMP_BZIP2,
+  COMP_DEFLATE,
+  COMP_GZIP,
+  COMP_NONE,
+  COMP_XZ,
+  comp_decode_auto,
+  comp_decode_limited,
+  comp_encode,
+  comp_pipeline_decode,
+  comp_pipeline_encode,
+  comp_then,
+  detect_compression,
 };
+
 import src.codec.crc.{
-    adler32,
-    codec_append,
-    codec_bytes_eq,
-    codec_empty,
-    codec_get_u8,
-    codec_set_i,
-    codec_zeros,
-    crc32_ieee,
-    crc32_msb,
-    crc64_ecma,
+  adler32,
+  codec_append,
+  codec_bytes_eq,
+  codec_empty,
+  codec_get_u8,
+  codec_set_i,
+  codec_zeros,
+  crc32_ieee,
+  crc32_msb,
+  crc64_ecma,
 };
+
 import src.codec.deflate.{def_compress, def_inflate};
+
 import src.codec.gzip.{gz_decode, gz_decode_limited, gz_encode};
+
 import src.codec.rar.{rar5_pack_lzss, rar5_pack_stored, rar_unpack};
+
 import src.codec.rar_lzss.{rar5_frame_lzss_block};
+
 import src.codec.tar.{tar_pack, tar_unpack};
+
 import src.codec.xz.{xz_decode, xz_decode_limited, xz_encode};
-import src.codec.zip.{
-    zip_extract_at,
-    zip_lookup_index,
-    zip_open,
-    zip_pack,
-    zip_unpack,
-};
 
-local mk_pattern(n: int) -> [int] =
-    loop {
-        initial i = 0;
-        initial out = codec_empty();
-        while i < n;
-        local b = if (i mod 16) < 12 { 65 + (i mod 6) } else { 48 + (i mod 10) };
-        out' = out.push(b);
-        i' = i + 1;
-    }.out;
+import src.codec.zip.{zip_extract_at, zip_lookup_index, zip_open, zip_pack, zip_unpack};
 
-local mk_zeros(n: int) -> [int] =
-    loop {
-        initial i = 0;
-        initial out = codec_empty();
-        while i < n;
-        out' = out.push(65);
-        i' = i + 1;
-    }.out;
+/// Builds a mixed repeatable ASCII byte pattern of length `n` exercising both
+/// literal runs and LZ77/BWT/LZSS back-references.
+local mk_pattern(n: int) -> [int] = loop {
+  initial i = 0;
+  initial .out = codec_empty();
+  while i < n;
+  // Alternate 12 uppercase letters (`'A'..'F'`) and 4 decimal digits (`'0'..'9'`).
+  b = if i mod 16 < 12 { 65 + i mod 6 } else { 48 + i mod 10 };
+  out' = out.push(b);
+  i' = i + 1;
+}.out;
 
-local flip_byte(data: [int], idx: int) -> [int] =
-    codec_set_i(data, idx, bitXor(codec_get_u8(data, idx), 255));
+/// Builds a uniform `n`-byte buffer of ASCII `'A'` (`65`) for high-ratio zip-bomb tests.
+local mk_zeros(n: int) -> [int] = loop {
+  initial i = 0;
+  initial .out = codec_empty();
+  while i < n;
+  // Constant byte stream compresses at high ratio to trip anti-zip-bomb limits.
+  out' = out.push(65);
+  i' = i + 1;
+}.out;
 
-// Bit 0: Official checksum vectors (CRC-32 IEEE/MSB, CRC-64-ECMA, Adler-32).
-test_codec_checksums() -> bool = {
-    local d19 = [49, 50, 51, 52, 53, 54, 55, 56, 57];
-    local wiki = [87, 105, 107, 105, 112, 101, 100, 105, 97];
-    local c32 = crc32_ieee(d19);
-    local cmsb = crc32_msb(d19);
-    local c64 = crc64_ecma(d19);
-    local ad = adler32(wiki);
-    c32 == 3421780262
-        && cmsb == 4236843288
-        && c64.hi == 2573060539
-        && c64.lo == 3742972410
-        && ad == 300286872
-};
+/// Flips all 8 bits of byte `idx` in `data` to synthesize checksum tamper test cases.
+local flip_byte(
+  data: [int],
+  idx: int,
+) -> [int] = // XOR with `0xFF` (255) guarantees the mutated byte differs from its original value.
+codec_set_i(data, idx, bitXor(codec_get_u8(data, idx), 255));
 
-// Bit 1: DEFLATE + gzip round-trips, multi-member concat, tamper & zip-bomb guards.
-test_codec_deflate_gzip() -> bool = {
-    local empty = codec_empty();
-    local p1 = mk_pattern(192);
-    local p2 = [0, 1, 2, 254, 255, 128, 127, 42];
-    local d_ok = match def_inflate(def_compress(p1), 0, 4096) {
-        #badDeflate -> false, #limitExceeded -> false, r -> codec_bytes_eq(r.bytes, p1)
-    };
-    local g0 = gz_encode(empty);
-    local g1 = gz_encode(p1);
-    local g2 = gz_encode(p2);
-    local r0 = match gz_decode(g0) {
-        #badGzip -> false, #corruptChecksum -> false, #limitExceeded -> false,
-        out -> out.len == 0
-    };
-    local r1 = match gz_decode(g1) {
-        #badGzip -> false, #corruptChecksum -> false, #limitExceeded -> false,
-        out -> codec_bytes_eq(out, p1)
-    };
-    local concat_ok = match gz_decode(codec_append(g1, g2)) {
-        #badGzip -> false, #corruptChecksum -> false, #limitExceeded -> false,
-        out -> codec_bytes_eq(out, codec_append(p1, p2))
-    };
-    local bad_crc = match gz_decode(flip_byte(g1, g1.len - 6)) {
-        #corruptChecksum -> true, _ -> false
-    };
-    local bomb = gz_encode(mk_zeros(2048));
-    local lim_out = match gz_decode_limited(bomb, 512, 1000) {
-        #limitExceeded -> true, _ -> false
-    };
-    local lim_rat = match gz_decode_limited(bomb, 65536, 4) {
-        #limitExceeded -> true, _ -> false
-    };
-    d_ok && r0 && r1 && concat_ok && bad_crc && lim_out && lim_rat
-};
+/// Bit 0 (1): Verifies official test vectors for CRC-32 IEEE (`"123456789"` -> `0xCBF43926`),
+/// CRC-32 MSB (`0xFC891918`), CRC-64-ECMA (`0x995DC9BB_DF1939FA`), and Adler-32 (`"Wikipedia"`).
+test_codec_checksums() -> bool {
+  // Official `"123456789"` CRC test vector and RFC 1950 `"Wikipedia"` Adler-32 vector.
+  d19 = [49, 50, 51, 52, 53, 54, 55, 56, 57];
+  wiki = [87, 105, 107, 105, 112, 101, 100, 105, 97];
+  c32 = crc32_ieee(d19);
+  cmsb = crc32_msb(d19);
+  c64 = crc64_ecma(d19);
+  ad = adler32(wiki);
+  // Compare against canonical specification check values (IEEE, bzip2 MSB, XZ ECMA-182, Adler-32).
+  c32 == 3421780262 && cmsb == 4236843288 && c64.hi == 2573060539 && c64.lo == 3742972410 && ad == 300286872
+}
 
-// Bit 2: Bzip2 round-trips (empty, uniform run, pattern, multi-stream), tamper & limits.
-test_codec_bzip2() -> bool = {
-    local p0 = codec_empty();
-    local p1 = [97, 97, 97, 97, 97];
-    local p2 = mk_pattern(256);
-    local b0 = bz2_encode(p0);
-    local b1 = bz2_encode(p1);
-    local b2 = bz2_encode(p2);
-    local ok0 = match bz2_decode(b0) {
-        #badBzip2 -> false, #corruptChecksum -> false, #limitExceeded -> false, out -> out.len == 0
-    };
-    local ok1 = match bz2_decode(b1) {
-        #badBzip2 -> false, #corruptChecksum -> false, #limitExceeded -> false,
-        out -> codec_bytes_eq(out, p1)
-    };
-    local ok2 = match bz2_decode(b2) {
-        #badBzip2 -> false, #corruptChecksum -> false, #limitExceeded -> false,
-        out -> codec_bytes_eq(out, p2)
-    };
-    local ok_multi = match bz2_decode(codec_append(b1, b2)) {
-        #badBzip2 -> false, #corruptChecksum -> false, #limitExceeded -> false,
-        out -> codec_bytes_eq(out, codec_append(p1, p2))
-    };
-    local bad_crc = match bz2_decode(flip_byte(b2, b2.len - 2)) {
-        #corruptChecksum -> true, #badBzip2 -> true, _ -> false
-    };
-    local lim_ok = match bz2_decode_limited(bz2_encode(mk_zeros(1024)), 256, 1000) {
-        #limitExceeded -> true, _ -> false
-    };
-    ok0 && ok1 && ok2 && ok_multi && bad_crc && lim_ok
-};
+/// Bit 1 (2): Verifies raw DEFLATE + gzip round-trips, multi-member concatenation,
+/// trailer CRC tamper detection, and `max_out` / `max_ratio` anti-zip-bomb caps.
+test_codec_deflate_gzip() -> bool {
+  empty = codec_empty();
+  p1 = mk_pattern(192);
+  p2 = [0, 1, 2, 254, 255, 128, 127, 42];
+  // Raw RFC 1951 DEFLATE round-trip check.
+  d_ok = match def_inflate(def_compress(p1), 0, 4096) {
+    #badDeflate -> false,
+    #limitExceeded -> false,
+    r -> codec_bytes_eq(r.bytes, p1),
+  };
+  // Encode empty, repetitive, and binary payloads into standalone RFC 1952 gzip members.
+  g0 = gz_encode(empty);
+  g1 = gz_encode(p1);
+  g2 = gz_encode(p2);
+  // Empty gzip member must decode to a zero-length byte array.
+  r0 = match gz_decode(g0) {
+    #badGzip -> false,
+    #corruptChecksum -> false,
+    #limitExceeded -> false,
+    out -> out.len == 0,
+  };
+  // Single-member patterned payload must round-trip bit-for-bit.
+  r1 = match gz_decode(g1) {
+    #badGzip -> false,
+    #corruptChecksum -> false,
+    #limitExceeded -> false,
+    out -> codec_bytes_eq(out, p1),
+  };
+  // Concatenated RFC 1952 multi-member gzip streams must decode end-to-end.
+  concat_ok = match gz_decode(codec_append(g1, g2)) {
+    #badGzip -> false,
+    #corruptChecksum -> false,
+    #limitExceeded -> false,
+    out -> codec_bytes_eq(out, codec_append(p1, p2)),
+  };
+  // Flipping byte `len - 6` corrupts the 4-byte gzip trailer CRC-32.
+  bad_crc = match gz_decode(flip_byte(g1, g1.len - 6)) { #corruptChecksum -> true, _ -> false };
+  // Highly compressible 2 KiB run must trip both output-byte (`512`) and ratio (`4x`) caps.
+  bomb = gz_encode(mk_zeros(2048));
+  lim_out = match gz_decode_limited(bomb, 512, 1000) { #limitExceeded -> true, _ -> false };
+  lim_rat = match gz_decode_limited(bomb, 65536, 4) { #limitExceeded -> true, _ -> false };
+  d_ok && r0 && r1 && concat_ok && bad_crc && lim_out && lim_rat
+}
 
-// Bit 3: XZ / LZMA2 round-trips, multi-stream concat, CRC64 tamper & limits.
-test_codec_xz() -> bool = {
-    local p0 = codec_empty();
-    local p1 = [120, 122, 0, 255, 17];
-    local p2 = mk_pattern(300);
-    local x0 = xz_encode(p0);
-    local x1 = xz_encode(p1);
-    local x2 = xz_encode(p2);
-    local ok0 = match xz_decode(x0) {
-        #badXz -> false, #corruptChecksum -> false, #limitExceeded -> false, out -> out.len == 0
-    };
-    local ok1 = match xz_decode(x1) {
-        #badXz -> false, #corruptChecksum -> false, #limitExceeded -> false,
-        out -> codec_bytes_eq(out, p1)
-    };
-    local ok2 = match xz_decode(x2) {
-        #badXz -> false, #corruptChecksum -> false, #limitExceeded -> false,
-        out -> codec_bytes_eq(out, p2)
-    };
-    local ok_multi = match xz_decode(codec_append(x1, x2)) {
-        #badXz -> false, #corruptChecksum -> false, #limitExceeded -> false,
-        out -> codec_bytes_eq(out, codec_append(p1, p2))
-    };
-    local bad_crc = match xz_decode(flip_byte(x2, x2.len - 10)) {
-        #corruptChecksum -> true, _ -> false
-    };
-    local lim_ok = match xz_decode_limited(x2, 64, 100) {
-        #limitExceeded -> true, _ -> false
-    };
-    ok0 && ok1 && ok2 && ok_multi && bad_crc && lim_ok
-};
+/// Bit 2 (4): Verifies bzip2 round-trips (empty, uniform run, pattern, multi-stream),
+/// trailer tamper rejection, and bounded output cap enforcement.
+test_codec_bzip2() -> bool {
+  // Exercise empty input, single-byte RLE run (`"aaaaa"`), and mixed 256-byte pattern.
+  p0 = codec_empty();
+  p1 = [97, 97, 97, 97, 97];
+  p2 = mk_pattern(256);
+  b0 = bz2_encode(p0);
+  b1 = bz2_encode(p1);
+  b2 = bz2_encode(p2);
+  // Empty bzip2 stream (header + EOS magic + 0 CRC) must decode to 0 bytes.
+  ok0 = match bz2_decode(b0) {
+    #badBzip2 -> false,
+    #corruptChecksum -> false,
+    #limitExceeded -> false,
+    out -> out.len == 0,
+  };
+  // Uniform run exercises bzip2 RLE1 and single-symbol MTF paths.
+  ok1 = match bz2_decode(b1) {
+    #badBzip2 -> false,
+    #corruptChecksum -> false,
+    #limitExceeded -> false,
+    out -> codec_bytes_eq(out, p1),
+  };
+  // Mixed pattern exercises full BWT + MTF + canonical Huffman decoding.
+  ok2 = match bz2_decode(b2) {
+    #badBzip2 -> false,
+    #corruptChecksum -> false,
+    #limitExceeded -> false,
+    out -> codec_bytes_eq(out, p2),
+  };
+  // Multi-stream concatenated bzip2 files must decode seamlessly.
+  ok_multi = match bz2_decode(codec_append(b1, b2)) {
+    #badBzip2 -> false,
+    #corruptChecksum -> false,
+    #limitExceeded -> false,
+    out -> codec_bytes_eq(out, codec_append(p1, p2)),
+  };
+  // Flipping byte `len - 2` corrupts the stream trailer combined CRC-32.
+  bad_crc = match bz2_decode(flip_byte(b2, b2.len - 2)) {
+    #corruptChecksum -> true,
+    #badBzip2 -> true,
+    _ -> false,
+  };
+  // Uniform 1 KiB payload must fail closed under a 256-byte decode cap.
+  lim_ok = match bz2_decode_limited(bz2_encode(mk_zeros(1024)), 256, 1000) {
+    #limitExceeded -> true,
+    _ -> false,
+  };
+  ok0 && ok1 && ok2 && ok_multi && bad_crc && lim_ok
+}
 
-// Bit 4: TAR ustar + GNU longname, anti-path-traversal, checksum & entry-count guards.
-test_codec_tar() -> bool = {
-    local long_path = loop {
-        initial i = 0; initial out = [100, 105, 114, 47];
-        while i < 110;
-        out' = out.push(97 + (i mod 26));
-        i' = i + 1;
-    }.out;
-    local e1 = ArchiveEntry(path: [104, 101, 108, 108, 111, 46, 116, 120, 116], data: mk_pattern(80), is_dir: false);
-    local e2 = ArchiveEntry(path: long_path, data: [1, 2, 3, 4], is_dir: false);
-    local raw = tar_pack([e1, e2]) else #unsafeArchivePath -> codec_empty();
-    local lim = archive_limits_default();
-    local ok_rt = match tar_unpack(raw, lim) {
-        #badTar -> false, #corruptChecksum -> false, #unsafeArchivePath -> false, #limitExceeded -> false,
-        es -> es.len == 2
-            && match archive_find_entry(es, e1.path) { #notFound -> false, d -> codec_bytes_eq(d, e1.data) }
-            && match archive_find_entry(es, e2.path) { #notFound -> false, d -> codec_bytes_eq(d, e2.data) }
-    };
-    local bad_path = match tar_pack([ArchiveEntry(path: [46, 46, 47, 120], data: [1], is_dir: false)]) {
-        #unsafeArchivePath -> true, _ -> false
-    };
-    local abs_rej = !archive_validate_path([47, 101, 116, 99]) && !archive_validate_path([97, 0, 98]);
-    local bad_chk = match tar_unpack(flip_byte(raw, 150), lim) {
-        #corruptChecksum -> true, _ -> false
-    };
-    local bad_lim = match tar_unpack(raw, ArchiveLimits(max_uncompressed_bytes: 65536, max_compression_ratio: 100, max_entry_count: 1)) {
-        #limitExceeded -> true, _ -> false
-    };
-    ok_rt && bad_path && abs_rej && bad_chk && bad_lim
-};
+/// Bit 3 (8): Verifies XZ / LZMA2 round-trips, multi-stream concatenation, CRC-64
+/// integrity tamper detection, and output limit enforcement.
+test_codec_xz() -> bool {
+  // Exercise empty stream, short binary payload, and 300-byte patterned payload.
+  p0 = codec_empty();
+  p1 = [120, 122, 0, 255, 17];
+  p2 = mk_pattern(300);
+  x0 = xz_encode(p0);
+  x1 = xz_encode(p1);
+  x2 = xz_encode(p2);
+  // Empty XZ stream must round-trip cleanly to 0 bytes.
+  ok0 = match xz_decode(x0) {
+    #badXz -> false,
+    #corruptChecksum -> false,
+    #limitExceeded -> false,
+    out -> out.len == 0,
+  };
+  // Binary payload including NUL and 0xFF bytes must survive LZMA2 framing intact.
+  ok1 = match xz_decode(x1) {
+    #badXz -> false,
+    #corruptChecksum -> false,
+    #limitExceeded -> false,
+    out -> codec_bytes_eq(out, p1),
+  };
+  // Larger patterned payload verifies block check + index + footer parsing.
+  ok2 = match xz_decode(x2) {
+    #badXz -> false,
+    #corruptChecksum -> false,
+    #limitExceeded -> false,
+    out -> codec_bytes_eq(out, p2),
+  };
+  // Multi-stream concatenated XZ streams must decode end-to-end.
+  ok_multi = match xz_decode(codec_append(x1, x2)) {
+    #badXz -> false,
+    #corruptChecksum -> false,
+    #limitExceeded -> false,
+    out -> codec_bytes_eq(out, codec_append(p1, p2)),
+  };
+  // Flipping byte `len - 10` corrupts the XZ stream footer CRC-32.
+  bad_crc = match xz_decode(flip_byte(x2, x2.len - 10)) { #corruptChecksum -> true, _ -> false };
+  // 300-byte payload must fail closed when `max_out` is capped at 64 bytes.
+  lim_ok = match xz_decode_limited(x2, 64, 100) { #limitExceeded -> true, _ -> false };
+  ok0 && ok1 && ok2 && ok_multi && bad_crc && lim_ok
+}
 
-// Bit 5: ZIP Stored + Deflate, O(1) ZipIndex lookup, CRC & path-traversal guards.
-test_codec_zip() -> bool = {
-    local e1 = ArchiveEntry(path: [97, 46, 116, 120, 116], data: mk_pattern(160), is_dir: false);
-    local e2 = ArchiveEntry(path: [100, 47, 98, 46, 98, 105, 110], data: [9, 8, 7, 6, 5], is_dir: false);
-    local lim = archive_limits_default();
-    local zs = zip_pack([e1, e2], false)
-        else #unsafeArchivePath -> codec_empty()
-        else #limitExceeded -> codec_empty();
-    local zd = zip_pack([e1, e2], true)
-        else #unsafeArchivePath -> codec_empty()
-        else #limitExceeded -> codec_empty();
-    local ok_s = match zip_unpack(zs, lim) {
-        #badZip -> false, #corruptChecksum -> false,
-        #encryptedArchive -> false, #unsupportedMethod -> false, #unsafeArchivePath -> false,
-        #limitExceeded -> false,
-        es -> es.len == 2
-            && match archive_find_entry(es, e1.path) { #notFound -> false, d -> codec_bytes_eq(d, e1.data) }
-    };
-    local ok_d = match zip_open(zd, lim) {
-        #badZip -> false, #encryptedArchive -> false, #unsupportedMethod -> false,
-        #unsafeArchivePath -> false, #limitExceeded -> false,
-        zi -> {
-            local idx = zip_lookup_index(zi, e2.path);
-            local miss = zip_lookup_index(zi, [110, 111, 112, 101]);
-            idx == 1 && miss == -1 && match zip_extract_at(zi, idx, lim) {
-                #badZip -> false, #encryptedArchive -> false, #corruptChecksum -> false, #limitExceeded -> false,
-                out -> codec_bytes_eq(out, e2.data)
-            }
+/// Bit 4 (16): Verifies TAR ustar + GNU `'L'` longname (>100-byte path) round-trip,
+/// anti-path-traversal rejection, header checksum tamper, and entry-count cap.
+test_codec_tar() -> bool {
+  // Build a 114-byte path (`"dir/"` + 110 letters) to trigger GNU longname `'L'` emission.
+  long_path = loop {
+    initial i = 0;
+    initial .out = [100, 105, 114, 47];
+    while i < 110;
+    out' = out.push(97 + i mod 26);
+    i' = i + 1;
+  }.out;
+  // Pack one short ustar file (`"hello.txt"`) and one longname file (`> 100` bytes).
+  e1 = ArchiveEntry(path: [104, 101, 108, 108, 111, 46, 116, 120, 116], data: mk_pattern(80), is_dir: false);
+  e2 = ArchiveEntry(path: long_path, data: [1, 2, 3, 4], is_dir: false);
+  raw = tar_pack([e1, e2]) else #unsafeArchivePath -> codec_empty();
+  lim = archive_limits_default();
+  // Verify both entries unpack with exact paths and byte-for-byte payload equality.
+  ok_rt = match tar_unpack(raw, lim) {
+    #badTar -> false,
+    #corruptChecksum -> false,
+    #unsafeArchivePath -> false,
+    #limitExceeded -> false,
+    es -> es.len == 2
+      && match archive_find_entry(es, e1.path) { #notFound -> false, d -> codec_bytes_eq(d, e1.data) }
+      && match archive_find_entry(es, e2.path) { #notFound -> false, d -> codec_bytes_eq(d, e2.data) },
+  };
+  // Reject relative traversal (`"../x"`), leading `'/'`, and embedded NUL paths.
+  bad_path = match tar_pack([ArchiveEntry(path: [46, 46, 47, 120], data: [1], is_dir: false)]) {
+    #unsafeArchivePath -> true,
+    _ -> false,
+  };
+  abs_rej = !archive_validate_path([47, 101, 116, 99]) && !archive_validate_path([97, 0, 98]);
+  // Flipping byte 150 corrupts the octal checksum field in header 0.
+  bad_chk = match tar_unpack(flip_byte(raw, 150), lim) { #corruptChecksum -> true, _ -> false };
+  // Cap `max_entry_count = 1` to confirm 2-entry archive trips `#limitExceeded`.
+  lim1 = ArchiveLimits(max_uncompressed_bytes: 65536, max_compression_ratio: 100, max_entry_count: 1);
+  bad_lim = match tar_unpack(raw, lim1) { #limitExceeded -> true, _ -> false };
+  ok_rt && bad_path && abs_rej && bad_chk && bad_lim
+}
+
+/// Bit 5 (32): Verifies PKZIP Stored + DEFLATE round-trips, `O(1)` `ZipIndex` hit/miss
+/// lookup (`-1` on absent path), header/payload CRC tamper, and traversal rejection.
+test_codec_zip() -> bool {
+  // Build two entries (`"a.txt"` and `"d/b.bin"`) and pack both Stored and DEFLATE ZIPs.
+  e1 = ArchiveEntry(path: [97, 46, 116, 120, 116], data: mk_pattern(160), is_dir: false);
+  e2 = ArchiveEntry(path: [100, 47, 98, 46, 98, 105, 110], data: [9, 8, 7, 6, 5], is_dir: false);
+  lim = archive_limits_default();
+  zs = zip_pack([e1, e2], false)
+    else #unsafeArchivePath -> codec_empty()
+    else #limitExceeded -> codec_empty();
+  zd = zip_pack([e1, e2], true) else #unsafeArchivePath -> codec_empty() else #limitExceeded -> codec_empty();
+  // Verify full Stored archive extraction recovers both members accurately.
+  ok_s = match zip_unpack(zs, lim) {
+    #badZip -> false,
+    #corruptChecksum -> false,
+    #encryptedArchive -> false,
+    #unsupportedMethod -> false,
+    #unsafeArchivePath -> false,
+    #limitExceeded -> false,
+    es -> es.len == 2
+      && match archive_find_entry(es, e1.path) { #notFound -> false, d -> codec_bytes_eq(d, e1.data) },
+  };
+  // Verify `O(1)` hash-indexed lookup (hit at index `1`, miss at `-1`) and extraction.
+  ok_d = match zip_open(zd, lim) {
+    #badZip -> false,
+    #encryptedArchive -> false,
+    #unsupportedMethod -> false,
+    #unsafeArchivePath -> false,
+    #limitExceeded -> false,
+    zi -> {
+      idx = zip_lookup_index(zi, e2.path);
+      miss = zip_lookup_index(zi, [110, 111, 112, 101]);
+      idx == 1
+        && miss == -1
+        && match zip_extract_at(zi, idx, lim) {
+          #badZip -> false,
+          #encryptedArchive -> false,
+          #corruptChecksum -> false,
+          #limitExceeded -> false,
+          out -> codec_bytes_eq(out, e2.data),
         }
-    };
-    local bad_hdr_crc = match zip_unpack(flip_byte(zs, 16), lim) {
-        #corruptChecksum -> true, _ -> false
-    };
-    local bad_pay_crc = match zip_unpack(flip_byte(zs, 36), lim) {
-        #corruptChecksum -> true, _ -> false
-    };
-    local bad_path = match zip_pack([ArchiveEntry(path: [46, 46, 47, 112], data: [1], is_dir: false)], true) {
-        #unsafeArchivePath -> true, _ -> false
-    };
-    ok_s && ok_d && bad_hdr_crc && bad_pay_crc && bad_path
-};
+    },
+  };
+  // Tamper LFH CRC byte (offset 16) and Stored payload byte (offset 36).
+  bad_hdr_crc = match zip_unpack(flip_byte(zs, 16), lim) { #corruptChecksum -> true, _ -> false };
+  bad_pay_crc = match zip_unpack(flip_byte(zs, 36), lim) { #corruptChecksum -> true, _ -> false };
+  // Reject relative traversal (`"../p"`) at pack time with `#unsafeArchivePath`.
+  bad_path = match zip_pack([ArchiveEntry(path: [46, 46, 47, 112], data: [1], is_dir: false)], true) {
+    #unsafeArchivePath -> true,
+    _ -> false,
+  };
+  ok_s && ok_d && bad_hdr_crc && bad_pay_crc && bad_path
+}
 
-// Bit 6: RAR5 Stored + authentic Huffman/LZSS round-trips, CRC & path guards.
-test_codec_rar() -> bool = {
-    local e1 = ArchiveEntry(path: [114, 49, 46, 116, 120, 116], data: mk_pattern(180), is_dir: false);
-    local e2 = ArchiveEntry(path: [114, 50, 46, 98, 105, 110], data: [10, 20, 30, 40], is_dir: false);
-    local lim = archive_limits_default();
-    local rs = rar5_pack_stored([e1, e2]) else #unsafeArchivePath -> codec_empty();
-    local rl = rar5_pack_lzss([e1, e2])
-        else #unsafeArchivePath -> codec_empty()
-        else #limitExceeded -> codec_empty();
-    local ok_s = match rar_unpack(rs, lim) {
-        #badRar -> false, #corruptChecksum -> false, #encryptedArchive -> false,
-        #unsupportedRarMethod -> false, #unsafeArchivePath -> false, #limitExceeded -> false,
-        es -> es.len == 2
-            && match archive_find_entry(es, e1.path) { #notFound -> false, d -> codec_bytes_eq(d, e1.data) }
-    };
-    local ok_l = match rar_unpack(rl, lim) {
-        #badRar -> false, #corruptChecksum -> false, #encryptedArchive -> false,
-        #unsupportedRarMethod -> false, #unsafeArchivePath -> false, #limitExceeded -> false,
-        es -> es.len == 2
-            && match archive_find_entry(es, e1.path) { #notFound -> false, d -> codec_bytes_eq(d, e1.data) }
-            && match archive_find_entry(es, e2.path) { #notFound -> false, d -> codec_bytes_eq(d, e2.data) }
-    };
-    local bad_crc = match rar_unpack(flip_byte(rs, 10), lim) {
-        #corruptChecksum -> true, _ -> false
-    };
-    local bad_path = match rar5_pack_lzss([ArchiveEntry(path: [47, 120], data: [1], is_dir: false)]) {
-        #unsafeArchivePath -> true, _ -> false
-    };
-    ok_s && ok_l && bad_crc && bad_path
-};
+/// Bit 6 (64): Verifies RAR5 Stored and Method-1 Huffman/LZSS round-trips, header
+/// CRC tamper rejection, and leading-slash path-traversal blocking.
+test_codec_rar() -> bool {
+  // Build two entries (`"r1.txt"` and `"r2.bin"`) for RAR5 Stored and LZSS containers.
+  e1 = ArchiveEntry(path: [114, 49, 46, 116, 120, 116], data: mk_pattern(180), is_dir: false);
+  e2 = ArchiveEntry(path: [114, 50, 46, 98, 105, 110], data: [10, 20, 30, 40], is_dir: false);
+  lim = archive_limits_default();
+  rs = rar5_pack_stored([e1, e2]) else #unsafeArchivePath -> codec_empty();
+  rl = rar5_pack_lzss([e1, e2]) else #unsafeArchivePath -> codec_empty() else #limitExceeded -> codec_empty();
+  // Verify RAR5 Stored (method 0) round-trip preserves entry count and payload.
+  ok_s = match rar_unpack(rs, lim) {
+    #badRar -> false,
+    #corruptChecksum -> false,
+    #encryptedArchive -> false,
+    #unsupportedRarMethod -> false,
+    #unsafeArchivePath -> false,
+    #limitExceeded -> false,
+    es -> es.len == 2
+      && match archive_find_entry(es, e1.path) { #notFound -> false, d -> codec_bytes_eq(d, e1.data) },
+  };
+  // Verify RAR5 Method-1 canonical Huffman/LZSS round-trip recovers both entries exactly.
+  ok_l = match rar_unpack(rl, lim) {
+    #badRar -> false,
+    #corruptChecksum -> false,
+    #encryptedArchive -> false,
+    #unsupportedRarMethod -> false,
+    #unsafeArchivePath -> false,
+    #limitExceeded -> false,
+    es -> es.len == 2
+      && match archive_find_entry(es, e1.path) { #notFound -> false, d -> codec_bytes_eq(d, e1.data) }
+      && match archive_find_entry(es, e2.path) { #notFound -> false, d -> codec_bytes_eq(d, e2.data) },
+  };
+  // Flipping byte 10 corrupts the Main block header CRC-32 after the 8-byte RAR5 signature.
+  bad_crc = match rar_unpack(flip_byte(rs, 10), lim) { #corruptChecksum -> true, _ -> false };
+  // Reject absolute path (`"/x"`) at pack time with `#unsafeArchivePath`.
+  bad_path = match rar5_pack_lzss([ArchiveEntry(path: [47, 120], data: [1], is_dir: false)]) {
+    #unsafeArchivePath -> true,
+    _ -> false,
+  };
+  ok_s && ok_l && bad_crc && bad_path
+}
 
-// Bit 7: Compression facade magic sniffing + composable `.then(...)` pipelines.
-test_codec_compress_facade() -> bool = {
-    local msg = mk_pattern(140);
-    local gz = comp_encode(COMP_GZIP(), msg) else #unsupportedCompression -> codec_empty();
-    local bz = comp_encode(COMP_BZIP2(), msg) else #unsupportedCompression -> codec_empty();
-    local xz = comp_encode(COMP_XZ(), msg) else #unsupportedCompression -> codec_empty();
-    local det_ok = detect_compression(gz) == COMP_GZIP()
-        && detect_compression(bz) == COMP_BZIP2()
-        && detect_compression(xz) == COMP_XZ()
-        && detect_compression(msg) == COMP_NONE();
-    local auto_ok = match comp_decode_auto(gz, 65536, 100) {
-        #unsupportedCompression -> false, #badGzip -> false, #badBzip2 -> false,
-        #badXz -> false, #badDeflate -> false, #corruptChecksum -> false, #limitExceeded -> false,
-        out -> codec_bytes_eq(out, msg)
-    };
-    local pipe = comp_then(COMP_GZIP(), COMP_XZ());
-    local enc = comp_pipeline_encode(pipe, msg) else #unsupportedCompression -> codec_empty();
-    local pipe_ok = match comp_pipeline_decode(pipe, enc, 65536, 100) {
-        #unsupportedCompression -> false, #badGzip -> false, #badBzip2 -> false,
-        #badXz -> false, #badDeflate -> false, #corruptChecksum -> false, #limitExceeded -> false,
-        out -> codec_bytes_eq(out, msg)
-    };
-    det_ok && auto_ok && pipe_ok
-};
+/// Bit 7 (128): Verifies `detect_compression`, `comp_decode_auto`, and composable
+/// two-stage `comp_then(COMP_GZIP(), COMP_XZ())` pipelines.
+test_codec_compress_facade() -> bool {
+  msg = mk_pattern(140);
+  // Encode identical payload across gzip, bzip2, and xz to test magic sniffing.
+  gz = comp_encode(COMP_GZIP(), msg) else #unsupportedCompression -> codec_empty();
+  bz = comp_encode(COMP_BZIP2(), msg) else #unsupportedCompression -> codec_empty();
+  xz = comp_encode(COMP_XZ(), msg) else #unsupportedCompression -> codec_empty();
+  // Confirm `detect_compression` identifies all 3 compressed formats plus raw (`COMP_NONE`).
+  det_ok = detect_compression(gz) == COMP_GZIP()
+    && detect_compression(bz) == COMP_BZIP2()
+    && detect_compression(xz) == COMP_XZ()
+    && detect_compression(msg) == COMP_NONE();
+  // Auto-decode must sniff gzip magic and recover `msg` under bounded limits.
+  auto_ok = match comp_decode_auto(gz, 65536, 100) {
+    #unsupportedCompression -> false,
+    #badGzip -> false,
+    #badBzip2 -> false,
+    #badXz -> false,
+    #badDeflate -> false,
+    #corruptChecksum -> false,
+    #limitExceeded -> false,
+    out -> codec_bytes_eq(out, msg),
+  };
+  // Compose `gzip(xz(msg))` and verify lossless two-stage pipeline round-trip.
+  pipe = comp_then(COMP_GZIP(), COMP_XZ());
+  enc = comp_pipeline_encode(pipe, msg) else #unsupportedCompression -> codec_empty();
+  pipe_ok = match comp_pipeline_decode(pipe, enc, 65536, 100) {
+    #unsupportedCompression -> false,
+    #badGzip -> false,
+    #badBzip2 -> false,
+    #badXz -> false,
+    #badDeflate -> false,
+    #corruptChecksum -> false,
+    #limitExceeded -> false,
+    out -> codec_bytes_eq(out, msg),
+  };
+  det_ok && auto_ok && pipe_ok
+}
 
-local check_arch_roundtrip(kind: int, entries: [ArchiveEntry], target: ArchiveEntry) -> bool = {
-    local packed = archive_pack(kind, entries)
-        else #unsafeArchivePath -> codec_empty()
-        else #unsupportedArchive -> codec_empty()
-        else #unsupportedCompression -> codec_empty()
-        else #limitExceeded -> codec_empty();
-    detect_archive(packed) == kind && match archive_unpack_auto(packed, archive_limits_default()) {
-        #unsupportedArchive -> false, #unsupportedCompression -> false,
-        #unsupportedMethod -> false, #unsupportedRarMethod -> false,
-        #encryptedArchive -> false, #badGzip -> false, #badBzip2 -> false,
-        #badXz -> false, #badDeflate -> false, #badTar -> false,
-        #badZip -> false, #badRar -> false, #corruptChecksum -> false,
-        #unsafeArchivePath -> false, #limitExceeded -> false,
-        es -> match archive_find_entry(es, target.path) {
-            #notFound -> false,
-            d -> codec_bytes_eq(d, target.data),
-        },
+/// Packs `entries` as container `kind`, verifies `detect_archive` returns `kind`, and
+/// checks `archive_unpack_auto` recovers `target`'s exact payload bytes.
+local check_arch_roundtrip(kind: int, entries: [ArchiveEntry], target: ArchiveEntry) -> bool {
+  // Pack entries via unified facade, then auto-sniff and auto-unpack the container.
+  packed = archive_pack(kind, entries)
+    else #unsafeArchivePath -> codec_empty()
+    else #unsupportedArchive -> codec_empty()
+    else #unsupportedCompression -> codec_empty()
+    else #limitExceeded -> codec_empty();
+  // Require both exact magic tag detection and byte-exact target entry recovery.
+  detect_archive(packed) == kind
+    && match archive_unpack_auto(packed, archive_limits_default()) {
+      #unsupportedArchive -> false,
+      #unsupportedCompression -> false,
+      #unsupportedMethod -> false,
+      #unsupportedRarMethod -> false,
+      #encryptedArchive -> false,
+      #badGzip -> false,
+      #badBzip2 -> false,
+      #badXz -> false,
+      #badDeflate -> false,
+      #badTar -> false,
+      #badZip -> false,
+      #badRar -> false,
+      #corruptChecksum -> false,
+      #unsafeArchivePath -> false,
+      #limitExceeded -> false,
+      es -> match archive_find_entry(es, target.path) {
+        #notFound -> false,
+        d -> codec_bytes_eq(d, target.data),
+      },
     }
-};
+}
 
-// Bit 8: Unified archive facade (tar, tar.gz, tar.bz2, tar.xz, zip, rar5).
-test_codec_archive_facade() -> bool = {
-    local e1 = ArchiveEntry(path: [109, 97, 105, 110, 46, 122, 101, 100], data: mk_pattern(120), is_dir: false);
-    local e2 = ArchiveEntry(path: [100, 111, 99, 47, 97, 46, 109, 100], data: [104, 105, 33], is_dir: false);
-    local es = [e1, e2];
-    check_arch_roundtrip(ARCH_TAR(), es, e1)
-        && check_arch_roundtrip(ARCH_TAR_GZ(), es, e1)
-        && check_arch_roundtrip(ARCH_TAR_BZ2(), es, e1)
-        && check_arch_roundtrip(ARCH_TAR_XZ(), es, e1)
-        && check_arch_roundtrip(ARCH_ZIP(), es, e1)
-        && check_arch_roundtrip(ARCH_RAR5(), es, e1)
-};
+/// Bit 8 (256): Verifies unified `archive_pack` / `detect_archive` / `archive_unpack_auto`
+/// round-trips across all 6 writable container formats (`.tar`, `.tar.{gz,bz2,xz}`, `.zip`, `.rar`).
+test_codec_archive_facade() -> bool {
+  // Build two sample project files (`"main.zed"` and `"doc/a.md"`).
+  e1 = ArchiveEntry(path: [109, 97, 105, 110, 46, 122, 101, 100], data: mk_pattern(120), is_dir: false);
+  e2 = ArchiveEntry(path: [100, 111, 99, 47, 97, 46, 109, 100], data: [104, 105, 33], is_dir: false);
+  es = [e1, e2];
+  // Exercise every writable archive container format end-to-end.
+  check_arch_roundtrip(ARCH_TAR(), es, e1)
+    && check_arch_roundtrip(ARCH_TAR_GZ(), es, e1)
+    && check_arch_roundtrip(ARCH_TAR_BZ2(), es, e1)
+    && check_arch_roundtrip(ARCH_TAR_XZ(), es, e1)
+    && check_arch_roundtrip(ARCH_ZIP(), es, e1)
+    && check_arch_roundtrip(ARCH_RAR5(), es, e1)
+}
 
-/// Runs all 9 codec/archive test groups and returns bitmask `511` (`0x1ff`) when all pass.
-test_all_codec_archives_integrated() -> int =
-    (if test_codec_checksums() { 1 } else { 0 })
-        + (if test_codec_deflate_gzip() { 2 } else { 0 })
-        + (if test_codec_bzip2() { 4 } else { 0 })
-        + (if test_codec_xz() { 8 } else { 0 })
-        + (if test_codec_tar() { 16 } else { 0 })
-        + (if test_codec_zip() { 32 } else { 0 })
-        + (if test_codec_rar() { 64 } else { 0 })
-        + (if test_codec_compress_facade() { 128 } else { 0 })
-        + (if test_codec_archive_facade() { 256 } else { 0 });
+/// Runs all 9 codec/archive test groups and combines their pass booleans into a
+/// 9-bit diagnostic bitmask (`0x1ff` = `511` when all 9 groups pass).
+test_all_codec_archives_integrated() -> int {
+  // Evaluate each test group independently so bit positions diagnose any failure.
+  b0 = if test_codec_checksums() { 1 } else { 0 };
+  b1 = if test_codec_deflate_gzip() { 2 } else { 0 };
+  b2 = if test_codec_bzip2() { 4 } else { 0 };
+  b3 = if test_codec_xz() { 8 } else { 0 };
+  b4 = if test_codec_tar() { 16 } else { 0 };
+  b5 = if test_codec_zip() { 32 } else { 0 };
+  b6 = if test_codec_rar() { 64 } else { 0 };
+  b7 = if test_codec_compress_facade() { 128 } else { 0 };
+  b8 = if test_codec_archive_facade() { 256 } else { 0 };
+  b0 + b1 + b2 + b3 + b4 + b5 + b6 + b7 + b8
+} test { () -> 511 }
 
-// Byte-level oracle entrypoints for bidirectional host-tool differential verification.
+// --- Byte-Level JIT Oracle Entrypoints (exact Rust host-parity ABI contracts) ---
+
+/// JIT bridge encoding raw bytes `d` to gzip for `/usr/bin/gunzip` cross-checks.
 jit_gz_enc(d: [int]) -> [int] = gz_encode(d);
+
+/// JIT bridge decoding host `/usr/bin/gzip` bytes `d` (sentinels `>= 256` mark errors).
 jit_gz_dec(d: [int]) -> [int] = match gz_decode(d) {
-    #badGzip -> [256], #corruptChecksum -> [258], #limitExceeded -> [259], out -> out
+  #badGzip -> [256],
+  #corruptChecksum -> [258],
+  #limitExceeded -> [259],
+  out -> out,
 };
+
+/// JIT bridge decoding gzip with explicit `(mo, mr)` limits (`-1`/`-3`/`-4` error codes).
 jit_gz_dec_lim(d: [int], mo: int, mr: int) -> int = match gz_decode_limited(d, mo, mr) {
-    #badGzip -> -1, #corruptChecksum -> -3, #limitExceeded -> -4, out -> out.len
+  #badGzip -> -1,
+  #corruptChecksum -> -3,
+  #limitExceeded -> -4,
+  out -> out.len,
 };
+
+/// JIT bridge encoding raw bytes `d` to bzip2 for `/usr/bin/bunzip2` cross-checks.
 jit_bz2_enc(d: [int]) -> [int] = bz2_encode(d);
+
+/// JIT bridge decoding host `/usr/bin/bzip2` bytes `d` (sentinels `>= 256` mark errors).
 jit_bz2_dec(d: [int]) -> [int] = match bz2_decode(d) {
-    #badBzip2 -> [256], #corruptChecksum -> [257], #limitExceeded -> [258], out -> out
+  #badBzip2 -> [256],
+  #corruptChecksum -> [257],
+  #limitExceeded -> [258],
+  out -> out,
 };
+
+/// JIT bridge decoding bzip2 with explicit `(mo, mr)` limits (`-1`/`-3`/`-4` error codes).
 jit_bz2_dec_lim(d: [int], mo: int, mr: int) -> int = match bz2_decode_limited(d, mo, mr) {
-    #badBzip2 -> -1, #corruptChecksum -> -3, #limitExceeded -> -4, out -> out.len
+  #badBzip2 -> -1,
+  #corruptChecksum -> -3,
+  #limitExceeded -> -4,
+  out -> out.len,
 };
+
+/// JIT bridge encoding raw bytes `d` to XZ/LZMA2 for `/usr/bin/unxz` cross-checks.
 jit_xz_enc(d: [int]) -> [int] = xz_encode(d);
+
+/// JIT bridge decoding host `/usr/bin/xz` bytes `d` (sentinels `>= 256` mark errors).
 jit_xz_dec(d: [int]) -> [int] = match xz_decode(d) {
-    #badXz -> [256], #corruptChecksum -> [257], #limitExceeded -> [258], out -> out
+  #badXz -> [256],
+  #corruptChecksum -> [257],
+  #limitExceeded -> [258],
+  out -> out,
 };
+
+/// JIT bridge decoding XZ/LZMA2 with explicit `(mo, mr)` limits (`-1`/`-3`/`-4` error codes).
 jit_xz_dec_lim(d: [int], mo: int, mr: int) -> int = match xz_decode_limited(d, mo, mr) {
-    #badXz -> -1, #corruptChecksum -> -3, #limitExceeded -> -4, out -> out.len
+  #badXz -> -1,
+  #corruptChecksum -> -3,
+  #limitExceeded -> -4,
+  out -> out.len,
 };
-jit_tar_pack_one(p: [int], d: [int]) -> [int] =
-    tar_pack([ArchiveEntry(path: p, data: d, is_dir: false)]) else #unsafeArchivePath -> [260];
-jit_tar_wrap_pack(ck: int, p: [int], d: [int]) -> [int] =
-    arch_tar_wrapped_pack(ck, [ArchiveEntry(path: p, data: d, is_dir: false)])
-        else #unsafeArchivePath -> [260] else #unsupportedCompression -> [261];
-jit_zip_pack_one(p: [int], d: [int], def_flag: int) -> [int] =
-    zip_pack([ArchiveEntry(path: p, data: d, is_dir: false)], def_flag != 0)
-        else #unsafeArchivePath -> [260]
-        else #limitExceeded -> [261];
+
+/// JIT bridge packing one regular file `(p, d)` into a canonical POSIX ustar tar archive.
+jit_tar_pack_one(p: [int], d: [int]) -> [int] = tar_pack([ArchiveEntry(path: p, data: d, is_dir: false)])
+  else #unsafeArchivePath -> [260];
+
+/// JIT bridge packing one file `(p, d)` into a `ck`-compressed tarball (`.tar.{gz,bz2,xz}`).
+jit_tar_wrap_pack(ck: int, p: [int], d: [int]) -> [int] = arch_tar_wrapped_pack(
+  ck,
+  [ArchiveEntry(path: p, data: d, is_dir: false)],
+)
+  else #unsafeArchivePath -> [260]
+  else #unsupportedCompression -> [261];
+
+/// JIT bridge packing one file `(p, d)` into PKZIP (`def_flag: int` preserved for Rust ABI:
+/// `0` = Stored, non-zero = DEFLATE).
+jit_zip_pack_one(p: [int], d: [int], def_flag: int) -> [int] = zip_pack(
+  [ArchiveEntry(path: p, data: d, is_dir: false)],
+  def_flag != 0,
+)
+  else #unsafeArchivePath -> [260]
+  else #limitExceeded -> [261];
+
+/// JIT bridge packing one file `(p, d)` into DEFLATE-compressed PKZIP.
 jit_zip_pack_one_def(p: [int], d: [int]) -> [int] = jit_zip_pack_one(p, d, 1);
-jit_comp_dec_lim(kind: int, raw: [int], mo: int, mr: int) -> int =
-    match comp_decode_limited(kind, raw, mo, mr) {
-        #unsupportedCompression -> -2, #badGzip -> -6, #badBzip2 -> -7,
-        #badXz -> -8, #badDeflate -> -9, #corruptChecksum -> -13, #limitExceeded -> -15,
-        out -> out.len,
-    };
-jit_def_enc(d: [int]) -> [int] =
-    comp_encode(COMP_DEFLATE(), d) else #unsupportedCompression -> [257];
-jit_rar5_pack_lzss_one(p: [int], d: [int]) -> [int] =
-    rar5_pack_lzss([ArchiveEntry(path: p, data: d, is_dir: false)])
-        else #unsafeArchivePath -> [260]
-        else #limitExceeded -> [261];
-jit_rar5_check_3byte_frame() -> int =
-    match rar5_frame_lzss_block(codec_zeros(129), codec_zeros(65410), 0) {
-        #limitExceeded -> -1,
-        blk -> {
-            local bflags = codec_get_u8(blk, 0);
-            local csum = codec_get_u8(blk, 1);
-            local s0 = codec_get_u8(blk, 2);
-            local s1 = codec_get_u8(blk, 3);
-            local s2 = codec_get_u8(blk, 4);
-            local sz = s0 + s1 * 256 + s2 * 65536;
-            local want_c = bitXor(bitXor(bitXor(bitXor(90, bflags), s0), s1), s2);
-            if bitAnd(shr(bflags, 3), 3) == 2 && csum == want_c && sz == 65539 && blk.len == 65544 {
-                1
-            } else {
-                0
-            }
-        },
-    };
-jit_arch_find(raw: [int], target: [int]) -> [int] =
-    match archive_unpack_auto(raw, archive_limits_default()) {
-        #unsupportedArchive -> [256], #unsupportedCompression -> [257], #unsupportedMethod -> [258],
-        #unsupportedRarMethod -> [259], #encryptedArchive -> [260], #badGzip -> [261],
-        #badBzip2 -> [262], #badXz -> [263], #badDeflate -> [264], #badTar -> [265],
-        #badZip -> [266], #badRar -> [267], #corruptChecksum -> [268],
-        #unsafeArchivePath -> [269], #limitExceeded -> [270],
-        es -> archive_find_entry(es, target) else #notFound -> [271],
-    };
-jit_arch_err(raw: [int]) -> int =
-    match archive_unpack_auto(raw, archive_limits_default()) {
-        #unsupportedArchive -> -1, #unsupportedCompression -> -2, #unsupportedMethod -> -3,
-        #unsupportedRarMethod -> -4, #encryptedArchive -> -5, #badGzip -> -6,
-        #badBzip2 -> -7, #badXz -> -8, #badDeflate -> -9, #badTar -> -10,
-        #badZip -> -11, #badRar -> -12, #corruptChecksum -> -13,
-        #unsafeArchivePath -> -14, #limitExceeded -> -15,
-        es -> es.len,
-    };
+
+/// JIT bridge decoding stream `raw` as compression `kind` under `(mo, mr)` limits,
+/// mapping each error atom to its exact Rust hardening contract code.
+jit_comp_dec_lim(kind: int, raw: [int], mo: int, mr: int) -> int = match comp_decode_limited(
+  kind,
+  raw,
+  mo,
+  mr,
+) {
+  #unsupportedCompression -> -2,
+  #badGzip -> -6,
+  #badBzip2 -> -7,
+  #badXz -> -8,
+  #badDeflate -> -9,
+  #corruptChecksum -> -13,
+  #limitExceeded -> -15,
+  out -> out.len,
+};
+
+/// JIT bridge encoding raw bytes `d` as raw RFC 1951 DEFLATE for trailing-byte tests.
+jit_def_enc(d: [int]) -> [int] = comp_encode(COMP_DEFLATE(), d) else #unsupportedCompression -> [257];
+
+/// JIT bridge packing one file `(p, d)` into a Method-1 LZSS/Huffman RAR5 archive.
+jit_rar5_pack_lzss_one(p: [int], d: [int]) -> [int] = rar5_pack_lzss(
+  [ArchiveEntry(path: p, data: d, is_dir: false)],
+)
+  else #unsafeArchivePath -> [260]
+  else #limitExceeded -> [261];
+
+/// JIT regression probe verifying 3-byte RAR5 `0x5A` block framing (`body_sz >= 65536`)
+/// without 16-bit size wrap-around; returns `1` on exact framing match.
+jit_rar5_check_3byte_frame() -> int = match rar5_frame_lzss_block(codec_zeros(129), codec_zeros(65410), 0) {
+  #limitExceeded -> -1,
+  blk -> {
+    // Expect 3-byte size mode (`bits 3..4 == 2`), exact `0x5A` XOR checksum, and size 65539.
+    bflags = codec_get_u8(blk, 0);
+    csum = codec_get_u8(blk, 1);
+    s0 = codec_get_u8(blk, 2);
+    s1 = codec_get_u8(blk, 3);
+    s2 = codec_get_u8(blk, 4);
+    sz = s0 + s1 * 256 + s2 * 65536;
+    want_c = bitXor(bitXor(bitXor(bitXor(90, bflags), s0), s1), s2);
+    // Total framed length must equal 5-byte header + 129-byte table + 65410-byte payload = 65544.
+    if bitAnd(shr(bflags, 3), 3) == 2 && csum == want_c && sz == 65539 && blk.len == 65544 { 1 } else { 0 }
+  },
+};
+
+/// JIT bridge auto-unpacking archive `raw` and returning entry `target`'s payload bytes
+/// (or non-byte sentinel `[256..=271]` on fail-closed error).
+jit_arch_find(raw: [int], target: [int]) -> [int] = match archive_unpack_auto(raw, archive_limits_default()) {
+  // Each error atom maps to a distinct sentinel `>= 256` outside the valid `0..=255` byte range.
+  #unsupportedArchive -> [256],
+  #unsupportedCompression -> [257],
+  #unsupportedMethod -> [258],
+  #unsupportedRarMethod -> [259],
+  #encryptedArchive -> [260],
+  #badGzip -> [261],
+  #badBzip2 -> [262],
+  #badXz -> [263],
+  #badDeflate -> [264],
+  #badTar -> [265],
+  #badZip -> [266],
+  #badRar -> [267],
+  #corruptChecksum -> [268],
+  #unsafeArchivePath -> [269],
+  #limitExceeded -> [270],
+  es -> archive_find_entry(es, target) else #notFound -> [271],
+};
+
+/// JIT bridge auto-unpacking archive `raw` and mapping every fail-closed error atom to
+/// its exact negative contract code (`-1..=-15`) or returning `es.len` on success.
+jit_arch_err(raw: [int]) -> int = match archive_unpack_auto(raw, archive_limits_default()) {
+  // Stable negative error contract verified by `r9_libzed_compression/hardening.rs`.
+  #unsupportedArchive -> -1,
+  #unsupportedCompression -> -2,
+  #unsupportedMethod -> -3,
+  #unsupportedRarMethod -> -4,
+  #encryptedArchive -> -5,
+  #badGzip -> -6,
+  #badBzip2 -> -7,
+  #badXz -> -8,
+  #badDeflate -> -9,
+  #badTar -> -10,
+  #badZip -> -11,
+  #badRar -> -12,
+  #corruptChecksum -> -13,
+  #unsafeArchivePath -> -14,
+  #limitExceeded -> -15,
+  es -> es.len,
+};
+
+/// JIT bridge exposing `detect_archive` for host magic-detection assertions.
 jit_detect_arch(raw: [int]) -> int = detect_archive(raw);

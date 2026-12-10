@@ -1,0 +1,348 @@
+// Verification and live hardware-PMU scaling benchmark suite for `src.sys.pmu` (`R8-00/pmu-port`).
+//
+// Verifies capability denial (`deny_all`, `@pure`, `@cryptosafe` -> `#pmuUnavailable`), generational handle
+// lifecycle / ABA safety / idempotent double-close / 64-handle limit / zero FD leaks, `#pmuMultiplexed`
+// fail-closed rejection, `ExpectZero` / `MustAllocate` / `AnyBytes` heap checks, exact `1x -> 8x` scaling
+// verdicts + negative controls, benchmark name classification, JSON output, and real Linux
+// `PERF_COUNT_HW_INSTRUCTIONS` execution via `zedc bench --dot-assign --require-pmu`.
+
+import src.sys.pmu.{
+  PmuHandle,
+  PmuSample,
+  ScalingInput,
+  bench_class_name,
+  bench_classify_name,
+  bench_eval_samples,
+  bench_eval_scaling,
+  bench_hard_limit_ratio_x10,
+  bench_o1_limit_ratio_x10,
+  bench_ologn_limit_ratio_x10,
+  bench_preferred_ratio_x10,
+  bench_scale_factor,
+  bench_verdict_code,
+  bench_verdict_name,
+  bench_verdict_passed,
+  format_bench_verdict_json,
+  pmu_cap_allowed,
+  pmu_cap_deny_all,
+  pmu_cap_grant,
+  pmu_cap_with_scope,
+  pmu_check_leak_free,
+  pmu_delta_bytes,
+  pmu_max_open_handles,
+  pmu_port_close,
+  pmu_port_heap_alloc_bytes,
+  pmu_port_heap_live_objects,
+  pmu_port_new,
+  pmu_port_open,
+  pmu_port_open_count,
+  pmu_port_record_heap,
+  pmu_port_start,
+  pmu_port_stop_read,
+  pmu_port_with_samples,
+  pmu_validate_sample,
+};
+
+// --- 1. Capability Denial (`deny_all`, `@pure`, `@cryptosafe` -> `#pmuUnavailable`) ---
+
+/// Verifies that ungranted, `@pure`, and `@cryptosafe` capabilities fail closed on all 6 PMU/heap ops.
+test_pmu_cap_and_pure_cryptosafe_denial() -> bool {
+  c_grant = pmu_cap_grant();
+  c_deny = pmu_cap_deny_all();
+  c_pure = pmu_cap_with_scope(c_grant, true, false);
+  c_crypto = pmu_cap_with_scope(c_grant, false, true);
+  c_both = pmu_cap_with_scope(c_grant, true, true);
+  dummy_h = PmuHandle(slot: 0, generation: 1);
+
+  p_deny = pmu_port_new(c_deny);
+  p_pure = pmu_port_new(c_pure);
+  p_crypto = pmu_port_new(c_crypto);
+
+  deny_all_fail = pmu_port_open(p_deny) is #pmuUnavailable
+    && pmu_port_start(p_deny, dummy_h) is #pmuUnavailable
+    && pmu_port_stop_read(p_deny, dummy_h) is #pmuUnavailable
+    && pmu_port_close(p_deny, dummy_h) is #pmuUnavailable
+    && pmu_port_heap_alloc_bytes(p_deny) is #pmuUnavailable
+    && pmu_port_heap_live_objects(p_deny) is #pmuUnavailable;
+  pure_fail = pmu_port_open(p_pure) is #pmuUnavailable
+    && pmu_port_heap_alloc_bytes(p_pure) is #pmuUnavailable
+    && pmu_port_heap_live_objects(p_pure) is #pmuUnavailable;
+  crypto_fail = pmu_port_open(p_crypto) is #pmuUnavailable
+    && pmu_port_heap_alloc_bytes(p_crypto) is #pmuUnavailable
+    && pmu_port_heap_live_objects(p_crypto) is #pmuUnavailable;
+
+  pmu_cap_allowed(c_grant)
+    && !pmu_cap_allowed(c_deny)
+    && !pmu_cap_allowed(c_pure)
+    && !pmu_cap_allowed(c_crypto)
+    && !pmu_cap_allowed(c_both)
+    && deny_all_fail
+    && pure_fail
+    && crypto_fail
+}
+
+// --- 2. Handle Lifecycle, Idempotent Double-Close, ABA Safety, & 64-Handle Cap ---
+
+/// Verifies open/start/stop_read/close, idempotent double-close, ABA stale-handle rejection, 64-handle
+/// saturation (`MAX_OPEN_PMU_HANDLES`), and zero leaked open handles on teardown.
+test_pmu_handle_lifecycle_aba_and_limit() -> bool {
+  s_ok = PmuSample(count: 4200, time_enabled: 2000, time_running: 2000);
+  p0 = pmu_port_with_samples(pmu_port_new(pmu_cap_grant()), [s_ok]);
+  (p1, h1) = match pmu_port_open(p0) { #pmuUnavailable -> (p0, PmuHandle(slot: 0, generation: 1)), oh -> oh };
+  // Reading before `start` fails closed; starting, reading, closing, double-closing succeed.
+  pre_start_fail = pmu_port_stop_read(p1, h1) is #pmuUnavailable;
+  p2 = pmu_port_start(p1, h1) else #pmuUnavailable -> p1;
+  (p3, cnt) = match pmu_port_stop_read(p2, h1) {
+    #pmuUnavailable -> (p2, 0),
+    #pmuMultiplexed -> (p2, 0),
+    pr -> pr,
+  };
+  p4 = pmu_port_close(p3, h1) else #pmuUnavailable -> p3;
+  // Double-close on the same retired generation is idempotent; starting closed handle fails.
+  p5 = pmu_port_close(p4, h1) else #pmuUnavailable -> p4;
+  closed_start_fail = pmu_port_start(p5, h1) is #pmuUnavailable;
+
+  // Reopen reuses slot 0 with generation 2; stale handle `h1` (gen 1) must fail closed (ABA!).
+  (p6, h2) = match pmu_port_open(p5) { #pmuUnavailable -> (p5, PmuHandle(slot: 0, generation: 1)), oh -> oh };
+  aba_blocked = pmu_port_close(p6, h1) is #pmuUnavailable && pmu_port_start(p6, h1) is #pmuUnavailable;
+  p7 = pmu_port_close(p6, h2) else #pmuUnavailable -> p6;
+
+  // Fill all 64 slots, verify 65th open fails closed, then close all 64 leaving 0 open handles.
+  fill = loop i {
+    initial .cur = pmu_port_new(pmu_cap_grant());
+    initial .hs: [PmuHandle] = [];
+    while i < pmu_max_open_handles();
+    match pmu_port_open(cur) {
+      #pmuUnavailable -> {
+        break;
+      },
+      oh -> {
+        cur' = oh[0];
+        hs' = hs.push(oh[1]);
+      },
+    };
+  };
+  cap_full_blocked = pmu_port_open(fill.cur) is #pmuUnavailable;
+  drained = loop i {
+    initial .cur = fill.cur;
+    while i < fill.hs.len;
+    h = fill.hs[i] else #outOfBounds -> h1;
+    cur' = pmu_port_close(cur, h) else #pmuUnavailable -> cur;
+  }.cur;
+
+  pre_start_fail
+    && cnt == 4200
+    && pmu_port_open_count(p4) == 0
+    && pmu_port_open_count(p5) == 0
+    && closed_start_fail
+    && h2.slot == 0
+    && h2.generation == 2
+    && aba_blocked
+    && pmu_port_open_count(p7) == 0
+    && pmu_port_open_count(fill.cur) == 64
+    && cap_full_blocked
+    && pmu_port_open_count(drained) == 0
+}
+
+// --- 3. Kernel Multiplexing Rejection & Heap Telemetry Accounting ---
+
+/// Verifies `#pmuMultiplexed` rejection on partial or zero `time_running` plus `heap_alloc_bytes` and
+/// `heap_live_objects` telemetry queries.
+test_pmu_multiplexing_and_heap_telemetry() -> bool {
+  s_partial = PmuSample(count: 1000, time_enabled: 1000, time_running: 750);
+  s_zero = PmuSample(count: 1000, time_enabled: 1000, time_running: 0);
+  s_clean = PmuSample(count: 1500, time_enabled: 1000, time_running: 1000);
+
+  p0 = pmu_port_with_samples(pmu_port_new(pmu_cap_grant()), [s_partial, s_zero, s_clean]);
+  (p1, h) = match pmu_port_open(p0) { #pmuUnavailable -> (p0, PmuHandle(slot: 0, generation: 1)), oh -> oh };
+  p2 = pmu_port_start(p1, h) else #pmuUnavailable -> p1;
+  mux_partial = pmu_port_stop_read(p2, h) is #pmuMultiplexed;
+
+  p_heap0 = pmu_port_record_heap(p1, 1024, 3);
+  b0 = pmu_port_heap_alloc_bytes(p_heap0) else #pmuUnavailable -> 0;
+  l0 = pmu_port_heap_live_objects(p_heap0) else #pmuUnavailable -> 99;
+  p_heap1 = pmu_port_record_heap(p_heap0, 512, 0);
+  b1 = pmu_port_heap_alloc_bytes(p_heap1) else #pmuUnavailable -> 0;
+  l1 = pmu_port_heap_live_objects(p_heap1) else #pmuUnavailable -> 99;
+
+  pmu_validate_sample(s_partial) is #pmuMultiplexed
+    && pmu_validate_sample(s_zero) is #pmuMultiplexed
+    && (pmu_validate_sample(s_clean) else #pmuMultiplexed -> 0) == 1500
+    && mux_partial
+    && b0 == 1024
+    && l0 == 3
+    && b1 == 1536
+    && l1 == 0
+    && pmu_delta_bytes(b0, b1) == 512
+    && pmu_check_leak_free(0, l1)
+    && !pmu_check_leak_free(0, l0)
+}
+
+// --- 4. Exact `1x -> 8x` Scaling Verdicts & Fail-Closed Negative Controls ---
+
+/// Verifies every `1x -> 8x` threshold (`<= 1.5x` O(1), `<= 2.0x` O(log n), `<= 9.0x` preferred, `< 10.5x`
+/// hard cap) and negative controls (quadratic work, 1-byte `ExpectZero`, zero `MustAllocate`, heap leak, zero
+/// work, and multiplexed samples).
+test_pmu_scaling_verdicts_and_negatives() -> bool {
+  // Positive passing regimes:
+  v_o1 = bench_eval_scaling(
+    ScalingInput(small_work: 1000, large_work: 1500, small_bytes: 0, large_bytes: 0, live_after: 0),
+    #o1,
+    #expectZero,
+  );
+  v_log = bench_eval_scaling(
+    ScalingInput(small_work: 1000, large_work: 2000, small_bytes: 0, large_bytes: 0, live_after: 0),
+    #ologn,
+    #expectZero,
+  );
+  v_lin_pref = bench_eval_scaling(
+    ScalingInput(small_work: 1000, large_work: 8200, small_bytes: 256, large_bytes: 2048, live_after: 0),
+    #linear,
+    #mustAllocate,
+  );
+  v_nlogn_hard = bench_eval_scaling(
+    ScalingInput(small_work: 1000, large_work: 9800, small_bytes: 100, large_bytes: 800, live_after: 0),
+    #nlogn,
+    #mustAllocate,
+  );
+
+  // Negative controls (MUST fail closed):
+  v_quad = bench_eval_scaling(
+    ScalingInput(small_work: 1000, large_work: 64000, small_bytes: 0, large_bytes: 0, live_after: 0),
+    #linear,
+    #expectZero,
+  );
+  v_o1_over = bench_eval_scaling(
+    ScalingInput(small_work: 1000, large_work: 1501, small_bytes: 0, large_bytes: 0, live_after: 0),
+    #o1,
+    #expectZero,
+  );
+  v_log_over = bench_eval_scaling(
+    ScalingInput(small_work: 1000, large_work: 2001, small_bytes: 0, large_bytes: 0, live_after: 0),
+    #ologn,
+    #expectZero,
+  );
+  v_alloc_zero = bench_eval_scaling(
+    ScalingInput(small_work: 1000, large_work: 1000, small_bytes: 0, large_bytes: 1, live_after: 0),
+    #o1,
+    #expectZero,
+  );
+  v_must_zero = bench_eval_scaling(
+    ScalingInput(small_work: 1000, large_work: 8000, small_bytes: 0, large_bytes: 0, live_after: 0),
+    #linear,
+    #mustAllocate,
+  );
+  v_bytes_reg = bench_eval_scaling(
+    ScalingInput(small_work: 1000, large_work: 8000, small_bytes: 100, large_bytes: 1050, live_after: 0),
+    #linear,
+    #mustAllocate,
+  );
+  v_zero_work = bench_eval_scaling(
+    ScalingInput(small_work: 0, large_work: 1000, small_bytes: 0, large_bytes: 0, live_after: 0),
+    #linear,
+    #anyBytes,
+  );
+  v_leak = bench_eval_scaling(
+    ScalingInput(small_work: 1000, large_work: 1000, small_bytes: 0, large_bytes: 0, live_after: 1),
+    #o1,
+    #expectZero,
+  );
+  v_mux = bench_eval_samples(
+    PmuSample(count: 1000, time_enabled: 500, time_running: 500),
+    PmuSample(count: 8000, time_enabled: 4000, time_running: 3500),
+    0,
+    0,
+    0,
+    #linear,
+    #expectZero,
+  );
+
+  bench_scale_factor() == 8
+    && bench_preferred_ratio_x10() == 90
+    && bench_hard_limit_ratio_x10() == 105
+    && bench_o1_limit_ratio_x10() == 15
+    && bench_ologn_limit_ratio_x10() == 20
+    && v_o1 is #passPreferred
+    && v_log is #passPreferred
+    && v_lin_pref is #passPreferred
+    && v_nlogn_hard is #passHardCap
+    && bench_verdict_passed(v_o1)
+    && bench_verdict_passed(v_nlogn_hard)
+    && bench_verdict_code(v_o1) == 0
+    && v_quad is #failWorkRegression
+    && v_o1_over is #failWorkRegression
+    && v_log_over is #failWorkRegression
+    && v_alloc_zero is #failUnexpectedAlloc
+    && v_must_zero is #failZeroAlloc
+    && v_bytes_reg is #failBytesRegression
+    && v_zero_work is #failZeroWork
+    && v_leak is #failHeapLeak
+    && v_mux is #failPmuMultiplexed
+    && !bench_verdict_passed(v_quad)
+    && bench_verdict_code(v_quad) == 1
+    && bench_verdict_code(v_alloc_zero) == 3
+    && bench_verdict_code(v_leak) == 6
+    && bench_verdict_code(v_mux) == 8
+}
+
+// --- 5. Benchmark Name Classifier & RFC 8259 JSON Report ---
+
+/// Verifies `bench_classify_name` across all naming conventions and deterministic JSON rendering.
+test_bench_classify_and_json_report() -> bool {
+  (c1, b1) = bench_classify_name("bench_o1_lookup");
+  (c2, b2) = bench_classify_name("bench_ologn_zero_search");
+  (c3, b3) = bench_classify_name("bench_log_tree");
+  (c4, b4) = bench_classify_name("bench_zero_sum");
+  (c5, b5) = bench_classify_name("bench_alloc_vec");
+  (c6, b6) = bench_classify_name("bench_generic");
+
+  inp = ScalingInput(small_work: 1000, large_work: 8100, small_bytes: 64, large_bytes: 512, live_after: 0);
+  js = format_bench_verdict_json("bench_alloc_vec", #linear, inp, #passPreferred);
+
+  c1 is #o1
+    && b1 is #expectZero
+    && c2 is #ologn
+    && b2 is #expectZero
+    && c3 is #ologn
+    && b3 is #anyBytes
+    && c4 is #linear
+    && b4 is #expectZero
+    && c5 is #linear
+    && b5 is #mustAllocate
+    && c6 is #linear
+    && b6 is #anyBytes
+    && bench_class_name(#nlogn) == "O(n log n)"
+    && bench_verdict_name(#passPreferred) == "pass_preferred"
+    && len(js) > 80
+}
+
+// --- 6. Real Hardware-PMU Scaling Benchmarks (`zedc bench --dot-assign --require-pmu`) ---
+
+/// Tail-recursive zero-alloc `O(log n)` bit-length helper for live hardware PMU benchmarking.
+local bitlen_rec(k: int, acc: int) -> int = if k <= 1 then acc else bitlen_rec(shr(k, 1), acc + 1);
+
+/// Tail-recursive zero-alloc `O(n)` arithmetic sum helper for live hardware PMU benchmarking.
+local sum_rec(i: int, n: int, acc: int) -> int = if i >= n then acc else sum_rec(i + 1, n, acc + i);
+
+/// `O(1)` `ExpectZero` hardware-PMU benchmark exercising `src.sys.pmu` scalar telemetry helpers (`0 -> 0 B`,
+/// `<= 1.5x`).
+bench_o1_pmu_verdict(n: int) -> int {
+  leak_bit = if pmu_check_leak_free(0, 0) then 1 else 0;
+  pmu_delta_bytes(100, 356) + bench_scale_factor() + bench_preferred_ratio_x10() + leak_bit + (n - n)
+}
+
+/// `O(log n)` `ExpectZero` hardware-PMU benchmark (`0 -> 0 B`, `<= 2.0x`).
+bench_ologn_zero_bitlen(n: int) -> int = bitlen_rec(max(1, n), 0);
+
+/// `O(n)` `ExpectZero` hardware-PMU benchmark (`0 -> 0 B`, `<= 9.0x`).
+bench_zero_linear_sum(n: int) -> int = sum_rec(0, max(1, n), 0);
+
+/// `O(n)` `MustAllocate` hardware-PMU benchmark (`> 0 B`, `<= 9.0x`).
+bench_alloc_array_fill(n: int) -> [int] = for i in 0..<max(1, n) { i * 3 + 1 };
+
+/// Standalone entry point executing all `src.sys.pmu` unit tests (`< 1 MB` stripped ELF).
+main() -> bool = test_pmu_cap_and_pure_cryptosafe_denial()
+  && test_pmu_handle_lifecycle_aba_and_limit()
+  && test_pmu_multiplexing_and_heap_telemetry()
+  && test_pmu_scaling_verdicts_and_negatives()
+  && test_bench_classify_and_json_report();

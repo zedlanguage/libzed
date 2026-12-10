@@ -1,0 +1,229 @@
+// Low-level POSIX ustar, GNU base-256, and PAX extended-header wire parsers for TAR views
+// (`libzed::vfs::tar_view::header`, `PortCaps = []`).
+//
+// Isolates pure byte-level TAR block decoding from the `VfsMount` scanner in `src.vfs.tar_view`:
+//   - All-zero 512-byte EOF block detection (`vt_block_zero`).
+//   - Dual POSIX ASCII octal and GNU positive base-256 integer parsing (`vt_parse_num`).
+//   - Unsigned and signed 512-byte header checksum verification (`vt_verify_csum`).
+//   - PAX `'x'` / `'g'` key=value extended header decoding for `path=` and `size=` (`vt_parse_pax`).
+//   - POSIX `ustar` `prefix/name` path assembly (`vt_ustar_name`).
+//
+// Pure, zero ambient capabilities (`PortCaps = []`).
+
+import src.codec.archive_base.{archive_trim_nul};
+
+import src.codec.crc.{codec_append, codec_empty, codec_get_u8, codec_slice_bytes};
+
+/// Returns `true` iff all 512 bytes starting at `data[abs .. abs + 512]` are NUL (`0`).
+/// TAR archives terminate cleanly at the first all-zero 512-byte block.
+vt_block_zero(data: [int], abs: int) -> bool = loop {
+  initial i = 0;
+  initial .ok = true;
+  while i < 512 && ok;
+  // Short-circuit as soon as any non-zero byte is encountered.
+  ok' = codec_get_u8(data, abs + i) == 0;
+  i' = i + 1;
+}.ok;
+
+/// Parses a GNU positive base-256 binary integer stored in `data[abs .. abs + len]` where
+/// byte 0 is `0x80` (`128`), enforcing zero high padding bytes and the 52-bit cap `2^52 - 1`.
+local vt_parse_base256(data: [int], abs: int, len: int) -> int | #badTar {
+  b0 = codec_get_u8(data, abs);
+  // Only positive base-256 values (`b0 == 0x80`) are accepted; reject negative (`0xFF`) fields.
+  if b0 != 128 { #badTar } else {
+    hi_end = max(1, len - 7);
+    st = loop {
+      initial i = 1;
+      initial .acc = 0;
+      initial .bad = false;
+      while i < len && !bad;
+      b = codec_get_u8(data, abs + i);
+      // Any non-zero byte ahead of the low 7 payload bytes would exceed safe integer bounds.
+      bad' = i < hi_end && b != 0;
+      acc' = acc * 256 + b;
+      i' = i + 1;
+    };
+    if st.bad || st.acc < 0 || st.acc > 4503599627370495 { #badTar } else { st.acc }
+  }
+}
+
+/// Parses a TAR numeric header field in `data[abs .. abs + len]`, accepting either GNU positive
+/// base-256 (`bit 7 == 1`) or POSIX ASCII octal digits (`'0'..'7'`) with space/NUL padding.
+vt_parse_num(data: [int], abs: int, len: int) -> int | #badTar = if len <= 0
+  || abs < 0
+  || abs + len > data.len { #badTar } else {
+  b0 = codec_get_u8(data, abs);
+  if bitAnd(b0, 128) != 0 { vt_parse_base256(data, abs, len) } else {
+    // Scan leading spaces/NULs, accumulate octal digits, and stop on trailing space/NUL.
+    st = loop {
+      initial i = 0;
+      initial .acc = 0;
+      initial started = false;
+      initial done = false;
+      initial .bad = false;
+      while i < len && !done && !bad;
+      b = codec_get_u8(data, abs + i);
+      if b is int[0, 32] {
+        // Leading whitespace is ignored; whitespace after digits terminates the field.
+        done' = started;
+      } else if b is int[48..=55] {
+        acc' = acc * 8 + (b - 48);
+        started' = true;
+      } else {
+        bad' = true;
+      };
+      i' = i + 1;
+    };
+    if st.bad { #badTar } else { st.acc }
+  }
+};
+
+/// Verifies the 512-byte TAR header checksum stored at field offset `+148` (8 bytes).
+/// Both standard unsigned and historical signed byte sums are accepted while treating the
+/// 8-byte checksum field itself as ASCII spaces (`0x20`).
+vt_verify_csum(data: [int], abs: int) -> bool = match vt_parse_num(data, abs + 148, 8) {
+  #badTar -> false,
+  want -> {
+    sm = loop {
+      initial i = 0;
+      initial .u = 0;
+      initial .sg = 0;
+      while i < 512;
+      // Bytes `[148, 156)` contribute ASCII space (`32`) during checksum computation.
+      b = if i >= 148 && i < 156 { 32 } else { codec_get_u8(data, abs + i) };
+      u' = u + b;
+      sg' = sg + if b >= 128 { b - 256 } else { b };
+      i' = i + 1;
+    };
+    want == sm.u || want == sm.sg
+  },
+};
+
+/// Parses the leading `<decimal_length> ` prefix of a single PAX extended header record in
+/// `data[start .. end]`, returning `(cursor_after_space, record_byte_length)` or `#badTar`.
+local vt_parse_pax_rec_len(data: [int], start: int, end: int) -> (int, int) | #badTar {
+  sp = loop {
+    initial .i = start;
+    initial .acc = 0;
+    initial dig = 0;
+    initial .done = false;
+    initial .err = false;
+    while i < end && !done && !err;
+    b = codec_get_u8(data, i);
+    if b == 32 {
+      // Space terminates the decimal length prefix; require at least one digit.
+      done' = true;
+      err' = dig == 0;
+    } else if b is int[48..=57] && acc <= 100000000 {
+      acc' = acc * 10 + (b - 48);
+      dig' = dig + 1;
+    } else {
+      err' = true;
+    };
+    i' = i + 1;
+  };
+  if sp.err || !sp.done || sp.acc <= 0 { #badTar } else { (sp.i, sp.acc) }
+}
+
+/// Parses a non-negative ASCII decimal integer in `data[start .. end]` for PAX `size=<val>`,
+/// rejecting empty values, non-digits, or values exceeding `4503599627370495` (`2^52 - 1`).
+local vt_parse_pax_dec(data: [int], start: int, end: int) -> int | #badTar {
+  ds = loop {
+    initial k = start;
+    initial .a = 0;
+    initial .e = start >= end;
+    while k < end && !e;
+    d = codec_get_u8(data, k) - 48;
+    // Reject non-digit bytes or pre-multiply overflow past `floor((2^52 - 1) / 10)`.
+    e' = !(d is int[0..=9]) || a > 450359962737049;
+    a' = a * 10 + d;
+    k' = k + 1;
+  };
+  if ds.e { #badTar } else { ds.a }
+}
+
+/// Matches a 5-byte ASCII keyword prefix (`path=` or `size=`) at `data[pos .. pos + 5]`.
+local vt_match_pax_key5(
+  data: [int],
+  pos: int,
+  ve: int,
+  c0: int,
+  c1: int,
+  c2: int,
+  c3: int,
+  c4: int,
+) -> bool = pos + 5 <= ve
+  && codec_get_u8(data, pos) == c0
+  && codec_get_u8(data, pos + 1) == c1
+  && codec_get_u8(data, pos + 2) == c2
+  && codec_get_u8(data, pos + 3) == c3
+  && codec_get_u8(data, pos + 4) == c4;
+
+/// Parses a PAX (`'x'` or `'g'`) extended header payload `data[abs .. abs + len]`, extracting
+/// the last `path=` override (empty when absent) and optional `size=` override (`int | #none`).
+vt_parse_pax(data: [int], abs: int, len: int) -> ([int], int | #none) | #badTar {
+  end = abs + len;
+  // Walk `<len> <key>=<value>\n` records strictly up to `end`.
+  st = loop {
+    initial p = abs;
+    initial .path = codec_empty();
+    initial .sz = 0;
+    initial .has_sz = false;
+    initial .bad = false;
+    while p < end && !bad;
+    match vt_parse_pax_rec_len(data, p, end) {
+      #badTar -> {
+        bad' = true;
+        p' = end;
+      },
+      rl -> {
+        rend = p + rl[1];
+        // Every PAX record must fit within `end`, leave room for a body, and end in LF (`10`).
+        if rend > end || rl[0] >= rend - 1 || codec_get_u8(data, rend - 1) != 10 {
+          bad' = true;
+          p' = end;
+        } else {
+          ve = rend - 1;
+          // Check `path=` (`112,97,116,104,61`) and `size=` (`115,105,122,101,61`).
+          is_p = vt_match_pax_key5(data, rl[0], ve, 112, 97, 116, 104, 61);
+          is_s = vt_match_pax_key5(data, rl[0], ve, 115, 105, 122, 101, 61);
+          if is_s {
+            match vt_parse_pax_dec(data, rl[0] + 5, ve) {
+              #badTar -> {
+                bad' = true;
+                p' = end;
+              },
+              val -> {
+                sz' = val;
+                has_sz' = true;
+                p' = rend;
+              },
+            }
+          } else {
+            if is_p {
+              path' = codec_slice_bytes(data, rl[0] + 5, ve - (rl[0] + 5));
+            };
+            p' = rend;
+          }
+        }
+      },
+    }
+  };
+  if st.bad { #badTar } else { (st.path, if st.has_sz { st.sz } else { #none }) }
+}
+
+/// Extracts the POSIX `ustar` entry path from a 512-byte TAR header at `abs`, prepending the
+/// 155-byte prefix field (`+345`) with `'/'` whenever the `"ustar"` magic (`+257..+262`) matches.
+vt_ustar_name(data: [int], abs: int) -> [int] {
+  name = archive_trim_nul(data, abs, 100);
+  // Check ASCII `"ustar"` (`117, 115, 116, 97, 114`) at header offset `+257`.
+  is_u = codec_get_u8(data, abs + 257) == 117
+    && codec_get_u8(data, abs + 258) == 115
+    && codec_get_u8(data, abs + 259) == 116
+    && codec_get_u8(data, abs + 260) == 97
+    && codec_get_u8(data, abs + 261) == 114;
+  if !is_u { name } else {
+    pref = archive_trim_nul(data, abs + 345, 155);
+    if pref.len == 0 { name } else { codec_append(pref.push(47), name) }
+  }
+}

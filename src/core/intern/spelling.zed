@@ -1,0 +1,139 @@
+// Mersenne-prime (`2^61 - 1`) rolling prefix hashes and bounded Optimal String Alignment
+// (Damerau-Levenshtein) edit distance (`libzed::core::intern::spelling`, `PortCaps = []`).
+//
+// Isolated as a pure array-level submodule so `src.core.intern` stays modular and cycle-free.
+// Rolling hashes enable `O(1)` substring and single-deletion queries; the bounded OSA distance
+// uses a three-row rolling DP (`prev2`, `prev1`, `cur`) in `O(la * lb)` time and `O(lb)` space.
+
+// --- Mersenne-Prime (`2^61 - 1`) Modular Arithmetic ---
+
+/// Mersenne prime modulus `2^61 - 1`, providing low-collision 61-bit polynomial hashes.
+local mod61() -> int = 2305843009213693951;
+
+/// Fixed odd polynomial hash radix chosen coprime to `2^61 - 1`.
+local hash_base() -> int = 1315423911;
+
+/// Modular product `(a * b) mod (2^61 - 1)` using exact arbitrary-precision multiplication.
+local m61_mul(a: int, b: int) -> int = a * b mod 2305843009213693951;
+
+/// Modular sum `(a + b) mod (2^61 - 1)` for residues already in `0..<mod61()`.
+local m61_add(a: int, b: int) -> int {
+  s = a + b;
+  m = mod61();
+  if s >= m { s - m } else { s }
+}
+
+/// Modular difference `(a - b) mod (2^61 - 1)` for residues already in `0..<mod61()`.
+local m61_sub(a: int, b: int) -> int {
+  d = a - b;
+  if d < 0 { d + mod61() } else { d }
+}
+
+// --- Rolling Prefix Hash Kernels ---
+
+/// Builds `(prefix_hashes, base_powers)` tables of length `bs.len + 1` in `O(L)` time.
+///
+/// Each byte is biased by `+1` (`1..=256`) so leading zero bytes produce distinct prefixes.
+rolling_build_arrays(bs: [int]) -> ([int], [int]) {
+  base = hash_base();
+  st = loop {
+    initial i = 0;
+    initial .pref = [0];
+    initial .pw = [1];
+    while i < bs.len;
+    prev_h = pref[i] else #outOfBounds -> 0;
+    prev_p = pw[i] else #outOfBounds -> 1;
+    byte_v = bitAnd(bs[i] else #outOfBounds -> 0, 255) + 1;
+    // Advance polynomial recurrence `H[i+1] = H[i] * B + (bs[i] + 1)` mod `2^61 - 1`.
+    pref' = pref.push(m61_add(m61_mul(prev_h, base), byte_v));
+    pw' = pw.push(m61_mul(prev_p, base));
+    i' = i + 1;
+  };
+  (st.pref, st.pw)
+}
+
+/// Computes the exact `O(1)` polynomial hash of substring `bs[lo..hi]` (clamped to `0..=len`).
+rolling_slice_arrays(prefix: [int], pows: [int], len: int[0..], lo: int, hi: int) -> int {
+  // Clamp `[lo, hi]` to valid slice boundaries with `s <= e`.
+  s = clamp(lo, 0, len);
+  e = clamp(hi, s, len);
+  h_hi = prefix[e] else #outOfBounds -> 0;
+  h_lo = prefix[s] else #outOfBounds -> 0;
+  pw = pows[e - s] else #outOfBounds -> 1;
+  // Subtract shifted prefix hash `H[s] * B^(e - s)` from `H[e]`.
+  m61_sub(h_hi, m61_mul(h_lo, pw))
+}
+
+/// Computes the exact `O(1)` hash of `bs` with byte `del_idx` omitted.
+///
+/// Out-of-range `del_idx` returns the full unedited sequence hash.
+rolling_delete_arrays(prefix: [int], pows: [int], len: int[0..], del_idx: int) -> int = if del_idx < 0
+  || del_idx >= len { rolling_slice_arrays(prefix, pows, len, 0, len) } else {
+  // Concatenate `bs[0..del_idx]` and `bs[del_idx + 1..len]` algebraically in `O(1)`.
+  left = rolling_slice_arrays(prefix, pows, len, 0, del_idx);
+  right_len = len - (del_idx + 1);
+  right = rolling_slice_arrays(prefix, pows, len, del_idx + 1, len);
+  pw = pows[right_len] else #outOfBounds -> 1;
+  m61_add(m61_mul(left, pw), right)
+};
+
+// --- Bounded Optimal String Alignment (Damerau-Levenshtein) Distance ---
+
+/// Computes row `i` (`1 <= i <= a.len`) of the OSA DP table from previous rows `prev2` and `prev1`.
+local dl_step_row(a: [int], b: [int], i: int[1..], prev2: [int], prev1: [int], cap: int) -> [int] {
+  lb = b.len;
+  ca = a[i - 1] else #outOfBounds -> 0;
+  loop {
+    // Column 0 holds the pure-deletion cost `i`; scan `j = 1..=lb`.
+    initial j = 1;
+    initial .cur = [i];
+    while j <= lb;
+    cb = b[j - 1] else #outOfBounds -> 0;
+    sub_cost = if ca == cb { 0 } else { 1 };
+    del_c = (prev1[j] else #outOfBounds -> cap) + 1;
+    ins_c = (cur[j - 1] else #outOfBounds -> cap) + 1;
+    sub_c = (prev1[j - 1] else #outOfBounds -> cap) + sub_cost;
+    best0 = min(min(del_c, ins_c), sub_c);
+    // Check adjacent transposition (`a[i-2..i]` swapped equals `b[j-2..j]`) when `i, j >= 2`.
+    best1 = if i >= 2 && j >= 2 {
+      pa = a[i - 2] else #outOfBounds -> 0;
+      pb = b[j - 2] else #outOfBounds -> 0;
+      if ca == pb && pa == cb { min(best0, (prev2[j - 2] else #outOfBounds -> cap) + 1) } else { best0 }
+    } else { best0 };
+    cur' = cur.push(best1);
+    j' = j + 1;
+  }.cur
+}
+
+/// Computes bounded Optimal String Alignment (Damerau-Levenshtein) edit distance between `a`
+/// and `b` (insert, delete, substitute, adjacent transposition).
+///
+/// Returns `max_dist + 1` whenever the true distance exceeds `max_dist`.
+damerau_levenshtein_impl(a: [int], b: [int], max_dist: int) -> int {
+  la = a.len;
+  lb = b.len;
+  // Fast length-difference lower bound and empty-string base cases.
+  if abs_diff(la, lb) > max_dist { max_dist + 1 } else if la == 0 { lb } else if lb == 0 { la } else {
+    // Base row 0: cost to insert `j` characters of `b` into the empty prefix of `a`.
+    row0 = loop {
+      initial j = 0;
+      initial .r = [];
+      while j <= lb;
+      r' = r.push(j);
+      j' = j + 1;
+    }.r;
+    // Advance row-by-row maintaining the two previous rows for adjacent transpositions.
+    final_st = loop {
+      initial i = 1;
+      initial prev2 = row0;
+      initial .prev1 = row0;
+      while i <= la;
+      cur_row = dl_step_row(a, b, max(1, i), prev2, prev1, max_dist + 1);
+      prev2' = prev1;
+      prev1' = cur_row;
+      i' = i + 1;
+    };
+    ans = final_st.prev1[lb] else #outOfBounds -> max_dist + 1;
+    if ans > max_dist { max_dist + 1 } else { ans }
+  }
+}

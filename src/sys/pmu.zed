@@ -1,0 +1,422 @@
+// Capability-checked hardware PMU counter port, heap-allocation telemetry, and exact integer-ratio `1x -> 8x`
+// scaling benchmark verdict evaluator (`libzed::sys::pmu`, `PortCaps = [pmu]`).
+//
+// Manifest grant: `src.sys.pmu: pmu`. Strictly excluded from `@pure` and `@cryptosafe` scopes. Public facade
+// defining `PmuError`, `PmuCap`, `PmuSample`, `PmuHandle`, `PmuPort`, `ScalingClass`, `BytesPolicy`,
+// `BenchVerdict`, and `ScalingInput`. Enforces `MAX_OPEN_PMU_HANDLES = 64`, ABA-safe generational handle
+// slots, idempotent double-close, zero FD leak accounting, fail-closed kernel multiplexing rejection
+// (`time_running == 0 || time_running != time_enabled`), and `zed-benchkit` / `zedc bench` scaling thresholds
+// (`<= 9.0x` preferred, `< 10.5x` hard cap, `<= 1.5x` `O(1)` `#expectZero`, `<= 2.0x` `O(log n)`).
+
+import src.codec.base.{
+  json_begin_obj,
+  json_end_obj,
+  json_field_bool,
+  json_field_int,
+  json_field_str,
+  json_finish,
+  json_new,
+};
+
+import src.sys.pmu.scaling.{
+  pmu_find_free_slot,
+  pmu_hard_cap_x10_const,
+  pmu_max_handles_const,
+  pmu_o1_limit_x10_const,
+  pmu_ologn_limit_x10_const,
+  pmu_preferred_x10_const,
+  pmu_scale_factor_const,
+  pmu_slot_set_bool,
+  pmu_slot_set_int,
+  pmu_str_has_prefix,
+};
+
+// --- Normative Threshold & Handle-Limit Constants ---
+
+/// Maximum simultaneously open PMU counter descriptors per `PmuPort` (`64`).
+pmu_max_open_handles() -> int[1..=64] = pmu_max_handles_const();
+
+/// Coupled input-size scale factor (`n` vs `8 * n`).
+bench_scale_factor() -> int[8..=8] = pmu_scale_factor_const();
+
+/// Preferred `1x -> 8x` linear/`O(n log n)` ratio ceiling (`9.0x` = `90 / 10`).
+bench_preferred_ratio_x10() -> int[90..=90] = pmu_preferred_x10_const();
+
+/// Fail-closed `1x -> 8x` linear/`O(n log n)` hard ratio ceiling (`10.5x` = `105 / 10`).
+bench_hard_limit_ratio_x10() -> int[105..=105] = pmu_hard_cap_x10_const();
+
+/// Fail-closed `1x -> 8x` constant-time `O(1)` fast-path ceiling (`1.5x` = `15 / 10`).
+bench_o1_limit_ratio_x10() -> int[15..=15] = pmu_o1_limit_x10_const();
+
+/// Fail-closed `1x -> 8x` logarithmic `O(log n)` ceiling (`2.0x` = `20 / 10`).
+bench_ologn_limit_ratio_x10() -> int[20..=20] = pmu_ologn_limit_x10_const();
+
+// --- Capability-Checked PMU Port Types & Generational Handle Registry ---
+
+/// Failure atoms raised by the capability-checked PMU and heap telemetry port.
+type PmuError = #pmuUnavailable | #pmuMultiplexed;
+
+/// Capability token controlling hardware PMU and heap telemetry access (`@pure`/`@cryptosafe` scopes are
+/// strictly denied fail-closed).
+struct PmuCap { local _tag: #pmuCap = #pmuCap, granted: bool, in_pure: bool, in_cryptosafe: bool }
+
+/// Fail-closed PMU capability denying all counter and heap telemetry queries.
+pmu_cap_deny_all() -> PmuCap = PmuCap(granted: false, in_pure: false, in_cryptosafe: false);
+
+/// Grants hardware PMU and heap telemetry access outside `@pure` and `@cryptosafe` scopes.
+pmu_cap_grant() -> PmuCap = PmuCap(granted: true, in_pure: false, in_cryptosafe: false);
+
+/// Projects `cap` into a `@pure` and/or `@cryptosafe` execution scope (strictly fail-closed).
+pmu_cap_with_scope(cap: PmuCap, in_pure: bool, in_cryptosafe: bool) -> PmuCap = cap with {
+  in_pure = cap.in_pure || in_pure,
+  in_cryptosafe = cap.in_cryptosafe || in_cryptosafe,
+};
+
+/// Returns `true` iff `cap` holds a host PMU grant and resides in neither `@pure` nor `@cryptosafe`.
+pmu_cap_allowed(cap: PmuCap) -> bool = cap.granted && !cap.in_pure && !cap.in_cryptosafe test {
+  PmuCap(granted: true, in_pure: false, in_cryptosafe: false) -> true,
+  PmuCap(granted: false, in_pure: false, in_cryptosafe: false) -> false,
+  PmuCap(granted: true, in_pure: true, in_cryptosafe: false) -> false,
+  PmuCap(granted: true, in_pure: false, in_cryptosafe: true) -> false,
+}
+
+/// Raw sample captured from `PERF_TYPE_HARDWARE / PERF_COUNT_HW_INSTRUCTIONS`.
+struct PmuSample { count: int[0..], time_enabled: int[0..], time_running: int[0..] }
+
+/// Validates a raw hardware PMU sample against kernel multiplexing (`time_running == 0` or
+/// `time_running != time_enabled` fails closed with `#pmuMultiplexed`).
+pmu_validate_sample(sample: PmuSample) -> int[0..] | #pmuMultiplexed = if sample.time_running == 0
+  || sample.time_running != sample.time_enabled { #pmuMultiplexed } else { sample.count };
+
+/// Generational handle identifying one slot inside a `PmuPort` registry (ABA-protected).
+struct PmuHandle { local _tag: #pmuHandle = #pmuHandle, slot: int[0..], generation: int[1..] }
+
+/// Capability-checked PMU counter handle registry and heap-allocation telemetry host.
+struct PmuPort {
+  local _tag: #pmuPort = #pmuPort,
+  cap: PmuCap,
+  slot_open: [bool],
+  slot_started: [bool],
+  slot_gen: [int],
+  open_count: int[0..],
+  samples: [PmuSample],
+  sample_cursor: int[0..],
+  heap_alloc_total: int[0..],
+  heap_live: int[0..],
+}
+
+/// Creates an empty capability-checked `PmuPort` with zero open handles and zero heap counters.
+pmu_port_new(cap: PmuCap) -> PmuPort = PmuPort(
+  cap:,
+  slot_open: [],
+  slot_started: [],
+  slot_gen: [],
+  open_count: 0,
+  samples: [],
+  sample_cursor: 0,
+  heap_alloc_total: 0,
+  heap_live: 0,
+);
+
+/// Attaches a deterministic FIFO sequence of `PmuSample` readings to `port` for replayable tests.
+pmu_port_with_samples(port: PmuPort, samples: [PmuSample]) -> PmuPort = port with {
+  samples = samples,
+  sample_cursor = 0,
+};
+
+/// Records cumulative heap byte allocations and current live object count on `port`.
+pmu_port_record_heap(port: PmuPort, alloc_delta: int[0..], live_objects: int[0..]) -> PmuPort = port with {
+  heap_alloc_total = port.heap_alloc_total + alloc_delta,
+  heap_live = live_objects,
+};
+
+/// Returns the number of currently open PMU counter descriptors on `port` (`0` means zero leaks).
+pmu_port_open_count(port: PmuPort) -> int[0..] = port.open_count;
+
+/// Checks whether `handle` refers to a currently open slot with matching generation (ABA guard).
+local handle_is_live(port: PmuPort, handle: PmuHandle) -> bool {
+  idx = handle.slot;
+  if idx < 0 || idx >= port.slot_open.len { false } else {
+    is_open = port.slot_open[idx] else #outOfBounds -> false;
+    cur_gen = port.slot_gen[idx] else #outOfBounds -> 0;
+    is_open && cur_gen == handle.generation
+  }
+}
+
+/// Opens a hardware PMU counter handle on `port` (mirrors `pmu_open()`), failing closed with
+/// `#pmuUnavailable` when denied, in `@pure`/`@cryptosafe`, or when `64` handles are already open.
+pmu_port_open(port: PmuPort) -> (PmuPort, PmuHandle) | #pmuUnavailable = if !pmu_cap_allowed(port.cap)
+  || port.open_count >= pmu_max_open_handles() { #pmuUnavailable } else {
+  free_idx = pmu_find_free_slot(port.slot_open);
+  if free_idx >= 0 {
+    prev_gen = port.slot_gen[free_idx] else #outOfBounds -> 0;
+    next_gen = max(1, prev_gen + 1);
+    next_port = port with {
+      slot_open = pmu_slot_set_bool(port.slot_open, free_idx, true),
+      slot_started = pmu_slot_set_bool(port.slot_started, free_idx, false),
+      slot_gen = pmu_slot_set_int(port.slot_gen, free_idx, next_gen),
+      open_count = port.open_count + 1,
+    };
+    (next_port, PmuHandle(slot: free_idx, generation: next_gen))
+  } else {
+    new_idx = port.slot_open.len;
+    next_port = port with {
+      slot_open = port.slot_open.push(true),
+      slot_started = port.slot_started.push(false),
+      slot_gen = port.slot_gen.push(1),
+      open_count = port.open_count + 1,
+    };
+    (next_port, PmuHandle(slot: new_idx, generation: 1))
+  }
+};
+
+/// Resets and enables PMU counter `handle` in `O(1)` (mirrors `pmu_start(h)`), failing closed with
+/// `#pmuUnavailable` on capability denial or invalid/closed/stale handle.
+pmu_port_start(port: PmuPort, handle: PmuHandle) -> PmuPort | #pmuUnavailable = if !pmu_cap_allowed(port.cap)
+  || !handle_is_live(port, handle) { #pmuUnavailable } else {
+  port with { slot_started = pmu_slot_set_bool(port.slot_started, handle.slot, true) }
+};
+
+/// Stops `handle`, reads the next sample, and rejects kernel multiplexing (mirrors `pmu_stop_read(h)`),
+/// returning `(next_port, count)` or `#pmuUnavailable` / `#pmuMultiplexed`.
+pmu_port_stop_read(port: PmuPort, handle: PmuHandle) -> (PmuPort, int[0..]) | PmuError = if !pmu_cap_allowed(
+  port.cap,
+)
+  || !handle_is_live(port, handle) { #pmuUnavailable } else {
+  was_started = port.slot_started[handle.slot] else #outOfBounds -> false;
+  if !was_started || port.sample_cursor >= port.samples.len { #pmuUnavailable } else {
+    sample = port.samples[port.sample_cursor]
+      else #outOfBounds -> PmuSample(count: 0, time_enabled: 0, time_running: 0);
+    next_port = port with {
+      slot_started = pmu_slot_set_bool(port.slot_started, handle.slot, false),
+      sample_cursor = port.sample_cursor + 1,
+    };
+    match pmu_validate_sample(sample) { #pmuMultiplexed -> #pmuMultiplexed, count -> (next_port, count) }
+  }
+};
+
+/// Closes `handle` idempotently (mirrors `pmu_close(h)`): double-closing a previously valid handle succeeds
+/// without double-decrementing `open_count`; stale-generation or unknown handles fail closed.
+pmu_port_close(port: PmuPort, handle: PmuHandle) -> PmuPort | #pmuUnavailable = if !pmu_cap_allowed(
+  port.cap,
+) { #pmuUnavailable } else {
+  idx = handle.slot;
+  if idx < 0 || idx >= port.slot_open.len { #pmuUnavailable } else {
+    cur_gen = port.slot_gen[idx] else #outOfBounds -> 0;
+    if cur_gen != handle.generation { #pmuUnavailable } else {
+      is_open = port.slot_open[idx] else #outOfBounds -> false;
+      if !is_open { port } else {
+        oc = port.open_count;
+        next_open = if oc > 0 then oc - 1 else 0;
+        port with {
+          slot_open = pmu_slot_set_bool(port.slot_open, idx, false),
+          slot_started = pmu_slot_set_bool(port.slot_started, idx, false),
+          open_count = next_open,
+        }
+      }
+    }
+  }
+};
+
+/// Returns cumulative allocated heap bytes on `port` (`O(1)`, mirrors `heap_alloc_bytes()`), or
+/// `#pmuUnavailable` when denied or inside `@pure`/`@cryptosafe`.
+pmu_port_heap_alloc_bytes(port: PmuPort) -> int[0..] | #pmuUnavailable = if !pmu_cap_allowed(port.cap) {
+  #pmuUnavailable
+} else { port.heap_alloc_total };
+
+/// Returns current live heap object count on `port` (`O(1)`, mirrors `heap_live_objects()`), or
+/// `#pmuUnavailable` when denied or inside `@pure`/`@cryptosafe`.
+pmu_port_heap_live_objects(port: PmuPort) -> int[0..] | #pmuUnavailable = if !pmu_cap_allowed(port.cap) {
+  #pmuUnavailable
+} else { port.heap_live };
+
+// --- Exact `1x -> 8x` Scaling Verdict Types & Evaluator ---
+
+/// Asymptotic scaling class enforced over a coupled `1x -> 8x` input-size step.
+type ScalingClass = #o1 | #ologn | #linear | #nlogn;
+
+/// Heap-allocation expectation over a measured `1x -> 8x` benchmark pair.
+type BytesPolicy = #expectZero | #mustAllocate | #anyBytes;
+
+/// Outcome of evaluating a `1x -> 8x` hardware-PMU and heap-allocation scaling benchmark.
+type BenchVerdict = #passPreferred
+  | #passHardCap
+  | #failWorkRegression
+  | #failBytesRegression
+  | #failUnexpectedAlloc
+  | #failZeroAlloc
+  | #failZeroWork
+  | #failHeapLeak
+  | #failPmuUnavailable
+  | #failPmuMultiplexed;
+
+/// Paired `n` vs `8 * n` work, heap-byte, and post-teardown live-object measurements.
+struct ScalingInput {
+  small_work: int[0..],
+  large_work: int[0..],
+  small_bytes: int[0..],
+  large_bytes: int[0..],
+  live_after: int[0..],
+}
+
+/// Computes non-negative heap byte delta across a measured region (`max(0, after - before)`).
+pmu_delta_bytes(before_bytes: int[0..], after_bytes: int[0..]) -> int[0..] {
+  delta = after_bytes - before_bytes;
+  if delta >= 0 then delta else 0
+} test { (100, 356) -> 256, (200, 200) -> 0 }
+
+/// Returns `true` iff live RC heap object count returned to its pre-run baseline (`0` leaks).
+pmu_check_leak_free(live_before: int[0..], live_after: int[0..]) -> bool = live_after == live_before test {
+  (0, 0) -> true,
+  (0, 1) -> false,
+}
+
+/// Checks heap-byte scaling policy over `(small_bytes, large_bytes)` using exact cross-multiplication.
+local eval_bytes_policy(small_bytes: int[0..], large_bytes: int[0..], policy: BytesPolicy) -> #ok
+  | #abovePreferred
+  | #failUnexpectedAlloc
+  | #failZeroAlloc
+  | #failBytesRegression = match policy {
+  #expectZero -> if small_bytes != 0 || large_bytes != 0 { #failUnexpectedAlloc } else { #ok },
+  #mustAllocate -> if small_bytes == 0 || large_bytes == 0 { #failZeroAlloc } else if large_bytes * 10
+    >= small_bytes * bench_hard_limit_ratio_x10() { #failBytesRegression } else if large_bytes * 10
+    > small_bytes * bench_preferred_ratio_x10() { #abovePreferred } else { #ok },
+  #anyBytes -> if small_bytes == 0 && large_bytes == 0 { #ok } else if small_bytes == 0
+    || large_bytes * 10 >= small_bytes * bench_hard_limit_ratio_x10() {
+    #failBytesRegression
+  } else if large_bytes * 10 > small_bytes * bench_preferred_ratio_x10() { #abovePreferred } else { #ok },
+};
+
+/// Evaluates work scaling ratio against `cls` given whether bytes exceeded preferred `9.0x`.
+local eval_work_class(
+  sw: int[1..],
+  lw: int[1..],
+  cls: ScalingClass,
+  bytes_above_pref: bool,
+) -> BenchVerdict = match cls {
+  #o1 -> if lw * 10 <= sw * bench_o1_limit_ratio_x10() { #passPreferred } else { #failWorkRegression },
+  #ologn -> if lw * 10 <= sw * bench_ologn_limit_ratio_x10() { #passPreferred } else { #failWorkRegression },
+  #linear -> if lw * 10 >= sw * bench_hard_limit_ratio_x10() { #failWorkRegression } else if bytes_above_pref
+    || lw * 10 > sw * bench_preferred_ratio_x10() { #passHardCap } else { #passPreferred },
+  #nlogn -> if lw * 10 >= sw * bench_hard_limit_ratio_x10() { #failWorkRegression } else if bytes_above_pref
+    || lw * 10 > sw * bench_preferred_ratio_x10() { #passHardCap } else { #passPreferred },
+};
+
+/// Evaluates a `1x -> 8x` hardware-PMU and heap-allocation scaling verdict using exact integer
+/// cross-multiplication (`<= 9.0x` preferred, `< 10.5x` hard cap, `<= 1.5x` `O(1)`, `<= 2.0x` `O(log n)`),
+/// failing closed on leaks, zero work, allocation violations, or regressions.
+bench_eval_scaling(inp: ScalingInput, cls: ScalingClass, bytes_policy: BytesPolicy) -> BenchVerdict {
+  sw = inp.small_work;
+  lw = inp.large_work;
+  if inp.live_after > 0 { #failHeapLeak } else if sw == 0 || lw == 0 { #failZeroWork } else {
+    match eval_bytes_policy(inp.small_bytes, inp.large_bytes, bytes_policy) {
+      #failUnexpectedAlloc -> #failUnexpectedAlloc,
+      #failZeroAlloc -> #failZeroAlloc,
+      #failBytesRegression -> #failBytesRegression,
+      #abovePreferred -> eval_work_class(sw, lw, cls, true),
+      #ok -> eval_work_class(sw, lw, cls, false),
+    }
+  }
+}
+
+/// Validates both raw `PmuSample`s against kernel multiplexing before evaluating `bench_eval_scaling`.
+bench_eval_samples(
+  small_sample: PmuSample,
+  large_sample: PmuSample,
+  small_bytes: int[0..],
+  large_bytes: int[0..],
+  live_after: int[0..],
+  cls: ScalingClass,
+  bytes_policy: BytesPolicy,
+) -> BenchVerdict = match pmu_validate_sample(small_sample) {
+  #pmuMultiplexed -> #failPmuMultiplexed,
+  sw -> match pmu_validate_sample(large_sample) {
+    #pmuMultiplexed -> #failPmuMultiplexed,
+    lw -> bench_eval_scaling(
+      ScalingInput(small_work: sw, large_work: lw, small_bytes:, large_bytes:, live_after:),
+      cls,
+      bytes_policy,
+    ),
+  },
+};
+
+/// Returns `true` iff `v` passed scaling verification (`#passPreferred` or `#passHardCap`).
+bench_verdict_passed(v: BenchVerdict) -> bool = match v {
+  #passPreferred -> true,
+  #passHardCap -> true,
+  _ -> false,
+};
+
+/// Maps any `BenchVerdict` to a deterministic exit code (`0` = pass, `1..=8` = distinct failures).
+bench_verdict_code(v: BenchVerdict) -> int[0..=8] = match v {
+  #passPreferred -> 0,
+  #passHardCap -> 0,
+  #failWorkRegression -> 1,
+  #failBytesRegression -> 2,
+  #failUnexpectedAlloc -> 3,
+  #failZeroAlloc -> 4,
+  #failZeroWork -> 5,
+  #failHeapLeak -> 6,
+  #failPmuUnavailable -> 7,
+  #failPmuMultiplexed -> 8,
+};
+
+/// Canonical machine-readable label for a `BenchVerdict`.
+bench_verdict_name(v: BenchVerdict) -> Utf8String = match v {
+  #passPreferred -> "pass_preferred",
+  #passHardCap -> "pass_hard_cap",
+  #failWorkRegression -> "fail_work_regression",
+  #failBytesRegression -> "fail_bytes_regression",
+  #failUnexpectedAlloc -> "fail_unexpected_alloc",
+  #failZeroAlloc -> "fail_zero_alloc",
+  #failZeroWork -> "fail_zero_work",
+  #failHeapLeak -> "fail_heap_leak",
+  #failPmuUnavailable -> "fail_pmu_unavailable",
+  #failPmuMultiplexed -> "fail_pmu_multiplexed",
+};
+
+/// Canonical complexity class label matching `zedc bench` output.
+bench_class_name(cls: ScalingClass) -> Utf8String = match cls {
+  #o1 -> "O(1)",
+  #ologn -> "O(log n)",
+  #linear -> "O(n)",
+  #nlogn -> "O(n log n)",
+};
+
+/// Classifies a `bench_*` function name into `(ScalingClass, BytesPolicy)` matching `zedc bench`.
+bench_classify_name(name: Utf8String) -> (ScalingClass, BytesPolicy) = if name == "bench_o1"
+  || pmu_str_has_prefix(name, "bench_o1_") { (#o1, #expectZero) } else if pmu_str_has_prefix(
+  name,
+  "bench_ologn_zero_",
+)
+  || pmu_str_has_prefix(name, "bench_log_zero_") { (#ologn, #expectZero) } else if pmu_str_has_prefix(
+  name,
+  "bench_ologn_",
+)
+  || pmu_str_has_prefix(name, "bench_log_") { (#ologn, #anyBytes) } else if pmu_str_has_prefix(
+  name,
+  "bench_zero_",
+) { (#linear, #expectZero) } else if pmu_str_has_prefix(name, "bench_alloc_") {
+  (#linear, #mustAllocate)
+} else { (#linear, #anyBytes) };
+
+/// Renders one evaluated scaling benchmark as deterministic RFC 8259 JSON (`zedc.bench.v1`).
+format_bench_verdict_json(
+  name: Utf8String,
+  cls: ScalingClass,
+  inp: ScalingInput,
+  verdict: BenchVerdict,
+) -> Utf8String {
+  w0 = json_begin_obj(json_new());
+  w1 = json_field_str(w0, "schema", "zedc.bench.v1");
+  w2 = json_field_str(w1, "name", name);
+  w3 = json_field_str(w2, "class", bench_class_name(cls));
+  w4 = json_field_bool(w3, "passed", bench_verdict_passed(verdict));
+  w5 = json_field_str(w4, "verdict", bench_verdict_name(verdict));
+  w6 = json_field_int(w5, "small_work", inp.small_work);
+  w7 = json_field_int(w6, "large_work", inp.large_work);
+  w8 = json_field_int(w7, "small_bytes", inp.small_bytes);
+  w9 = json_field_int(w8, "large_bytes", inp.large_bytes);
+  w10 = json_field_int(w9, "live_after", inp.live_after);
+  json_finish(json_end_obj(w10))
+}

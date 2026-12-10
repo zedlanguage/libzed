@@ -1,456 +1,273 @@
 // Hierarchical `(Shape, Stride)` layout combinators, GF(2) bank-conflict-free XOR swizzle
 // algebra, forward JVP & reverse VJP autograd tape, and binomial Revolve checkpointing
-// (`libzed::math::tensor_ad`, `PortCaps = []`). Pure, zero compiler dependencies, strictly iterative.
+// (`libzed::math::tensor_ad`, `PortCaps = []`).
+//
+// Pure, zero compiler dependencies, strictly iterative. Heavy tape-validation, VJP dispatch,
+// and swizzle/coalescing kernels live in `src.math.tensor_ad.vjp` while this module retains
+// every public struct and function signature verbatim.
 
-import src.math.num.{
-    contiguous_strides,
-    f64_is_nan,
-    revolve_max_steps,
-    shape_new,
+import src.math.num.{contiguous_strides, f64_is_nan, revolve_max_steps, shape_new};
+
+import src.math.tensor_ad.vjp.{
+  ad_tape_vjp_reverse_raw,
+  layout_coalesce_raw,
+  swizzle_eval_raw,
+  swizzle_valid_raw,
+  swizzle_verify_raw,
+  tad_get_f,
+  tad_get_i,
 };
 
-// --- 1. Hierarchical `(Shape, Stride)` Layouts & GF(2) XOR Swizzle Algebra ---
+// --- 1. Hierarchical `(Shape, Stride)` Layouts and GF(2) XOR Swizzle Algebra ---
 
-/// GF(2) XOR swizzle parameters: XORs `bits` at `base + shift` into bit range `[base, base + bits)`.
-struct SwizzleSpec {
-    local _tag: #swizzleSpec = #swizzleSpec,
-    bits: int,
-    base: int,
-    shift: int,
-}
+/// GF(2) XOR swizzle descriptor: XORs `bits` from `base + shift` into `[base, base + bits)`.
+struct SwizzleSpec { local _tag: #swizzleSpec = #swizzleSpec, bits: int, base: int, shift: int }
 
 /// Row-major or strided tensor layout with optional GF(2) XOR bank-conflict swizzle.
 struct HierLayout {
-    local _tag: #hierLayout = #hierLayout,
-    shape: [int],
-    strides: [int],
-    has_swizzle: bool,
-    swizzle: SwizzleSpec,
+  local _tag: #hierLayout = #hierLayout,
+  shape: [int],
+  strides: [int],
+  has_swizzle: bool,
+  swizzle: SwizzleSpec,
 }
 
-local tad_get_i(xs: [int], idx: int, def: int) -> int =
-    xs[idx] else #outOfBounds -> def;
+/// Returns `true` iff swizzle bitfields are non-overlapping (`shift >= bits`) and within bounds.
+swizzle_valid(s: SwizzleSpec) -> bool = swizzle_valid_raw(s.bits, s.base, s.shift);
 
-local tad_get_f(xs: [f64], idx: int, def: f64) -> f64 =
-    xs[idx] else #outOfBounds -> def;
+/// Evaluates GF(2) XOR swizzle `s` at `addr`; returns `#invalidSwizzle` on invalid spec or `addr < 0`.
+swizzle_eval(s: SwizzleSpec, addr: int) -> int | #invalidSwizzle = swizzle_eval_raw(
+  s.bits,
+  s.base,
+  s.shift,
+  addr,
+);
 
-local tad_set_f(xs: [f64], idx: int, val: f64) -> [f64] =
-    if idx >= 0 && idx < xs.len {
-        xs.set(idx, val) else #outOfBounds -> []
-    } else {
-        xs
-    };
+/// Constant-time `O(1)` zero-allocation GF(2) XOR swizzle (`bits=3, base=3, shift=3`).
+swizzle_eval_o1(addr: int) -> int {
+  // Use `abs` to normalize negative probe values without heap allocation.
+  a = abs(addr);
+  hi = bitAnd(a div 64, 7);
+  bitXor(a, hi * 8) + 1
+}
 
-local tad_pow2(k: int) -> int =
-    loop {
-        initial i = 0;
-        initial p = 1;
-        while i < k;
-        p' = p * 2;
-        i' = i + 1;
-    }.p;
-
-// Pure `O(1)` bit-shift/XOR swizzle: `addr ^ (((addr >> (base + shift)) & ((1 << bits) - 1)) << base)`.
-// Requires `bits >= 0`, `base >= 0`, `shift >= bits` (non-overlapping bitfields => exact involution!).
-swizzle_valid(s: SwizzleSpec) -> bool =
-    s.bits >= 0 && s.bits <= 12 && s.base >= 0 && s.base <= 16 && s.shift >= s.bits && s.shift <= 20;
-
-swizzle_eval(s: SwizzleSpec, addr: int) -> int | #invalidSwizzle =
-    if !swizzle_valid(s) || addr < 0 {
-        #invalidSwizzle
-    } else if s.bits == 0 {
-        addr
-    } else {
-        local src_div = tad_pow2(s.base + s.shift);
-        local dst_mul = tad_pow2(s.base);
-        local mask = tad_pow2(s.bits) - 1;
-        local hi_bits = if src_div > 0 { bitAnd(addr div src_div, mask) } else { 0 };
-        bitXor(addr, hi_bits * dst_mul)
-    };
-
-// Constant-time O(1) zero-allocation GF(2) XOR swizzle evaluator (`ExpectZero`, fixed 3-bit/3-base/3-shift).
-swizzle_eval_o1(addr: int) -> int = {
-    local a = if addr < 0 { -addr } else { addr };
-    local hi = bitAnd(a div 64, 7);
-    bitXor(a, hi * 8) + 1
-};
-
-// Exhaustively certifies GF(2) bijectivity involution `swizzle(swizzle(x)) == x` across domain `0..<limit`.
-swizzle_verify_bijective(s: SwizzleSpec, domain_size: int) -> bool =
-    if !swizzle_valid(s) || domain_size < 1 {
-        false
-    } else {
-        loop {
-            initial x = 0;
-            initial ok = true;
-            while x < domain_size && ok;
-            local y = swizzle_eval(s, x) else #invalidSwizzle -> -1;
-            local z = swizzle_eval(s, y) else #invalidSwizzle -> -2;
-            ok' = y >= 0 && z == x;
-            x' = x + 1;
-        }.ok
-    };
+/// Exhaustively certifies involution `swizzle(swizzle(x)) == x` across `0..<domain_size`.
+swizzle_verify_bijective(s: SwizzleSpec, domain_size: int) -> bool = swizzle_verify_raw(
+  s.bits,
+  s.base,
+  s.shift,
+  domain_size,
+);
 
 /// Constructs a contiguous row-major layout; returns `#invalidLayout` if `dims` is empty or `<= 0`.
-layout_contiguous(dims: [int]) -> HierLayout | #invalidLayout = {
-    local ok = loop {
-        initial i = 0;
-        initial good = dims.len >= 1;
-        while i < dims.len && good;
-        good' = tad_get_i(dims, i, 0) > 0;
-        i' = i + 1;
-    }.good;
-    if !ok {
-        #invalidLayout
-    } else {
-        local ts = shape_new(dims);
-        HierLayout(
-            shape: dims,
-            strides: contiguous_strides(ts),
-            has_swizzle: false,
-            swizzle: SwizzleSpec(bits: 0, base: 0, shift: 0),
-        )
-    }
-};
+layout_contiguous(dims: [int]) -> HierLayout | #invalidLayout {
+  ok = loop {
+    initial i = 0;
+    initial .good = dims.len >= 1;
+    while i < dims.len && good;
+    good' = tad_get_i(dims, i, 0) > 0;
+    i' = i + 1;
+  }.good;
+  if !ok { #invalidLayout } else {
+    ts = shape_new(dims);
+    HierLayout(
+      shape: dims,
+      strides: contiguous_strides(ts),
+      has_swizzle: false,
+      swizzle: SwizzleSpec(bits: 0, base: 0, shift: 0),
+    )
+  }
+}
 
+/// Returns `true` when `l` is a pure affine strided layout without an active XOR swizzle.
 layout_is_affine(l: HierLayout) -> bool = !l.has_swizzle || l.swizzle.bits == 0;
 
-// Coalesces contiguous adjacent modes where `stride[i] == shape[i + 1] * stride[i + 1]`.
-layout_coalesce(l: HierLayout) -> HierLayout =
-    if l.shape.len <= 1 || l.shape.len != l.strides.len {
-        l
-    } else {
-        local run = loop {
-            initial i = 1;
-            initial sh: [int] = [tad_get_i(l.shape, 0, 1)];
-            initial st: [int] = [tad_get_i(l.strides, 0, 1)];
-            while i < l.shape.len;
-            local last = sh.len - 1;
-            local prev_sh = tad_get_i(sh, last, 1);
-            local prev_st = tad_get_i(st, last, 1);
-            local cur_sh = tad_get_i(l.shape, i, 1);
-            local cur_st = tad_get_i(l.strides, i, 1);
-            if prev_st == cur_sh * cur_st {
-                local sh2 = sh.set(last, prev_sh * cur_sh) else #outOfBounds -> [];
-                local st2 = st.set(last, cur_st) else #outOfBounds -> [];
-                sh' = sh2;
-                st' = st2;
-            } else {
-                sh' = sh.push(cur_sh);
-                st' = st.push(cur_st);
-            };
-            i' = i + 1;
-        };
-        HierLayout(
-            shape: run.sh,
-            strides: run.st,
-            has_swizzle: l.has_swizzle,
-            swizzle: l.swizzle,
-        )
-    };
+/// Coalesces contiguous adjacent modes where `stride[i] == shape[i + 1] * stride[i + 1]`.
+layout_coalesce(l: HierLayout) -> HierLayout {
+  merged = layout_coalesce_raw(l.shape, l.strides);
+  HierLayout(shape: merged[0], strides: merged[1], has_swizzle: l.has_swizzle, swizzle: l.swizzle)
+}
 
-// Computes linear offset of `coords` under `HierLayout` (applying GF(2) swizzle if present).
-layout_offset(l: HierLayout, coords: [int]) -> int | #invalidLayout =
-    if l.shape.len < 1 || coords.len != l.shape.len || l.shape.len != l.strides.len {
-        #invalidLayout
-    } else {
-        local acc = loop {
-            initial i = 0;
-            initial off = 0;
-            initial ok = true;
-            while i < coords.len && ok;
-            local c = tad_get_i(coords, i, -1);
-            local d = tad_get_i(l.shape, i, 0);
-            local s = tad_get_i(l.strides, i, 0);
-            ok' = d > 0 && c >= 0 && c < d;
-            off' = off + c * s;
-            i' = i + 1;
-        };
-        if !acc.ok || acc.off < 0 {
-            #invalidLayout
-        } else if l.has_swizzle {
-            swizzle_eval(l.swizzle, acc.off) else #invalidSwizzle -> #invalidLayout
-        } else {
-            acc.off
-        }
-    };
+/// Computes the linear memory offset of `coords` under `l` (applying GF(2) swizzle if enabled).
+///
+/// Fails closed with `#invalidLayout` on rank mismatch, out-of-bounds coordinates, or bad swizzle.
+layout_offset(l: HierLayout, coords: [int]) -> int | #invalidLayout = if l.shape.len < 1
+  || coords.len != l.shape.len
+  || l.shape.len != l.strides.len { #invalidLayout } else {
+  acc = loop {
+    initial i = 0;
+    initial .off = 0;
+    initial .ok = true;
+    while i < coords.len && ok;
+    c = tad_get_i(coords, i, -1);
+    d = tad_get_i(l.shape, i, 0);
+    s = tad_get_i(l.strides, i, 0);
+    ok' = d > 0 && c >= 0 && c < d;
+    off' = off + c * s;
+    i' = i + 1;
+  };
+  if !acc.ok || acc.off < 0 { #invalidLayout } else if l.has_swizzle {
+    swizzle_eval(l.swizzle, acc.off) else #invalidSwizzle -> #invalidLayout
+  } else { acc.off }
+};
 
 // --- 2. Forward-Mode JVP Dual Algebra (`DualF64`) with Kink Rejection ---
 
 /// Forward-mode dual number `(primal, tangent)` for exact JVP differentiation.
-struct DualF64 {
-    local _tag: #dualF64 = #dualF64,
-    val: f64,
-    dot: f64,
-}
+struct DualF64 { local _tag: #dualF64 = #dualF64, val: f64, dot: f64 }
 
+/// Lifts constant scalar `c` to a dual number with zero tangent (`dot = 0.0`).
 dual_const(c: f64) -> DualF64 = DualF64(val: c, dot: 0.0);
+
+/// Constructs a dual variable with primal `x` and directional tangent `dx`.
 dual_var(x: f64, dx: f64) -> DualF64 = DualF64(val: x, dot: dx);
 
-dual_add(a: DualF64, b: DualF64) -> DualF64 =
-    DualF64(val: a.val + b.val, dot: a.dot + b.dot);
+/// Dual addition `(a + b, da + db)`.
+dual_add(a: DualF64, b: DualF64) -> DualF64 = DualF64(val: a.val + b.val, dot: a.dot + b.dot);
 
-dual_sub(a: DualF64, b: DualF64) -> DualF64 =
-    DualF64(val: a.val - b.val, dot: a.dot - b.dot);
+/// Dual subtraction `(a - b, da - db)`.
+dual_sub(a: DualF64, b: DualF64) -> DualF64 = DualF64(val: a.val - b.val, dot: a.dot - b.dot);
 
-dual_mul(a: DualF64, b: DualF64) -> DualF64 =
-    DualF64(val: a.val * b.val, dot: a.dot * b.val + a.val * b.dot);
+/// Dual multiplication `(a * b, da * b + a * db)`.
+dual_mul(a: DualF64, b: DualF64) -> DualF64 = DualF64(val: a.val * b.val, dot: a.dot * b.val + a.val * b.dot);
 
-dual_div(a: DualF64, b: DualF64) -> DualF64 | #divByZero =
-    if b.val == 0.0 || f64_is_nan(b.val) {
-        #divByZero
-    } else {
-        DualF64(val: a.val / b.val, dot: (a.dot * b.val - a.val * b.dot) / (b.val * b.val))
-    };
+/// Dual division `(a / b, (da * b - a * db) / b^2)`; returns `#divByZero` if `b == 0.0` or NaN.
+dual_div(a: DualF64, b: DualF64) -> DualF64 | #divByZero = if b.val == 0.0 || f64_is_nan(b.val) {
+  #divByZero
+} else { DualF64(val: a.val / b.val, dot: (a.dot * b.val - a.val * b.dot) / (b.val * b.val)) };
 
-// Normative kink rule (`design/04-05 §9.3`): fails closed `#notDifferentiable` strictly at `x == 0.0`.
-dual_checked_abs(a: DualF64) -> DualF64 | #notDifferentiable =
-    if a.val == 0.0 || f64_is_nan(a.val) {
-        #notDifferentiable
-    } else if a.val > 0.0 {
-        DualF64(val: a.val, dot: a.dot)
-    } else {
-        DualF64(val: -a.val, dot: -a.dot)
-    };
+/// Checked dual absolute value; fails closed with `#notDifferentiable` at `a.val == 0.0` or NaN.
+dual_checked_abs(a: DualF64) -> DualF64 | #notDifferentiable = if a.val == 0.0 || f64_is_nan(a.val) {
+  #notDifferentiable
+} else if a.val > 0.0 { DualF64(val: a.val, dot: a.dot) } else { DualF64(val: -a.val, dot: -a.dot) };
 
-// --- 3. Reverse-Mode VJP Tape Engine (`O(|tape|)` linear backward sweep) ---
+// --- 3. Reverse-Mode VJP Tape Engine (`O(|tape|)` Linear Backward Sweep) ---
 // Tape opcodes:
 //   0 = Input, 1 = Const, 2 = Add(a, b), 3 = Sub(a, b), 4 = Mul(a, b),
 //   5 = Scale(a, scale_val), 6 = Square(a), 7 = Abs(a) (kink at 0.0 -> #notDifferentiable).
 
 /// Structure-of-arrays reverse-mode AD tape (`parent < node_id` topological invariant).
 struct AdTape {
-    local _tag: #adTape = #adTape,
-    ops: [int],
-    arg_a: [int],
-    arg_b: [int],
-    primal: [f64],
-    aux_f: [f64],
+  local _tag: #adTape = #adTape,
+  ops: [int],
+  arg_a: [int],
+  arg_b: [int],
+  primal: [f64],
+  aux_f: [f64],
 }
 
+/// Shared internal constructor appending one typed tape operation and returning `(tape, id)`.
+local ad_tape_push(t: AdTape, op: int[0..=7], a: int, b: int, val: f64, aux: f64) -> (AdTape, int) {
+  id = t.ops.len;
+  next = AdTape(
+    ops: t.ops.push(op),
+    arg_a: t.arg_a.push(a),
+    arg_b: t.arg_b.push(b),
+    primal: t.primal.push(val),
+    aux_f: t.aux_f.push(aux),
+  );
+  (next, id)
+}
+
+/// Creates an empty reverse-mode `AdTape`.
 ad_tape_new() -> AdTape = AdTape(ops: [], arg_a: [], arg_b: [], primal: [], aux_f: []);
 
-ad_tape_input(t: AdTape, x: f64) -> (AdTape, int) = {
-    local id = t.ops.len;
-    (
-        AdTape(
-            ops: t.ops.push(0),
-            arg_a: t.arg_a.push(-1),
-            arg_b: t.arg_b.push(-1),
-            primal: t.primal.push(x),
-            aux_f: t.aux_f.push(0.0),
-        ),
-        id,
-    )
-};
+/// Records an independent scalar input `x` (opcode `0`) onto `t`.
+ad_tape_input(t: AdTape, x: f64) -> (AdTape, int) = ad_tape_push(t, 0, -1, -1, x, 0.0);
 
-ad_tape_add(t: AdTape, a: int, b: int) -> (AdTape, int) = {
-    local id = t.ops.len;
-    local v = tad_get_f(t.primal, a, 0.0) + tad_get_f(t.primal, b, 0.0);
-    (
-        AdTape(
-            ops: t.ops.push(2),
-            arg_a: t.arg_a.push(a),
-            arg_b: t.arg_b.push(b),
-            primal: t.primal.push(v),
-            aux_f: t.aux_f.push(0.0),
-        ),
-        id,
-    )
-};
+/// Records addition `t[a] + t[b]` (opcode `2`) onto `t`.
+ad_tape_add(t: AdTape, a: int, b: int) -> (AdTape, int) = ad_tape_push(
+  t,
+  2,
+  a,
+  b,
+  tad_get_f(t.primal, a, 0.0) + tad_get_f(t.primal, b, 0.0),
+  0.0,
+);
 
-ad_tape_mul(t: AdTape, a: int, b: int) -> (AdTape, int) = {
-    local id = t.ops.len;
-    local v = tad_get_f(t.primal, a, 0.0) * tad_get_f(t.primal, b, 0.0);
-    (
-        AdTape(
-            ops: t.ops.push(4),
-            arg_a: t.arg_a.push(a),
-            arg_b: t.arg_b.push(b),
-            primal: t.primal.push(v),
-            aux_f: t.aux_f.push(0.0),
-        ),
-        id,
-    )
-};
+/// Records multiplication `t[a] * t[b]` (opcode `4`) onto `t`.
+ad_tape_mul(t: AdTape, a: int, b: int) -> (AdTape, int) = ad_tape_push(
+  t,
+  4,
+  a,
+  b,
+  tad_get_f(t.primal, a, 0.0) * tad_get_f(t.primal, b, 0.0),
+  0.0,
+);
 
-ad_tape_scale(t: AdTape, a: int, s: f64) -> (AdTape, int) = {
-    local id = t.ops.len;
-    local v = tad_get_f(t.primal, a, 0.0) * s;
-    (
-        AdTape(
-            ops: t.ops.push(5),
-            arg_a: t.arg_a.push(a),
-            arg_b: t.arg_b.push(-1),
-            primal: t.primal.push(v),
-            aux_f: t.aux_f.push(s),
-        ),
-        id,
-    )
-};
+/// Records constant scaling `t[a] * s` (opcode `5`) onto `t`.
+ad_tape_scale(t: AdTape, a: int, s: f64) -> (AdTape, int) = ad_tape_push(
+  t,
+  5,
+  a,
+  -1,
+  tad_get_f(t.primal, a, 0.0) * s,
+  s,
+);
 
-ad_tape_square(t: AdTape, a: int) -> (AdTape, int) = {
-    local id = t.ops.len;
-    local va = tad_get_f(t.primal, a, 0.0);
-    (
-        AdTape(
-            ops: t.ops.push(6),
-            arg_a: t.arg_a.push(a),
-            arg_b: t.arg_b.push(-1),
-            primal: t.primal.push(va * va),
-            aux_f: t.aux_f.push(0.0),
-        ),
-        id,
-    )
-};
-
-ad_tape_abs(t: AdTape, a: int) -> (AdTape, int) = {
-    local id = t.ops.len;
-    local va = tad_get_f(t.primal, a, 0.0);
-    (
-        AdTape(
-            ops: t.ops.push(7),
-            arg_a: t.arg_a.push(a),
-            arg_b: t.arg_b.push(-1),
-            primal: t.primal.push(if va < 0.0 { -va } else { va }),
-            aux_f: t.aux_f.push(0.0),
-        ),
-        id,
-    )
-};
-
-struct AdVjpStep {
-    adj: [f64],
-    k: bool,
+/// Records squaring `t[a]^2` (opcode `6`) onto `t`.
+ad_tape_square(t: AdTape, a: int) -> (AdTape, int) {
+  va = tad_get_f(t.primal, a, 0.0);
+  ad_tape_push(t, 6, a, -1, va * va, 0.0)
 }
+
+/// Records absolute value `|t[a]|` (opcode `7`) onto `t`.
+ad_tape_abs(t: AdTape, a: int) -> (AdTape, int) {
+  va = tad_get_f(t.primal, a, 0.0);
+  ad_tape_push(t, 7, a, -1, if va < 0.0 { -va } else { va }, 0.0)
+}
+
+/// Single-step accumulator pairing updated adjoint vector `adj` with kink flag `k`.
+struct AdVjpStep { adj: [f64], k: bool }
 
 /// Reverse-mode VJP backward sweep in `O(|tape|)` time; validates topological parent indices
 /// fail-closed (`#invalidTape`) and rejects `abs(0.0)` / NaN kinks (`#notDifferentiable`).
-ad_tape_vjp_reverse(t: AdTape, out_id: int, seed_cotangent: f64) -> [f64] | #invalidTape | #notDifferentiable = {
-    local n = t.ops.len;
-    if n < 1
-        || out_id < 0
-        || out_id >= n
-        || t.arg_a.len != n
-        || t.arg_b.len != n
-        || t.primal.len != n
-        || t.aux_f.len != n
-    {
-        #invalidTape
-    } else {
-        // Validate opcodes and topological parent references (`0 <= parent < i`) fail-closed.
-        local valid = loop {
-            initial i = 0;
-            initial ok = true;
-            while i <= out_id && ok;
-            local op = tad_get_i(t.ops, i, -1);
-            local a = tad_get_i(t.arg_a, i, -1);
-            local b = tad_get_i(t.arg_b, i, -1);
-            local step_ok = if op == 0 || op == 1 {
-                true
-            } else if op == 2 || op == 3 || op == 4 {
-                a >= 0 && a < i && b >= 0 && b < i
-            } else if op == 5 || op == 6 || op == 7 {
-                a >= 0 && a < i
-            } else {
-                false
-            };
-            ok' = step_ok;
-            i' = i + 1;
-        }.ok;
-        if !valid {
-            #invalidTape
-        } else {
-            local zeros = loop {
-                initial i = 0;
-                initial zs: [f64] = [];
-                while i < n;
-                zs' = zs.push(if i == out_id { seed_cotangent } else { 0.0 });
-                i' = i + 1;
-            }.zs;
-            local run = loop {
-                initial i = out_id;
-                initial adj = zeros;
-                initial kink = false;
-                while i >= 0 && !kink;
-                local g = tad_get_f(adj, i, 0.0);
-                local op = tad_get_i(t.ops, i, 0);
-                local a = tad_get_i(t.arg_a, i, -1);
-                local b = tad_get_i(t.arg_b, i, -1);
-                local st = if op == 2 {
-                    local a1 = tad_set_f(adj, a, tad_get_f(adj, a, 0.0) + g);
-                    AdVjpStep(adj: tad_set_f(a1, b, tad_get_f(a1, b, 0.0) + g), k: false)
-                } else if op == 3 {
-                    local a1 = tad_set_f(adj, a, tad_get_f(adj, a, 0.0) + g);
-                    AdVjpStep(adj: tad_set_f(a1, b, tad_get_f(a1, b, 0.0) - g), k: false)
-                } else if op == 4 {
-                    local va = tad_get_f(t.primal, a, 0.0);
-                    local vb = tad_get_f(t.primal, b, 0.0);
-                    local a1 = tad_set_f(adj, a, tad_get_f(adj, a, 0.0) + g * vb);
-                    AdVjpStep(adj: tad_set_f(a1, b, tad_get_f(a1, b, 0.0) + g * va), k: false)
-                } else if op == 5 {
-                    local sc = tad_get_f(t.aux_f, i, 0.0);
-                    AdVjpStep(adj: tad_set_f(adj, a, tad_get_f(adj, a, 0.0) + g * sc), k: false)
-                } else if op == 6 {
-                    local va = tad_get_f(t.primal, a, 0.0);
-                    AdVjpStep(adj: tad_set_f(adj, a, tad_get_f(adj, a, 0.0) + g * 2.0 * va), k: false)
-                } else if op == 7 {
-                    local va = tad_get_f(t.primal, a, 0.0);
-                    if va == 0.0 || f64_is_nan(va) {
-                        AdVjpStep(adj: adj, k: true)
-                    } else {
-                        local sgn = if va > 0.0 { 1.0 } else { -1.0 };
-                        AdVjpStep(adj: tad_set_f(adj, a, tad_get_f(adj, a, 0.0) + g * sgn), k: false)
-                    }
-                } else {
-                    AdVjpStep(adj: adj, k: false)
-                };
-                adj' = st.adj;
-                kink' = st.k;
-                i' = i - 1;
-            };
-            if run.kink { #notDifferentiable } else { run.adj }
-        }
-    }
-};
+ad_tape_vjp_reverse(t: AdTape, out_id: int, seed_cotangent: f64) -> [f64]
+  | #invalidTape
+  | #notDifferentiable = ad_tape_vjp_reverse_raw(
+  t.ops,
+  t.arg_a,
+  t.arg_b,
+  t.primal,
+  t.aux_f,
+  out_id,
+  seed_cotangent,
+);
 
 // --- 4. Griewank-Walther Binomial Revolve Checkpoint Schedule Planner ---
 
 /// Minimal-recomputation binomial Revolve checkpoint schedule (`peak_snaps_used <= snaps`).
 struct RevolvePlan {
-    local _tag: #revolvePlan = #revolvePlan,
-    total_steps: int,
-    snaps: int,
-    min_reps: int,
-    max_capacity: int,
-    peak_snaps_used: int,
-    reverse_steps_scheduled: int,
+  local _tag: #revolvePlan = #revolvePlan,
+  total_steps: int[1..],
+  snaps: int[1..],
+  min_reps: int[0..],
+  max_capacity: int[0..],
+  peak_snaps_used: int[1..],
+  reverse_steps_scheduled: int[1..],
 }
 
-// Computes minimal recomputation count `reps` such that `revolve_max_steps(snaps, reps) >= total_steps`
-// and verifies checkpoint slot conservation (`peak_snaps_used <= snaps`).
-revolve_plan_schedule(total_steps: int, snaps: int) -> RevolvePlan | #invalidRevolve =
-    if total_steps < 1 || snaps < 1 {
-        #invalidRevolve
-    } else {
-        local found = loop {
-            initial reps = 0;
-            initial cap = revolve_max_steps(snaps, 0);
-            while cap < total_steps && reps < 32;
-            reps' = reps + 1;
-            cap' = revolve_max_steps(snaps, reps + 1);
-        };
-        if found.cap < total_steps {
-            #invalidRevolve
-        } else {
-            local used = if total_steps < snaps { total_steps } else { snaps };
-            RevolvePlan(
-                total_steps: total_steps,
-                snaps: snaps,
-                min_reps: found.reps,
-                max_capacity: found.cap,
-                peak_snaps_used: used,
-                reverse_steps_scheduled: total_steps,
-            )
-        }
-    };
+/// Computes minimal recomputation count `reps` such that `revolve_max_steps(snaps, reps) >= total_steps`
+/// and verifies checkpoint slot conservation (`peak_snaps_used <= snaps`).
+revolve_plan_schedule(total_steps: int, snaps: int) -> RevolvePlan | #invalidRevolve = if total_steps < 1
+  || snaps < 1 { #invalidRevolve } else {
+  // Search upward over `reps = 0..=32` until binomial capacity covers `total_steps`.
+  found = loop {
+    initial .reps = 0;
+    initial .cap = revolve_max_steps(snaps, 0);
+    while cap < total_steps && reps < 32;
+    reps' = reps + 1;
+    cap' = revolve_max_steps(snaps, reps + 1);
+  };
+  if found.cap < total_steps { #invalidRevolve } else {
+    used = min(total_steps, snaps);
+    RevolvePlan(
+      total_steps:,
+      snaps:,
+      min_reps: max(0, found.reps),
+      max_capacity: max(0, found.cap),
+      peak_snaps_used: used,
+      reverse_steps_scheduled: total_steps,
+    )
+  }
+};

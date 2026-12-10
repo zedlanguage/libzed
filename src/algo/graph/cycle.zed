@@ -1,0 +1,106 @@
+// Canonical shortest directed cycle extraction (`O(V + E)` BFS)
+// (`libzed::algo::graph::cycle`, `PortCaps = []`).
+//
+// Locates the smallest vertex belonging to any cycle via Tarjan SCC, then executes a single
+// breadth-first search back to that vertex to recover the shortest directed cycle. Every array
+// mutation uses `set_int_in_bounds` / `set_bool_in_bounds` (`RC = 1`, `-> []`).
+
+import src.algo.graph.csr.{csr_has_self_loop_raw, set_bool_in_bounds, set_int_in_bounds};
+
+import src.algo.graph.scc.{scc_slice_nodes, tarjan_scc_raw};
+
+import src.core.ds.{fill_bools, fill_ints};
+
+/// Finds the smallest vertex ID participating in a nontrivial SCC or self-loop (`-1` if acyclic).
+local cycle_find_smallest_start(
+  n: int[0..],
+  offsets: [int],
+  targets: [int],
+  comp_of: [int],
+  comp_offsets: [int],
+  comp_nodes: [int],
+  comp_count: int[0..],
+) -> int = loop {
+  // Scan vertices in ascending ID order and halt on the first vertex in a cycle.
+  initial u = 0;
+  initial .best = -1;
+  while u < n && best < 0;
+  cid = comp_of[u] else #outOfBounds -> -1;
+  cnodes = scc_slice_nodes(comp_offsets, comp_nodes, comp_count, cid);
+  // A vertex lies on a cycle iff its SCC has `>= 2` members or it has a direct self-loop.
+  in_cycle = cnodes.len > 1 || csr_has_self_loop_raw(offsets, targets, u);
+  best' = if in_cycle { u } else { -1 };
+  u' = u + 1;
+}.best;
+
+/// Runs BFS from `start` until an edge returns directly to `start`, returning `(closing_node, parent)`.
+local cycle_bfs_to_start(n: int[0..], offsets: [int], targets: [int], start: int) -> (int, [int]) {
+  // Breadth-first queue guarantees the first edge returning to `start` yields a minimum-length cycle.
+  bfs = loop {
+    initial q = [start];
+    initial head = 0;
+    initial .parent = fill_ints(n, -1);
+    initial seen = set_bool_in_bounds(fill_bools(n, false), start, true);
+    initial .closing = -1;
+    while head < q.len && closing < 0;
+    u = q[head] else #outOfBounds -> start;
+    lo = offsets[u] else #outOfBounds -> 0;
+    hi = offsets[u + 1] else #outOfBounds -> lo;
+    // Scan outgoing edges of `u`; stop immediately upon finding closing edge `u -> start`.
+    step = loop {
+      initial ei = lo;
+      initial .qq = q;
+      initial .par = parent;
+      initial .sn = seen;
+      initial .cl = -1;
+      while ei < hi && cl < 0;
+      v = targets[ei] else #outOfBounds -> -1;
+      hit = v == start;
+      unseen = !hit && v >= 0 && !(sn[v] else #outOfBounds -> true);
+      // Record predecessor `parent[v] = u` in-place (`RC = 1`) for later path reconstruction.
+      cl' = if hit { u } else { -1 };
+      sn' = if unseen { set_bool_in_bounds(sn, v, true) } else { sn };
+      par' = if unseen { set_int_in_bounds(par, v, u) } else { par };
+      qq' = if unseen { qq.push(v) } else { qq };
+      ei' = ei + 1;
+    };
+    q' = step.qq;
+    parent' = step.par;
+    seen' = step.sn;
+    closing' = step.cl;
+    head' = head + 1;
+  };
+  (bfs.closing, bfs.parent)
+}
+
+/// Reconstructs the forward directed cycle `[start, ..., closing]` from BFS `parent` links.
+local cycle_reconstruct(start: int, closing: int, parent: [int]) -> [int] {
+  // Walk backward from `closing` to `start`, then reverse into forward traversal order.
+  rev = loop {
+    initial cur = closing;
+    initial .path = [];
+    while cur >= 0 && cur != start;
+    path' = path.push(cur);
+    cur' = parent[cur] else #outOfBounds -> -1;
+  }.path.push(start);
+  loop {
+    initial i = rev.len - 1;
+    initial .out = [];
+    while i >= 0;
+    out' = out.push(rev[i] else #outOfBounds -> start);
+    i' = i - 1;
+  }.out
+}
+
+/// Returns `[]` if CSR graph `(n, offsets, targets)` is acyclic, else the shortest directed
+/// cycle starting at the smallest cyclic vertex.
+shortest_cycle_raw(n: int[0..], offsets: [int], targets: [int]) -> [int] {
+  // Step 1: Tarjan SCC locates the smallest vertex belonging to any directed cycle.
+  scc = tarjan_scc_raw(n, offsets, targets);
+  start = cycle_find_smallest_start(n, offsets, targets, scc[0], scc[1], scc[2], scc[3]);
+  // Step 2: fast-path acyclic graphs and self-loops; otherwise run BFS back to `start`.
+  if start < 0 { [] } else if csr_has_self_loop_raw(offsets, targets, start) { [start] } else {
+    bfs = cycle_bfs_to_start(n, offsets, targets, start);
+    if bfs[0] < 0 { [] } else { cycle_reconstruct(start, bfs[0], bfs[1]) }
+  }
+}

@@ -32,14 +32,15 @@ only capability-safe I/O modules receive explicit least-privilege grants in
 ### `src/text/` — Text, Spans, Diagnostics & Structured Logging
 - `src/text/text.zed`: Strict RFC 3629 UTF-8 byte validation & scalar boundary clamping, ASCII predicates, newline normalization, `Span`, `O(log L)` `LineIndex`, `SourceMap`, and exact decimal/hex formatting & parsing.
 - `src/text/diag.zed`: Immutable `DiagDoc`/`DiagBag`, verified closed repair menus, non-overlapping `FixPlan` builder, control-character sanitizer, and deterministic plain / ANSI / JSON renderers.
-- `src/text/log.zed` (`grants: stdio, clock`): Level-filtered structured `LogRecord`/`LogSink` with monotonic sequence IDs, deterministic logical clock, and plain / JSON formatters.
+- `src/text/log.zed` (`grants: stdio, clock, log`): Level-filtered structured `LogRecord`/`LogSink` with monotonic sequence IDs, deterministic logical clock, plain / JSON formatters, and capability-checked OS clock (`clockNow`/`now`/`wallTime`), log (`logWrite`), and explicit `MainArgs` stdio entrypoints.
 
-### `src/sys/` — Caches, CLI, Capability-Safe I/O & Deterministic Parallelism
+### `src/sys/` — Caches, CLI, Capability-Safe I/O, Hardware PMU & Deterministic Parallelism
 - `src/sys/cache.zed`: Content-addressed open-addressed flat cache, bounded LRU cache, and refcount-GC eviction cache.
 - `src/sys/cli.zed`: Pure deterministic CLI subcommand/flag/option parser (`--long`, `-s`, `--`, repeated flags, `--flag=value` splitting, SymSpell typo suggestions, and usage renderer).
-- `src/sys/fs.zed` (`grants: fs`): Lexical path normalization with `#pathTraversal` rejection, segment-boundary prefix checks, `FsCap` allowlist, deterministic `VirtualFs`, and transactional `AtomicStage` with BLAKE3 digest guards.
-- `src/sys/parallel.zed` (pure): Cost-guarded `ForkMode` admission, balanced `0..<n` chunk partitioning, explicit `WorkBudget`, amortized-`O(1)` FIFO `WorkQueue`, Kahn level-synchronized DAG waves, and canonical balanced-tree associative reductions (`1-core == N-core` bit-identical).
-- `src/sys/proc.zed` (`grants: proc, env`): Hermetic `EnvFilter` (`PATH=/nonexistent`, `LC_ALL=C`, `TZ=UTC`), least-privilege `ProcCap` allowlists, `ProcSpec`, exit codes, and deterministic `MockProcRunner`.
+- `src/sys/fs.zed` (`grants: fs`): Lexical path normalization with `#pathTraversal` rejection, segment-boundary prefix checks, `FsCap` allowlist, deterministic `VirtualFs`, transactional `AtomicStage` with BLAKE3 digest guards, and capability-checked OS filesystem port entrypoints (`readFile`, `writeFile`, `fileExists`, `readDir`, `os_fs_stage_write_verify`).
+- `src/sys/parallel.zed` (pure): Cost-guarded `ForkMode` admission, balanced `0..<n` chunk partitioning, explicit `WorkBudget`, amortized-`O(1)` FIFO `WorkQueue`, Kahn level-synchronized DAG waves, canonical balanced-tree associative reductions, and multicore parallel `&&&`/`|||` cost-guarded combinators (`par_and`, `par_or`, `par_all_guarded`, `par_any_guarded`, `par_all_slice`, `par_any_slice`, `par_chunk_reduce_add`).
+- `src/sys/pmu.zed` (`grants: pmu`): Capability-checked hardware PMU counter handle registry (`MAX_OPEN_PMU_HANDLES = 64`, ABA-safe generational slots, idempotent double-close, strict `@pure`/`@cryptosafe` exclusion, `#pmuUnavailable`/`#pmuMultiplexed` fail-closed validation), heap-allocation telemetry helpers, exact integer-ratio `1x -> 8x` scaling verdict evaluator (`<= 9.0x` preferred, `< 10.5x` hard cap, `<= 1.5x` `O(1)` `#expectZero`, `<= 2.0x` `O(log n)`), benchmark name classification, and `zedc.bench.v1` JSON formatter.
+- `src/sys/proc.zed` (`grants: proc, env`): Hermetic `EnvFilter` (`PATH=/nonexistent`, `LC_ALL=C`, `TZ=UTC`), least-privilege `ProcCap` allowlists, `ProcSpec`, exit codes, deterministic `MockProcRunner`, and capability-checked OS process execution (`runProc`, `os_proc_run`, `os_proc_run_hermetic`, `os_proc_audit_allowlist`).
 
 ### `src/proto/` — Protocols & RPC Framing
 - `src/proto/json_rpc.zed`: Strict RFC 8259 iterative JSON lexer/parser/serializer plus `Content-Length` (LSP) and NDJSON (MCP stdio) JSON-RPC 2.0 frame codecs.
@@ -58,4 +59,4 @@ only capability-safe I/O modules receive explicit least-privilege grants in
 - Full 22-crate inventory and complexity contracts: `docs/bootstrap_manifest.md`
 - Post-bootstrap push-down extraction plan: `docs/extract_plan.md`
 - Package manifest & capability grants: `zed.manifest`
-- Verification & benchmark suites: `tests/ds_math_test.zed`, `tests/text_diag_test.zed`, `tests/io_sys_test.zed`, `tests/all_test.zed`, `tests/bench_drivers.zed`, `tests/pushdown_test.zed`, `tests/pushdown_bench.zed`, `tests/codec_archive_test.zed`, `tests/codec_archive_bench.zed`, `tests/vfs_test.zed`, and `tests/vfs_bench.zed`
+- Verification & benchmark suites: `tests/ds_math_test.zed`, `tests/text_diag_test.zed`, `tests/io_sys_test.zed`, `tests/io_sys_live.zed`, `tests/pmu_test.zed`, `tests/all_test.zed`, `tests/bench_drivers.zed`, `tests/pushdown_test.zed`, `tests/pushdown_bench.zed`, `tests/codec_archive_test.zed`, `tests/codec_archive_bench.zed`, `tests/vfs_test.zed`, and `tests/vfs_bench.zed`

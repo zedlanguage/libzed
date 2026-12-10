@@ -1,0 +1,231 @@
+// Pure-Zed RAR4 (`Rar!\x1a\x07\x00`) container parser and Stored (`0x30`) extractor
+// (`libzed::codec::rar::rar4`, `PortCaps = []`).
+//
+// Zero-cycle submodule backing `src.codec.rar`:
+// - Verifies the low 16 bits of IEEE CRC-32 over every RAR4 block header (`#corruptChecksum`).
+// - Rejects encrypted main headers (`0x0080`), encrypted files (`0x0004`), split/solid/
+//   64-bit large-size file flags (`0x01 | 0x02 | 0x10 | 0x100`), and non-Stored
+//   compression methods (`method != 0x30`), failing closed with `#encryptedArchive`
+//   or `#unsupportedRarMethod`.
+// - Validates `LONG_BLOCK` (`0x8000`) auxiliary skip sizes on non-file blocks, enforces
+//   `archive_validate_path` and `ArchiveLimits`, and checks full 32-bit file CRC-32.
+
+import src.codec.archive_base.{
+  ArchiveEntry,
+  ArchiveLimits,
+  archive_empty_entries,
+  archive_ratio_ok,
+  archive_validate_path,
+};
+
+import src.codec.crc.{
+  codec_empty,
+  codec_get_u8,
+  codec_slice_bytes,
+  codec_u16_le,
+  codec_u32_le,
+  crc32_ieee,
+  crc32_ieee_slice,
+};
+
+/// Parses and extracts a single RAR4 file block (`htype == 0x74`) at offset `p`.
+/// RAR4 fixed file-header offsets relative to `p`:
+/// - `7..11`: `PACK_SIZE` (u32 LE), `11..15`: `UNP_SIZE` (u32 LE),
+/// - `16..20`: `FILE_CRC` (u32 LE), `25`: `METHOD` (`0x30` = Stored),
+/// - `26..28`: `NAME_SIZE` (u16 LE), `32..32+NAME_SIZE`: entry path bytes.
+local rar4_parse_file(
+  data: [int],
+  p: int,
+  hflags: int,
+  hsize: int,
+  limits: ArchiveLimits,
+  cur_count: int,
+  cur_total: int,
+) -> (ArchiveEntry, int)
+  | #badRar
+  | #encryptedArchive
+  | #unsupportedRarMethod
+  | #unsafeArchivePath
+  | #corruptChecksum
+  | #limitExceeded = if hsize < 32 {
+  // Minimum RAR4 file block header length is 32 bytes before the filename.
+  #badRar
+} else if bitAnd(hflags, 4) != 0 {
+  // Flag 0x0004 (`LHD_PASSWORD`) marks an encrypted file entry.
+  #encryptedArchive
+} else if bitAnd(hflags, 275) != 0 {
+  // Reject LHD_SPLIT_BEFORE (0x01), LHD_SPLIT_AFTER (0x02), LHD_SOLID (0x10), LHD_LARGE (0x100).
+  #unsupportedRarMethod
+} else {
+  // Read fixed little-endian RAR4 file header fields.
+  pack_sz = codec_u32_le(data, p + 7);
+  unp_sz = codec_u32_le(data, p + 11);
+  fcrc = codec_u32_le(data, p + 16);
+  method = codec_get_u8(data, p + 25);
+  nlen = codec_u16_le(data, p + 26);
+  // Fail closed if the filename overruns `hsize` or packed payload overruns `data`.
+  if 32 + nlen > hsize || p + hsize + pack_sz > data.len { #badRar } else if method != 48 {
+    // Only RAR4 method `0x30` (48 = Stored) is supported for RAR4 containers.
+    #unsupportedRarMethod
+  } else {
+    // Slice raw filename bytes right after the 32-byte fixed file header.
+    path = codec_slice_bytes(data, p + 32, nlen);
+    // Bits 5..7 all set (`0xE0` = 224) indicate a directory entry.
+    is_dir = bitAnd(hflags, 224) == 224;
+    if !archive_validate_path(path) {
+      // Reject absolute paths, NULs, drive letters, and `..` traversal segments.
+      #unsafeArchivePath
+    } else if cur_count >= limits.max_entry_count
+      || cur_total + unp_sz > limits.max_uncompressed_bytes
+      || !archive_ratio_ok(pack_sz, unp_sz, limits.max_compression_ratio) {
+      // Enforce entry-count, cumulative-byte, and compression-ratio caps.
+      #limitExceeded
+    } else {
+      // Directory entries carry zero bytes; regular files verify size and IEEE CRC-32.
+      body = if is_dir { codec_empty() } else { codec_slice_bytes(data, p + hsize, pack_sz) };
+      if !is_dir && (body.len != unp_sz || crc32_ieee(body) != fcrc) { #corruptChecksum } else {
+        (ArchiveEntry(path:, data: body, is_dir:), p + hsize + pack_sz)
+      }
+    }
+  }
+};
+
+/// Computes the next block offset for a non-file RAR4 block (such as comment or
+/// subblock), checking `LONG_BLOCK` (`0x8000`) additional data size bounds.
+local rar4_skip_nonfile(data: [int], p: int, hflags: int, hsize: int) -> int | #badRar = if bitAnd(
+  hflags,
+  32768,
+)
+  != 0 {
+  // `LONG_BLOCK` carries a 4-byte `ADD_SIZE` at offset `p + 7`, requiring `hsize >= 11`.
+  if hsize < 11 { #badRar } else {
+    add_sz = codec_u32_le(data, p + 7);
+    // Fail closed if the auxiliary data span extends past archive EOF.
+    if p + hsize + add_sz > data.len { #badRar } else { p + hsize + add_sz }
+  }
+} else {
+  // Non-`LONG_BLOCK` headers contain only `hsize` bytes with no trailing payload.
+  p + hsize
+};
+
+/// Reads and CRC-verifies the 7-byte base header of a RAR4 block at offset `p`:
+/// `[HEAD_CRC: u16, HEAD_TYPE: u8, HEAD_FLAGS: u16, HEAD_SIZE: u16]`.
+/// Returns `(htype, hflags, hsize)` or `#badRar` / `#corruptChecksum`.
+local rar4_read_header(data: [int], p: int) -> (int, int, int) | #badRar | #corruptChecksum = if p + 7
+  > data.len {
+  // Remaining trailing bytes shorter than the 7-byte base RAR4 header fail closed.
+  #badRar
+} else {
+  hcrc = codec_u16_le(data, p);
+  htype = codec_get_u8(data, p + 2);
+  hflags = codec_u16_le(data, p + 3);
+  hsize = codec_u16_le(data, p + 5);
+  // Validate base header length (`>= 7`) and low-16-bit IEEE CRC-32 over `p+2..p+hsize`.
+  if hsize < 7 || p + hsize > data.len { #badRar } else if bitAnd(
+    crc32_ieee_slice(data, p + 2, hsize - 2),
+    65535,
+  )
+    != hcrc { #corruptChecksum } else { (htype, hflags, hsize) }
+};
+
+/// Maps the internal RAR4 scan error code (`0..=6`) to the public fail-closed union.
+local rar4_finish_result(err: int, entries: [ArchiveEntry]) -> [ArchiveEntry]
+  | #badRar
+  | #encryptedArchive
+  | #unsupportedRarMethod
+  | #unsafeArchivePath
+  | #corruptChecksum
+  | #limitExceeded = match err {
+  // Translate loop error tags `1..=6` to exact public error atoms; `0` returns `entries`.
+  1 -> #badRar,
+  2 -> #encryptedArchive,
+  3 -> #unsupportedRarMethod,
+  4 -> #unsafeArchivePath,
+  5 -> #corruptChecksum,
+  6 -> #limitExceeded,
+  _ -> entries,
+};
+
+/// Unpacks a verified RAR4 archive (starting right after the 7-byte magic signature)
+/// under `limits`, failing closed on bad header/payload CRCs, encryption, unsupported
+/// methods, traversal paths, or limit breaches.
+rar4_unpack(data: [int], limits: ArchiveLimits) -> [ArchiveEntry]
+  | #badRar
+  | #encryptedArchive
+  | #unsupportedRarMethod
+  | #unsafeArchivePath
+  | #corruptChecksum
+  | #limitExceeded {
+  // Scan sequential RAR4 blocks starting at byte 7 right after `Rar!\x1a\x07\x00`.
+  st = loop {
+    initial p = 7;
+    initial .entries = archive_empty_entries();
+    initial tot_u = 0;
+    initial .err = 0;
+    initial done = false;
+    while p < data.len && !done && err == 0;
+    match rar4_read_header(data, p) {
+      #badRar -> {
+        err' = 1;
+      },
+      #corruptChecksum -> {
+        err' = 5;
+      },
+      hdr -> {
+        htype = hdr[0];
+        hflags = hdr[1];
+        hsize = hdr[2];
+        match htype {
+          // Main archive header (`0x73` = 115): bit 0x0080 marks encrypted headers.
+          115 -> {
+            if bitAnd(hflags, 128) != 0 {
+              err' = 2;
+            };
+            p' = p + hsize;
+          },
+          // End-of-archive marker (`0x7B` = 123) terminates block scanning cleanly.
+          123 -> {
+            done' = true;
+            p' = p + hsize;
+          },
+          // File header block (`0x74` = 116): validate and extract Stored payload.
+          116 -> match rar4_parse_file(data, p, hflags, hsize, limits, entries.len, tot_u) {
+            #badRar -> {
+              err' = 1;
+            },
+            #encryptedArchive -> {
+              err' = 2;
+            },
+            #unsupportedRarMethod -> {
+              err' = 3;
+            },
+            #unsafeArchivePath -> {
+              err' = 4;
+            },
+            #corruptChecksum -> {
+              err' = 5;
+            },
+            #limitExceeded -> {
+              err' = 6;
+            },
+            fe -> {
+              p' = fe[1];
+              entries' = entries.push(fe[0]);
+              tot_u' = tot_u + fe[0].data.len;
+            },
+          },
+          // Any other RAR4 block kind: skip header plus optional `LONG_BLOCK` data.
+          _ -> match rar4_skip_nonfile(data, p, hflags, hsize) {
+            #badRar -> {
+              err' = 1;
+            },
+            next_p -> {
+              p' = next_p;
+            },
+          },
+        }
+      },
+    }
+  };
+  rar4_finish_result(st.err, st.entries)
+}

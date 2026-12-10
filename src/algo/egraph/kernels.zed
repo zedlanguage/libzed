@@ -1,0 +1,259 @@
+// Open-addressed hash-consing, congruence-closure rebuild, bottom-up acyclic cost
+// extraction, and independent proof-forest verification kernels
+// (`libzed::algo::egraph::kernels`, `PortCaps = []`).
+//
+// Operates on flat structure-of-arrays tables so `src.algo.egraph` stays cycle-free and
+// well within 500 LOC / 80 LOC-per-function budgets. Every `.set` uses `-> []` after bounds
+// validation to preserve Perceus `RC = 1` in-place mutation.
+
+import src.core.ds.{UnionFind, fill_ints, uf_find_root, uf_union};
+
+// --- Bounds-Safe Array & Hash-Consing Primitives ---
+
+/// Reads `xs[idx]`, returning `def` when out of bounds.
+eg_get(xs: [int], idx: int, def: int) -> int = xs[idx] else #outOfBounds -> def;
+
+/// Writes `xs[idx] = val` in-place (`RC = 1`) when `0 <= idx < xs.len`; returns `xs` unchanged
+/// otherwise.
+eg_set(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Returns the smallest power of two `>= max(16, n)` for open-addressed table masking.
+eg_next_pow2(n: int) -> int = loop {
+  initial .p = 16;
+  while p < n;
+  p' = p * 2;
+}.p;
+
+/// Hashes canonical e-node key `(op, c0, c1, val)` into a table slot masked by `mask`.
+eg_hash_node(op: int, c0: int, c1: int, val: int, mask: int) -> int {
+  h0 = op * 1000003 + c0 * 9176 + c1 * 2654435 + val * 31337;
+  h1 = bitXor(h0, h0 div 65536);
+  bitAnd(h1, mask)
+}
+
+/// Linear-probes open-addressed `slots` for canonical e-node `(op, c0, c1, val)`.
+///
+/// Returns `(found_node_id, free_slot)` where unused components are `-1`.
+eg_probe_slots(
+  ht_cap: int,
+  slots: [int],
+  node_op: [int],
+  node_c0: [int],
+  node_c1: [int],
+  node_val: [int],
+  op: int,
+  c0: int,
+  c1: int,
+  val: int,
+) -> (int, int) {
+  mask = ht_cap - 1;
+  start = eg_hash_node(op, c0, c1, val, mask);
+  res = loop {
+    initial off = 0;
+    initial .found_node = -1;
+    initial .free_slot = -1;
+    initial done = false;
+    while off < ht_cap && !done;
+    slot = bitAnd(start + off, mask);
+    nid = eg_get(slots, slot, -1);
+    if nid < 0 {
+      // Empty slot terminates the probe chain and supplies the insertion target.
+      found_node' = -1;
+      free_slot' = slot;
+      done' = true;
+      off' = off + 1;
+    } else {
+      same = eg_get(node_op, nid, -1) == op
+        && eg_get(node_c0, nid, -1) == c0
+        && eg_get(node_c1, nid, -1) == c1
+        && eg_get(node_val, nid, 0) == val;
+      found_node' = if same { nid } else { -1 };
+      done' = same;
+      off' = off + 1;
+    };
+  };
+  (res.found_node, res.free_slot)
+}
+
+// --- Congruence-Closure Rebuild Kernel ---
+
+/// Executes one congruence-closure rebuild sweep across all e-nodes: re-canonicalizes children,
+/// inserts each e-node into a fresh hash-cons table, and merges congruent classes (`rule_id = 99`).
+///
+/// Returns `(uf, node_c0, node_c1, ht_slots, pf_lhs, pf_rhs, pf_rule, changed)`.
+eg_rebuild_pass_raw(
+  uf_in: UnionFind,
+  node_op: [int],
+  node_c0_in: [int],
+  node_c1_in: [int],
+  node_val: [int],
+  node_cls: [int],
+  ht_cap: int,
+  pf_lhs_in: [int],
+  pf_rhs_in: [int],
+  pf_rule_in: [int],
+) -> (UnionFind, [int], [int], [int], [int], [int], [int], bool) {
+  n = node_op.len;
+  pass = loop {
+    initial i = 0;
+    initial .uf = uf_in;
+    initial .c0s = node_c0_in;
+    initial .c1s = node_c1_in;
+    initial .slots = fill_ints(ht_cap, -1);
+    initial .pl = pf_lhs_in;
+    initial .pr = pf_rhs_in;
+    initial .pk = pf_rule_in;
+    initial .ch = false;
+    while i < n;
+    // Canonicalize child e-class representatives against the current union-find forest.
+    op = eg_get(node_op, i, 0);
+    r0 = eg_get(c0s, i, -1);
+    r1 = eg_get(c1s, i, -1);
+    nc0 = if r0 >= 0 { uf_find_root(uf, r0) } else { -1 };
+    nc1 = if r1 >= 0 { uf_find_root(uf, r1) } else { -1 };
+    val = eg_get(node_val, i, 0);
+    c0s2 = if nc0 != r0 { eg_set(c0s, i, nc0) } else { c0s };
+    c1s2 = if nc1 != r1 { eg_set(c1s, i, nc1) } else { c1s };
+    // Probe fresh hash-cons table: merge classes on collision, else record `i` in free slot.
+    ins = eg_probe_slots(ht_cap, slots, node_op, c0s2, c1s2, node_val, op, nc0, nc1, val);
+    hit = ins[0];
+    empty_s = ins[1];
+    if hit >= 0 {
+      ca = uf_find_root(uf, eg_get(node_cls, hit, 0));
+      cb = uf_find_root(uf, eg_get(node_cls, i, 0));
+      if ca != cb {
+        // Congruent e-nodes in distinct classes: union and log congruence proof edge (rule 99).
+        ures = uf_union(uf, ca, cb);
+        uf' = ures[0];
+        pl' = pl.push(ca);
+        pr' = pr.push(cb);
+        pk' = pk.push(99);
+        ch' = true;
+      };
+    } else if empty_s >= 0 {
+      // Unique canonical e-node: install into the first free open-addressed table slot.
+      slots' = eg_set(slots, empty_s, i);
+    };
+    c0s' = c0s2;
+    c1s' = c1s2;
+    i' = i + 1;
+  };
+  (pass.uf, pass.c0s, pass.c1s, pass.slots, pass.pl, pass.pr, pass.pk, pass.ch)
+}
+
+// --- Knuth-Dijkstra Bottom-Up Acyclic Minimum-Cost Extraction Kernel ---
+
+/// Runs bottom-up fixed-point relaxation over all e-nodes to find the minimum acyclic term cost
+/// and witness e-node for every e-class.
+///
+/// Returns `(best_cost_by_root, best_node_by_root)`.
+eg_extract_fixpoint_raw(
+  uf: UnionFind,
+  node_op: [int],
+  node_c0: [int],
+  node_c1: [int],
+  node_cls: [int],
+  op_costs: [int],
+) -> ([int], [int]) {
+  n = node_op.len;
+  inf = 1000000000;
+  cap = uf.parent.len;
+  run = loop {
+    initial round = 0;
+    initial .best_c = fill_ints(cap, inf);
+    initial .best_n = fill_ints(cap, -1);
+    initial changed = true;
+    while round < n + 1 && changed;
+    // Relax each e-node's total cost `op_cost + cost(c0) + cost(c1)` into its root e-class.
+    pass = loop {
+      initial i = 0;
+      initial .bc = best_c;
+      initial .bn = best_n;
+      initial .ch = false;
+      while i < n;
+      op = eg_get(node_op, i, 0);
+      base_cost = eg_get(op_costs, op, 1);
+      c0 = eg_get(node_c0, i, -1);
+      c1 = eg_get(node_c1, i, -1);
+      cost0 = if c0 >= 0 { eg_get(bc, uf_find_root(uf, c0), inf) } else { 0 };
+      cost1 = if c1 >= 0 { eg_get(bc, uf_find_root(uf, c1), inf) } else { 0 };
+      total = if cost0 >= inf || cost1 >= inf { inf } else { base_cost + cost0 + cost1 };
+      root = uf_find_root(uf, eg_get(node_cls, i, 0));
+      cur_c = eg_get(bc, root, inf);
+      better = total < cur_c;
+      bc' = if better { eg_set(bc, root, total) } else { bc };
+      bn' = if better { eg_set(bn, root, i) } else { bn };
+      ch' = ch || better;
+      i' = i + 1;
+    };
+    best_c' = pass.bc;
+    best_n' = pass.bn;
+    changed' = pass.ch;
+    round' = round + 1;
+  };
+  (run.best_c, run.best_n)
+}
+
+// --- Independent Proof-Forest Certificate Verifier Kernel ---
+
+/// Checks a single proof-forest derivation step `i` (`0=Refl`, `1=Rule`, `2=Sym`, `3=Trans`),
+/// returning `(step_valid, proven_lhs, proven_rhs)`.
+local eg_check_proof_step(k: int, a: int, b: int, aux: int, i: int, proven_l: [int], proven_r: [int]) -> (
+  bool,
+  int,
+  int,
+) = match k {
+  // Reflexivity: `a == a` for non-negative class ID `a`.
+  0 -> (a == b && a >= 0, a, b),
+  // Primitive rule edge: `a == b` justified by rule ID `1..=99`.
+  1 -> (a >= 0 && b >= 0 && aux is int[1..=99], a, b),
+  // Symmetry: flips prior proven equality `a < i`.
+  2 -> if a >= 0 && a < i { (true, eg_get(proven_r, a, -1), eg_get(proven_l, a, -1)) } else {
+    (false, -1, -1)
+  },
+  // Transitivity: chains prior equalities `a < i` and `b < i` where `rhs(a) == lhs(b)`.
+  3 -> if a >= 0 && a < i && b >= 0 && b < i {
+    r1 = eg_get(proven_r, a, -1);
+    l2 = eg_get(proven_l, b, -2);
+    (r1 == l2, eg_get(proven_l, a, -1), eg_get(proven_r, b, -1))
+  } else { (false, -1, -1) },
+  _ -> (false, -1, -1),
+};
+
+/// Independently verifies every derivation step in a proof-forest certificate in `O(|cert|)` time
+/// and checks that the final proven equality matches `(goal_lhs, goal_rhs)`.
+eg_verify_proof_raw(
+  step_kinds: [int],
+  step_a: [int],
+  step_b: [int],
+  step_aux: [int],
+  goal_lhs: int,
+  goal_rhs: int,
+) -> bool {
+  m = step_kinds.len;
+  if m < 1 || step_a.len != m || step_b.len != m || step_aux.len != m { false } else {
+    run = loop {
+      initial i = 0;
+      initial .proven_l: [int] = [];
+      initial .proven_r: [int] = [];
+      initial .ok = true;
+      while i < m && ok;
+      st = eg_check_proof_step(
+        eg_get(step_kinds, i, -1),
+        eg_get(step_a, i, -1),
+        eg_get(step_b, i, -1),
+        eg_get(step_aux, i, -1),
+        i,
+        proven_l,
+        proven_r,
+      );
+      proven_l' = proven_l.push(st[1]);
+      proven_r' = proven_r.push(st[2]);
+      ok' = st[0];
+      i' = i + 1;
+    };
+    run.ok && eg_get(run.proven_l, m - 1, -1) == goal_lhs && eg_get(run.proven_r, m - 1, -1) == goal_rhs
+  }
+}

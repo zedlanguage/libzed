@@ -1,350 +1,206 @@
 // Pure-Zed `.xz` v1.0.4 stream encoder and decoder (`libzed::codec::xz`, `PortCaps = []`).
-// Decodes multi-stream `.xz` with LZMA2/LZMA1 blocks, CRC32/CRC64-ECMA checks, index &
-// footer verification; encodes canonical CRC64-ECMA `.xz` streams compatible with `unxz`.
+//
+// Decodes single and concatenated multi-stream `.xz` files with LZMA2/LZMA1 blocks, CRC32 and
+// CRC64-ECMA integrity checks, index & footer verification, and anti-bomb limits; encodes
+// canonical CRC64-ECMA `.xz` streams compatible with standard `unxz`. Heavy VLI, check, block,
+// index, and footer helpers live in `src.codec.xz.{vli_check,block}` with zero import cycles.
 
 import src.codec.crc.{
-    Crc64,
-    codec_append,
-    codec_empty,
-    codec_get_u8,
-    codec_push_u32_le,
-    codec_u32_le,
-    crc32_ieee,
-    crc32_ieee_slice,
-    crc64_ecma,
-    crc64_eq,
-    crc64_push_le,
-};
-import src.codec.lzma2.{Lzma2Out, lzma2_decode, lzma2_encode_chunks};
-
-local xz_push_vli(buf: [int], v: int) -> [int] =
-    if v <= 0 {
-        buf.push(0)
-    } else {
-        loop {
-            initial rem = v; initial out = buf; initial done = false;
-            while !done;
-            if rem < 128 {
-                out' = out.push(rem); rem' = 0; done' = true;
-            } else {
-                out' = out.push(bitOr(bitAnd(rem, 127), 128)); rem' = shr(rem, 7); done' = false;
-            }
-        }.out
-    };
-
-local xz_read_vli(data: [int], pos: int, limit: int) -> (int, int) | #badXz = {
-    local st = loop {
-        initial p = pos; initial sh = 0; initial acc = 0; initial done = false; initial err = false;
-        while !done && !err;
-        if p >= limit || sh >= 63 {
-            err' = true; p' = p; sh' = sh; acc' = acc; done' = false;
-        } else {
-            local b = codec_get_u8(data, p);
-            local s = if sh < 0 { 0 } else { sh };
-            acc' = bitOr(acc, shl(bitAnd(b, 127), s));
-            done' = bitAnd(b, 128) == 0;
-            p' = p + 1;
-            sh' = sh + 7;
-            err' = false;
-        }
-    };
-    if st.err { #badXz } else { (st.p, st.acc) }
+  codec_append,
+  codec_empty,
+  codec_get_u8,
+  codec_push_u32_le,
+  codec_u32_le,
+  crc32_ieee,
+  crc32_ieee_slice,
+  crc64_ecma,
+  crc64_push_le,
 };
 
-// Supported `.xz` check byte sizes: `0=None (0 B)`, `1=CRC32 (4 B)`, `4=CRC64-ECMA (8 B)`.
-local xz_check_size(check_type: int) -> int =
-    if check_type == 0 {
-        0
-    } else if check_type == 1 {
-        4
-    } else if check_type == 4 {
-        8
-    } else {
-        -1
-    };
+import src.codec.lzma2.{lzma2_encode_chunks};
 
-local xz_verify_block_check(
-    data: [int],
-    pos: int,
-    check_type: int,
-    payload: [int],
-) -> int | #badXz | #corruptChecksum =
-    if check_type == 0 {
-        pos
-    } else if check_type == 1 {
-        if pos + 4 > data.len {
-            #badXz
-        } else if codec_u32_le(data, pos) != crc32_ieee(payload) {
-            #corruptChecksum
-        } else {
-            pos + 4
-        }
-    } else if check_type == 4 {
-        if pos + 8 > data.len {
-            #badXz
-        } else {
-            local want = Crc64(hi: codec_u32_le(data, pos + 4), lo: codec_u32_le(data, pos));
-            if !crc64_eq(crc64_ecma(payload), want) { #corruptChecksum } else { pos + 8 }
-        }
-    } else {
-        #badXz
-    };
+import src.codec.xz.block.{xz_decode_block, xz_verify_index_and_footer};
 
-local xz_verify_pad_zeros(data: [int], start: int, count: int) -> bool =
-    if start + count > data.len {
-        false
-    } else {
-        loop {
-            initial i = 0; initial ok = true;
-            while i < count && ok;
-            ok' = codec_get_u8(data, start + i) == 0;
-            i' = i + 1;
-        }.ok
-    };
+import src.codec.xz.vli_check.{xz_check_size, xz_push_vli, xz_push_zero_pad};
 
-local xz_decode_block(
-    data: [int],
-    pos: int,
-    check_type: int,
-    max_out: int,
-) -> (int, [int], int) | #badXz | #corruptChecksum | #limitExceeded = {
-    local hdr_len = (codec_get_u8(data, pos) + 1) * 4;
-    if pos + hdr_len > data.len {
-        #badXz
-    } else if crc32_ieee_slice(data, pos, hdr_len - 4) != codec_u32_le(data, pos + hdr_len - 4) {
-        #corruptChecksum
-    } else {
-        local bflags = codec_get_u8(data, pos + 1);
-        local n_filters = bitAnd(bflags, 3) + 1;
-        if bitAnd(bflags, 60) != 0 || n_filters != 1 {
-            #badXz
-        } else {
-            local h_lim = pos + hdr_len - 4;
-            local c_vli = if bitAnd(bflags, 64) != 0 {
-                match xz_read_vli(data, pos + 2, h_lim) { #badXz -> (-1, -1), r -> (r[0], r[1]) }
-            } else { (pos + 2, -1) };
-            local u_vli = if c_vli[0] < 0 {
-                (-1, -1)
-            } else if bitAnd(bflags, 128) != 0 {
-                match xz_read_vli(data, c_vli[0], h_lim) { #badXz -> (-1, -1), r -> (r[0], r[1]) }
-            } else { (c_vli[0], -1) };
-            local p2 = u_vli[0];
-            local decl_comp = c_vli[1];
-            local decl_uncomp = u_vli[1];
-            // Expect LZMA2 filter ID 0x21 (33), prop_size=1, valid dict prop <= 40, and zero header pad.
-            if p2 < 0 || p2 + 3 > h_lim
-                || codec_get_u8(data, p2) != 33
-                || codec_get_u8(data, p2 + 1) != 1
-                || codec_get_u8(data, p2 + 2) > 40
-                || !xz_verify_pad_zeros(data, p2 + 3, h_lim - (p2 + 3))
-            {
-                #badXz
-            } else if decl_uncomp > max_out {
-                #limitExceeded
-            } else {
-                local dec_cap = if decl_uncomp >= 0 && decl_uncomp < max_out { decl_uncomp } else { max_out };
-                match lzma2_decode(data, pos + hdr_len, dec_cap) {
-                    #badXz -> #badXz,
-                    #limitExceeded -> #limitExceeded,
-                    lz -> {
-                        local comp_len = lz.next_pos - (pos + hdr_len);
-                        local pad = (4 - (comp_len mod 4)) mod 4;
-                        if (decl_comp >= 0 && comp_len != decl_comp)
-                            || (decl_uncomp >= 0 && lz.bytes.len != decl_uncomp)
-                            || !xz_verify_pad_zeros(data, lz.next_pos, pad)
-                        {
-                            #badXz
-                        } else {
-                            match xz_verify_block_check(data, lz.next_pos + pad, check_type, lz.bytes) {
-                                #badXz -> #badXz,
-                                #corruptChecksum -> #corruptChecksum,
-                                next_p -> {
-                                    local unpadded = hdr_len + comp_len + xz_check_size(check_type);
-                                    (next_p, lz.bytes, unpadded)
-                                },
-                            }
-                        }
-                    },
-                }
-            }
-        }
-    }
-};
+/// Validates the 6-byte `.xz` stream magic (`FD 37 7A 58 5A 00`) plus zero first flag byte.
+local xz_has_stream_header(data: [int], pos: int) -> bool = pos + 12 <= data.len
+  && codec_get_u8(data, pos) == 253
+  && codec_get_u8(data, pos + 1) == 55
+  && codec_get_u8(data, pos + 2) == 122
+  && codec_get_u8(data, pos + 3) == 88
+  && codec_get_u8(data, pos + 4) == 90
+  && codec_get_u8(data, pos + 5) == 0
+  && codec_get_u8(data, pos + 6) == 0;
 
-local xz_verify_index_and_footer(
-    data: [int],
-    idx_start: int,
-    flags_b1: int,
-    unpads: [int],
-    uncomps: [int],
-) -> int | #badXz | #corruptChecksum =
-    match xz_read_vli(data, idx_start + 1, data.len) {
-        #badXz -> #badXz,
-        rn -> if rn[1] != unpads.len {
-            #badXz
-        } else {
-            local st = loop {
-                initial i = 0; initial p = rn[0]; initial bad = false;
-                while i < unpads.len && !bad;
-                match xz_read_vli(data, p, data.len) {
-                    #badXz -> { bad' = true; p' = p; i' = i + 1; },
-                    ru -> match xz_read_vli(data, ru[0], data.len) {
-                        #badXz -> { bad' = true; p' = p; i' = i + 1; },
-                        rc -> {
-                            local ok = ru[1] == (unpads[i] else #outOfBounds -> -1)
-                                && rc[1] == (uncomps[i] else #outOfBounds -> -1);
-                            bad' = !ok; p' = rc[0]; i' = i + 1;
-                        },
-                    },
-                }
-            };
-            if st.bad {
-                #badXz
-            } else {
-                local raw_len = st.p - idx_start;
-                local pad = (4 - (raw_len mod 4)) mod 4;
-                local crc_pos = st.p + pad;
-                local idx_total = crc_pos + 4 - idx_start;
-                if !xz_verify_pad_zeros(data, st.p, pad) || crc_pos + 16 > data.len {
-                    #badXz
-                } else if crc32_ieee_slice(data, idx_start, crc_pos - idx_start) != codec_u32_le(data, crc_pos) {
-                    #corruptChecksum
-                } else {
-                    local fpos = crc_pos + 4;
-                    local fcrc = codec_u32_le(data, fpos);
-                    local bsize = (codec_u32_le(data, fpos + 4) + 1) * 4;
-                    if crc32_ieee_slice(data, fpos + 4, 6) != fcrc {
-                        #corruptChecksum
-                    } else if bsize != idx_total
-                        || codec_get_u8(data, fpos + 8) != 0
-                        || codec_get_u8(data, fpos + 9) != flags_b1
-                        || codec_get_u8(data, fpos + 10) != 89
-                        || codec_get_u8(data, fpos + 11) != 90
-                    {
-                        #badXz
-                    } else {
-                        // Skip optional 4-byte zero stream padding.
-                        loop {
-                            initial p = fpos + 12;
-                            while p + 4 <= data.len && xz_verify_pad_zeros(data, p, 4);
-                            p' = p + 4;
-                        }.p
-                    }
-                }
-            }
+/// Decodes all consecutive blocks of one `.xz` stream starting at `start` until the `0x00` index.
+///
+/// Accumulates decoded bytes into `out_in` and records each block's `(unpadded, uncompressed)`
+/// sizes for subsequent stream-index verification.
+local xz_decode_stream_blocks(
+  data: [int],
+  start: int[0..],
+  ctype: int,
+  out_in: [int],
+  eff_max: int,
+  max_ratio: int,
+) -> (int[0..], [int], [int], [int]) | #badXz | #corruptChecksum | #limitExceeded {
+  // Error codes inside loop state: `0 = ok`, `1 = #badXz`, `2 = #corruptChecksum`, `3 = #limitExceeded`.
+  blks = loop {
+    initial .p = start;
+    initial .acc = out_in;
+    initial .ups = codec_empty();
+    initial .ucs = codec_empty();
+    initial b_done = false;
+    initial .b_err = 0;
+    while !b_done && b_err == 0;
+    if p >= data.len {
+      // Stream ended before reaching the `0x00` index indicator byte.
+      b_err' = 1;
+    } else if codec_get_u8(data, p) == 0 {
+      // Byte `0x00` marks the start of the `.xz` stream index.
+      b_done' = true;
+    } else {
+      p0 = if p >= 0 { p } else { 0 };
+      match xz_decode_block(data, p0, ctype, eff_max - acc.len) {
+        #badXz -> {
+          b_err' = 1;
         },
-    };
+        #corruptChecksum -> {
+          b_err' = 2;
+        },
+        #limitExceeded -> {
+          b_err' = 3;
+        },
+        blk -> {
+          nxt = codec_append(acc, blk[1]);
+          // Enforce cumulative expansion ratio after each decoded block.
+          if max_ratio > 0 && nxt.len > 256 && nxt.len > data.len * max_ratio {
+            b_err' = 3;
+          } else {
+            p' = blk[0];
+            acc' = nxt;
+            ups' = ups.push(blk[2]);
+            ucs' = ucs.push(blk[1].len);
+          }
+        },
+      }
+    }
+  };
+  match blks.b_err {
+    1 -> #badXz,
+    2 -> #corruptChecksum,
+    3 -> #limitExceeded,
+    _ -> {
+      idx_p = blks.p;
+      if idx_p >= 0 { (idx_p, blks.acc, blks.ups, blks.ucs) } else { #badXz }
+    },
+  }
+}
+
+/// Decodes one complete `.xz` stream (header + blocks + index + footer + stream padding).
+local xz_decode_one_stream(data: [int], pos: int[0..], out: [int], eff_max: int, max_ratio: int) -> (
+  int[0..],
+  [int],
+)
+  | #badXz
+  | #corruptChecksum
+  | #limitExceeded = if !xz_has_stream_header(data, pos) { #badXz } else if crc32_ieee_slice(data, pos + 6, 2)
+  != codec_u32_le(data, pos + 8) {
+  // Stream header bytes `8..12` store IEEE CRC-32 over the 2 stream-flag bytes `6..8`.
+  #corruptChecksum
+} else {
+  ctype = codec_get_u8(data, pos + 7);
+  match xz_check_size(ctype) {
+    #badXz -> #badXz,
+    _ -> match xz_decode_stream_blocks(data, pos + 12, ctype, out, eff_max, max_ratio) {
+      #badXz -> #badXz,
+      #corruptChecksum -> #corruptChecksum,
+      #limitExceeded -> #limitExceeded,
+      blks -> match xz_verify_index_and_footer(data, blks[0], ctype, blks[2], blks[3]) {
+        #badXz -> #badXz,
+        #corruptChecksum -> #corruptChecksum,
+        np -> (np, blks[1]),
+      },
+    },
+  }
+};
 
 /// Decodes one or more concatenated `.xz` v1.0.4 streams enforcing `max_out`, `max_ratio`, and CRCs.
-xz_decode_limited(
-    data: [int],
-    max_out: int,
-    max_ratio: int,
-) -> [int] | #badXz | #corruptChecksum | #limitExceeded =
-    if data.len < 32 || max_out < 0 {
-        #badXz
-    } else {
-        local ratio_cap = if max_ratio > 0 {
-            local rc = data.len * max_ratio;
-            if rc > 256 { rc } else { 256 }
-        } else { max_out };
-        local eff_max = if max_ratio > 0 && ratio_cap < max_out { ratio_cap } else { max_out };
-        local st = loop {
-            initial pos = 0; initial out = codec_empty(); initial err = 0;
-            while pos < data.len && err == 0;
-            if pos + 12 > data.len
-                || codec_get_u8(data, pos) != 253
-                || codec_get_u8(data, pos + 1) != 55
-                || codec_get_u8(data, pos + 2) != 122
-                || codec_get_u8(data, pos + 3) != 88
-                || codec_get_u8(data, pos + 4) != 90
-                || codec_get_u8(data, pos + 5) != 0
-                || codec_get_u8(data, pos + 6) != 0
-            {
-                err' = 1; pos' = pos; out' = out;
-            } else if crc32_ieee_slice(data, pos + 6, 2) != codec_u32_le(data, pos + 8) {
-                err' = 2; pos' = pos; out' = out;
-            } else {
-                local ctype = codec_get_u8(data, pos + 7);
-                if xz_check_size(ctype) < 0 {
-                    err' = 1; pos' = pos; out' = out;
-                } else {
-                    local blks = loop {
-                        initial p = pos + 12; initial acc = out;
-                        initial ups = codec_empty(); initial ucs = codec_empty();
-                        initial b_done = false; initial b_err = 0;
-                        while !b_done && b_err == 0;
-                        if p >= data.len {
-                            b_err' = 1; p' = p; acc' = acc; ups' = ups; ucs' = ucs; b_done' = false;
-                        } else if codec_get_u8(data, p) == 0 {
-                            b_done' = true; b_err' = 0; p' = p; acc' = acc; ups' = ups; ucs' = ucs;
-                        } else {
-                            match xz_decode_block(data, p, ctype, eff_max - acc.len) {
-                                #badXz -> { b_err' = 1; p' = p; acc' = acc; ups' = ups; ucs' = ucs; b_done' = false; },
-                                #corruptChecksum -> { b_err' = 2; p' = p; acc' = acc; ups' = ups; ucs' = ucs; b_done' = false; },
-                                #limitExceeded -> { b_err' = 3; p' = p; acc' = acc; ups' = ups; ucs' = ucs; b_done' = false; },
-                                blk -> {
-                                    local nxt = codec_append(acc, blk[1]);
-                                    if max_ratio > 0 && nxt.len > 256 && nxt.len > data.len * max_ratio {
-                                        b_err' = 3; p' = p; acc' = acc; ups' = ups; ucs' = ucs; b_done' = false;
-                                    } else {
-                                        b_err' = 0; b_done' = false; p' = blk[0]; acc' = nxt;
-                                        ups' = ups.push(blk[2]); ucs' = ucs.push(blk[1].len);
-                                    }
-                                },
-                            }
-                        }
-                    };
-                    if blks.b_err != 0 {
-                        err' = blks.b_err; pos' = pos; out' = out;
-                    } else {
-                        match xz_verify_index_and_footer(data, blks.p, ctype, blks.ups, blks.ucs) {
-                            #badXz -> { err' = 1; pos' = pos; out' = out; },
-                            #corruptChecksum -> { err' = 2; pos' = pos; out' = out; },
-                            np -> { err' = 0; pos' = np; out' = blks.acc; },
-                        }
-                    }
-                }
-            }
-        };
-        if st.err == 1 { #badXz } else if st.err == 2 { #corruptChecksum } else if st.err == 3 { #limitExceeded } else { st.out }
-    };
+///
+/// Fails closed with `#badXz` on malformed framing/filters/padding, `#corruptChecksum` on header,
+/// block, index, or footer checksum mismatch, and `#limitExceeded` when output or ratio caps trip.
+xz_decode_limited(data: [int], max_out: int, max_ratio: int) -> [int]
+  | #badXz
+  | #corruptChecksum
+  | #limitExceeded = if data.len < 32 || max_out < 0 {
+  // Minimum valid `.xz` stream is 12-B header + 8-B empty index + 12-B footer = 32 bytes.
+  #badXz
+} else {
+  // Clamp effective decode cap using both `max_out` and `max_ratio`.
+  ratio_cap = if max_ratio > 0 { max(data.len * max_ratio, 256) } else { max_out };
+  eff_max = if max_ratio > 0 { min(ratio_cap, max_out) } else { max_out };
+  // Error codes in loop state: `0 = ok`, `1 = #badXz`, `2 = #corruptChecksum`, `3 = #limitExceeded`.
+  st = loop {
+    initial pos = 0;
+    initial .out = codec_empty();
+    initial .err = 0;
+    while pos < data.len && err == 0;
+    p0 = if pos >= 0 { pos } else { 0 };
+    match xz_decode_one_stream(data, p0, out, eff_max, max_ratio) {
+      #badXz -> {
+        err' = 1;
+      },
+      #corruptChecksum -> {
+        err' = 2;
+      },
+      #limitExceeded -> {
+        err' = 3;
+      },
+      res -> {
+        pos' = res[0];
+        out' = res[1];
+      },
+    }
+  };
+  match st.err { 1 -> #badXz, 2 -> #corruptChecksum, 3 -> #limitExceeded, _ -> st.out }
+};
 
 /// Default-budget `.xz` decode (64 MiB max output, 100x max compression ratio).
-xz_decode(data: [int]) -> [int] | #badXz | #corruptChecksum | #limitExceeded =
-    xz_decode_limited(data, 67108864, 100);
+xz_decode(data: [int]) -> [int] | #badXz | #corruptChecksum | #limitExceeded = xz_decode_limited(
+  data,
+  67108864,
+  100,
+);
 
 /// Encodes `data` into a canonical `.xz` v1.0.4 stream (CRC64-ECMA + LZMA2 chunks + index/footer).
-xz_encode(data: [int]) -> [int] = {
-    local flags = [0, 4];
-    local shdr = codec_push_u32_le([253, 55, 122, 88, 90, 0, 0, 4], crc32_ieee(flags));
-    local body_and_idx = if data.len == 0 {
-        (shdr, [0, 0, 0, 0])
-    } else {
-        local bh_body = [2, 0, 33, 1, 0, 0, 0, 0];
-        local bhdr = codec_push_u32_le(bh_body, crc32_ieee(bh_body));
-        local lz = lzma2_encode_chunks(data);
-        local pad = (4 - (lz.len mod 4)) mod 4;
-        local b1 = codec_append(codec_append(shdr, bhdr), lz);
-        local b2 = loop {
-            initial k = 0; initial acc = b1;
-            while k < pad;
-            acc' = acc.push(0); k' = k + 1;
-        }.acc;
-        local b3 = crc64_push_le(b2, crc64_ecma(data));
-        local unpadded = 12 + lz.len + 8;
-        local idx0 = xz_push_vli(xz_push_vli([0, 1], unpadded), data.len);
-        local ipad = (4 - (idx0.len mod 4)) mod 4;
-        local idx_padded = loop {
-            initial k = 0; initial acc = idx0;
-            while k < ipad;
-            acc' = acc.push(0); k' = k + 1;
-        }.acc;
-        (b3, idx_padded)
-    };
-    local idx_full = codec_push_u32_le(body_and_idx[1], crc32_ieee(body_and_idx[1]));
-    local bsize_field = (idx_full.len div 4) - 1;
-    local tail6 = codec_push_u32_le(codec_empty(), bsize_field).push(0).push(4);
-    local footer = codec_append(codec_push_u32_le(codec_empty(), crc32_ieee(tail6)), tail6).push(89).push(90);
-    codec_append(codec_append(body_and_idx[0], idx_full), footer)
-};
+xz_encode(data: [int]) -> [int] {
+  // 12-byte stream header: 6-byte magic + flags `[0x00, 0x04]` (CRC64-ECMA) + header CRC-32.
+  flags = [0, 4];
+  shdr = codec_push_u32_le([253, 55, 122, 88, 90, 0, 0, 4], crc32_ieee(flags));
+  body_and_idx = if data.len == 0 {
+    // Empty input emits zero blocks and a 4-byte padded empty index (`[0, 0, 0, 0]`).
+    (shdr, [0, 0, 0, 0])
+  } else {
+    // 12-byte block header: size=12 (code 2), 1 filter, LZMA2 (0x21), prop_size=1, dict=4 KiB.
+    bh_body = [2, 0, 33, 1, 0, 0, 0, 0];
+    bhdr = codec_push_u32_le(bh_body, crc32_ieee(bh_body));
+    lz = lzma2_encode_chunks(data);
+    // Zero-pad LZMA2 payload to a 4-byte multiple, then append 8-byte LE CRC64-ECMA check.
+    pad = (4 - lz.len mod 4) mod 4;
+    b1 = codec_append(codec_append(shdr, bhdr), lz);
+    b2 = xz_push_zero_pad(b1, pad);
+    b3 = crc64_push_le(b2, crc64_ecma(data));
+    // Build 1-record index (`[0x00, count=1, unpadded_size, uncomp_size]`) + 4-byte zero pad.
+    unpadded = 12 + lz.len + 8;
+    idx0 = xz_push_vli(xz_push_vli([0, 1], unpadded), data.len);
+    ipad = (4 - idx0.len mod 4) mod 4;
+    (b3, xz_push_zero_pad(idx0, ipad))
+  };
+  // Finalize index with trailing CRC-32 and append the 12-byte stream footer (`CRC + bsize + flags + "YZ"`).
+  idx_full = codec_push_u32_le(body_and_idx[1], crc32_ieee(body_and_idx[1]));
+  bsize_field = idx_full.len div 4 - 1;
+  tail6 = codec_push_u32_le(codec_empty(), bsize_field).push(0).push(4);
+  footer = codec_append(codec_push_u32_le(codec_empty(), crc32_ieee(tail6)), tail6).push(89).push(90);
+  codec_append(codec_append(body_and_idx[0], idx_full), footer)
+}

@@ -1,291 +1,373 @@
-// Pure deterministic parallel worklists, cost-guarded fork admission, chunk partitioning,
-// Kahn DAG wave scheduling, balanced-tree reductions (1-core == N-core bit-identical), and
-// work/memory budgets (`libzed::sys::parallel`, `PortCaps = []`). Zero thread nondeterminism.
+// Pure deterministic parallel worklists, cost-guarded fork admission, chunk partitioning, Kahn DAG wave
+// scheduling, balanced-tree reductions (1-core == N-core bit-identical), and work/memory budgets
+// (`libzed::sys::parallel`, `PortCaps = []`).
+//
+// Public facade defining `ForkMode`, `ChunkSpan`, `WorkBudget`, `BudgetError`, `WorkQueue`, and `DagWaves`,
+// delegating `O(V + E)` Kahn DAG wave peeling to `src.sys.parallel.dag`. Zero thread nondeterminism.
 
-import src.core.ds.{fill_ints};
-import src.algo.graph.{DiGraph, digraph_node_count, digraph_out_neighbors};
+import src.algo.graph.{DiGraph};
+
+import src.sys.parallel.dag.{schedule_dag_waves_core};
 
 // --- Cost-Guarded Fork Admission (`>= tau_fork` Work-Quantum Rule) ---
 
+/// Execution dispatch decision for a potentially parallel task based on estimated work.
 type ForkMode = #inline | #guarded(threshold: int) | #always;
 
-// Selects `#inline` for tiny tasks or single-worker runs, `#guarded` near the
-// crossover boundary, and `#always` well above `tau_fork_us` (`~30 us`).
-choose_fork_mode(est_work_us: int, tau_fork_us: int, workers: int) -> ForkMode = {
-    local tau = if tau_fork_us <= 0 { 30 } else { tau_fork_us };
-    if workers <= 1 || est_work_us < tau {
-        #inline
-    } else if est_work_us < tau * 4 {
-        #guarded(threshold: tau)
-    } else {
-        #always
-    }
-};
+/// Selects `#inline` for tiny tasks or single-worker runs, `#guarded` near the crossover boundary
+/// (`[tau, 4 * tau)`), and `#always` well above `tau_fork_us` (default `30 us`).
+choose_fork_mode(est_work_us: int, tau_fork_us: int, workers: int) -> ForkMode {
+  tau = if tau_fork_us <= 0 { 30 } else { tau_fork_us };
+  if workers <= 1 || est_work_us < tau { #inline } else if est_work_us < tau * 4 {
+    #guarded(threshold: tau)
+  } else { #always }
+}
 
 // --- Balanced Deterministic `0..<n` Chunk Partitioning (`O(W)`) ---
 
-struct ChunkSpan {
-    worker: int,
-    start: int,
-    end: int,
-}
+/// Half-open contiguous index range `[start, end)` assigned to `worker`.
+struct ChunkSpan { worker: int, start: int, end: int }
 
-// Partitions `0..<total_items` across `workers` in deterministic contiguous
-// slices differing in length by at most 1 (zero gaps, zero overlap).
-partition_chunks(total_items: int, workers: int) -> [ChunkSpan] =
-    if total_items <= 0 || workers <= 0 {
-        []
-    } else {
-        local w = min(total_items, workers);
-        local base = total_items div w;
-        local rem = total_items mod w;
-        loop {
-            initial wid = 0;
-            initial off = 0;
-            initial out = [];
-            while wid < w;
-            local sz = base + (if wid < rem { 1 } else { 0 });
-            out' = out.push(ChunkSpan(worker: wid, start: off, end: off + sz));
-            off' = off + sz;
-            wid' = wid + 1;
-        }.out
-    };
+/// Partitions `0..<total_items` across `workers` in deterministic contiguous slices differing in length by at
+/// most `1` (zero gaps, zero overlap).
+partition_chunks(total_items: int, workers: int) -> [ChunkSpan] = if total_items <= 0 || workers <= 0 {
+  []
+} else {
+  // Cap active workers at `total_items` so every emitted slice is non-empty.
+  w = min(total_items, workers);
+  base = total_items div w;
+  rem = total_items mod w;
+  loop {
+    initial wid = 0;
+    initial off = 0;
+    initial .out: [ChunkSpan] = [];
+    while wid < w;
+    // First `rem` workers receive `base + 1` items; remaining workers receive `base`.
+    sz = if wid < rem { base + 1 } else { base };
+    out' = out.push(ChunkSpan(worker: wid, start: off, end: off + sz));
+    off' = off + sz;
+    wid' = wid + 1;
+  }.out
+};
 
 // --- Explicit Staging Resource Budget (`W` work units & `M` memory bytes) ---
 
 /// Explicit staging work-unit and memory-byte budget enforced fail-closed by `budget_charge`.
 struct WorkBudget {
-    local _tag: #workBudget = #workBudget,
-    work_used: int,
-    work_limit: int,
-    mem_used: int,
-    mem_limit: int,
+  local _tag: #workBudget = #workBudget,
+  work_used: int,
+  work_limit: int,
+  mem_used: int,
+  mem_limit: int,
 }
 
+/// Closed failure union emitted when a staged operation exceeds its work or memory budget.
 type BudgetError = #workLimitExceeded | #memoryLimitExceeded;
 
+/// Creates a fresh `WorkBudget` with limits clamped non-negative.
 budget_new(work_limit: int, mem_limit: int) -> WorkBudget = WorkBudget(
-    work_used: 0,
-    work_limit: if work_limit < 0 { 0 } else { work_limit },
-    mem_used: 0,
-    mem_limit: if mem_limit < 0 { 0 } else { mem_limit },
+  work_used: 0,
+  work_limit: max(0, work_limit),
+  mem_used: 0,
+  mem_limit: max(0, mem_limit),
 );
 
-budget_charge(b: WorkBudget, work_delta: int, mem_delta: int) -> WorkBudget | BudgetError = {
-    local w_add = if work_delta < 0 { 0 } else { work_delta };
-    local m_add = if mem_delta < 0 { 0 } else { mem_delta };
-    local next_w = b.work_used + w_add;
-    local next_m = b.mem_used + m_add;
-    if next_w > b.work_limit {
-        #workLimitExceeded
-    } else if next_m > b.mem_limit {
-        #memoryLimitExceeded
-    } else {
-        b with { work_used = next_w, mem_used = next_m }
-    }
-};
+/// Charges `(work_delta, mem_delta)` against `b`, failing closed with `BudgetError` before committing any
+/// over-budget increment.
+budget_charge(b: WorkBudget, work_delta: int, mem_delta: int) -> WorkBudget | BudgetError {
+  next_w = b.work_used + max(0, work_delta);
+  next_m = b.mem_used + max(0, mem_delta);
+  if next_w > b.work_limit { #workLimitExceeded } else if next_m > b.mem_limit { #memoryLimitExceeded } else {
+    b with { work_used = next_w, mem_used = next_m }
+  }
+}
 
+/// Returns remaining work-unit headroom (`max(0, work_limit - work_used)`).
 budget_remaining_work(b: WorkBudget) -> int = sat_sub(b.work_limit, b.work_used);
+
+/// Returns remaining memory-byte headroom (`max(0, mem_limit - mem_used)`).
 budget_remaining_mem(b: WorkBudget) -> int = sat_sub(b.mem_limit, b.mem_used);
 
 // --- Deterministic Amortized-O(1) FIFO Worklist ---
 
 /// Amortized `O(1)` FIFO worklist; compacts backing slice once `head >= 64` and `2*head >= len`.
-struct WorkQueue {
-    local _tag: #workQueue = #workQueue,
-    items: [int],
-    head: int,
-}
+struct WorkQueue { local _tag: #workQueue = #workQueue, items: [int], head: int }
 
+/// Creates an empty `WorkQueue`.
 wq_new() -> WorkQueue = WorkQueue(items: [], head: 0);
+
+/// Returns the number of live queued items in `q`.
 wq_len(q: WorkQueue) -> int = sat_sub(q.items.len, q.head);
+
+/// Returns `true` iff `q` contains zero live items.
 wq_is_empty(q: WorkQueue) -> bool = q.head >= q.items.len;
 
-wq_push(q: WorkQueue, item: int) -> WorkQueue =
-    q with { items = q.items.push(item) };
+/// Enqueues `item` at the tail of `q` in amortized `O(1)`.
+wq_push(q: WorkQueue, item: int) -> WorkQueue = q with { items = q.items.push(item) };
 
-wq_pop(q: WorkQueue) -> (WorkQueue, int) | #empty =
-    if q.head >= q.items.len {
-        #empty
-    } else {
-        local val = q.items[q.head] else #outOfBounds -> 0;
-        local next_head = q.head + 1;
-        local next_q = if next_head >= q.items.len {
-            WorkQueue(items: [], head: 0)
-        } else if next_head >= 64 && next_head * 2 >= q.items.len {
-            WorkQueue(items: q.items.slice(next_head, q.items.len), head: 0)
-        } else {
-            q with { head = next_head }
-        };
-        (next_q, val)
-    };
+/// Dequeues the oldest item from the front of `q` in amortized `O(1)`, or `#empty`.
+wq_pop(q: WorkQueue) -> (WorkQueue, int) | #empty = if q.head >= q.items.len { #empty } else {
+  val = q.items[q.head] else #outOfBounds -> 0;
+  next_head = q.head + 1;
+  // Reclaim dead prefix once empty or once at least 64 items and half the backing array are dead.
+  next_q = if next_head >= q.items.len { WorkQueue(items: [], head: 0) } else if next_head >= 64
+    && next_head * 2 >= q.items.len {
+    WorkQueue(items: q.items.slice(next_head, q.items.len), head: 0)
+  } else { q with { head = next_head } };
+  (next_q, val)
+};
 
 // --- Deterministic Kahn Level-Synchronized Parallel DAG Waves (`O(V + E)`) ---
 
-struct DagWaves {
-    waves: [[int]],
-    scheduled_count: int,
-}
+/// Level-synchronized parallel execution schedule (`waves[k]` depends only on `< k`).
+struct DagWaves { waves: [[int]], scheduled_count: int }
 
-local par_set_int(xs: [int], idx: int, val: int) -> [int] =
-    if idx >= 0 && idx < xs.len {
-        xs.set(idx, val) else #outOfBounds -> fill_ints(0, 0)
-    } else {
-        xs
-    };
-
-/// Groups an acyclic `DiGraph` into level-synchronized waves where wave `k` depends solely
-/// on waves `< k`; rejects cycles with `#cyclic`.
-schedule_dag_waves(g: DiGraph) -> DagWaves | #cyclic = {
-    local n = digraph_node_count(g);
-    local indeg0 = loop {
-        initial u = 0;
-        initial deg = fill_ints(n, 0);
-        while u < n;
-        local nbrs = digraph_out_neighbors(g, u);
-        local inner = loop {
-            initial i = 0;
-            initial d = deg;
-            while i < nbrs.len;
-            local v = nbrs[i] else #outOfBounds -> -1;
-            d' = if v >= 0 && v < n {
-                local cur = d[v] else #outOfBounds -> 0;
-                par_set_int(d, v, cur + 1)
-            } else {
-                d
-            };
-            i' = i + 1;
-        }.d;
-        deg' = inner;
-        u' = u + 1;
-    }.deg;
-    local init_frontier = loop {
-        initial u = 0;
-        initial fr = [];
-        while u < n;
-        fr' = if (indeg0[u] else #outOfBounds -> 1) == 0 { fr.push(u) } else { fr };
-        u' = u + 1;
-    }.fr;
-    local st = loop {
-        initial frontier = init_frontier;
-        initial deg = indeg0;
-        initial waves = [];
-        initial total = 0;
-        while frontier.len > 0;
-        local next_pass = loop {
-            initial i = 0;
-            initial d = deg;
-            initial nxt = [];
-            while i < frontier.len;
-            local u = frontier[i] else #outOfBounds -> -1;
-            local nbrs = digraph_out_neighbors(g, u);
-            local rel = loop {
-                initial j = 0;
-                initial d_in = d;
-                initial n_in = nxt;
-                while j < nbrs.len;
-                local v = nbrs[j] else #outOfBounds -> -1;
-                local dv = (d_in[v] else #outOfBounds -> 1) - 1;
-                d_in' = if v >= 0 && v < n { par_set_int(d_in, v, dv) } else { d_in };
-                n_in' = if v >= 0 && v < n && dv == 0 { n_in.push(v) } else { n_in };
-                j' = j + 1;
-            };
-            d' = rel.d_in;
-            nxt' = rel.n_in;
-            i' = i + 1;
-        };
-        waves' = waves.push(frontier);
-        total' = total + frontier.len;
-        deg' = next_pass.d;
-        frontier' = next_pass.nxt;
-    };
-    if st.total != n {
-        #cyclic
-    } else {
-        DagWaves(waves: st.waves, scheduled_count: st.total)
-    }
+/// Groups an acyclic `DiGraph` into level-synchronized waves where wave `k` depends solely on waves `< k`;
+/// rejects cycles with `#cyclic`.
+schedule_dag_waves(g: DiGraph) -> DagWaves | #cyclic = match schedule_dag_waves_core(g) {
+  #cyclic -> #cyclic,
+  res -> DagWaves(waves: res[0], scheduled_count: res[1]),
 };
 
 // --- Canonical Balanced-Tree Reductions (1-Core == N-Core Bit-Identical) ---
 
-// Canonical pairwise tree sum over `[int]` (`O(N)` work, `O(log N)` depth).
-reduce_tree_add(xs: [int]) -> int =
-    if xs.len == 0 {
-        0
-    } else {
-        local fin = loop {
-            initial cur = xs;
-            while cur.len > 1;
-            cur' = loop {
-                initial i = 0;
-                initial nxt = [];
-                while i < cur.len;
-                local a = cur[i] else #outOfBounds -> 0;
-                local combined = if i + 1 < cur.len {
-                    a + (cur[i + 1] else #outOfBounds -> 0)
-                } else {
-                    a
-                };
-                nxt' = nxt.push(combined);
-                i' = i + 2;
-            }.nxt;
-        }.cur;
-        fin[0] else #outOfBounds -> 0
-    };
+/// Canonical pairwise tree sum over `[int]` (`O(N)` work, `O(log N)` depth; `0` if empty).
+reduce_tree_add(xs: [int]) -> int = if xs.len == 0 { 0 } else {
+  fin = loop {
+    initial .cur = xs;
+    while cur.len > 1;
+    // Combine adjacent pairs `(cur[2k], cur[2k+1])`, carrying any odd tail unchanged.
+    cur' = loop {
+      initial i = 0;
+      initial .nxt: [int] = [];
+      while i < cur.len;
+      a = cur[i] else #outOfBounds -> 0;
+      combined = if i + 1 < cur.len { a + (cur[i + 1] else #outOfBounds -> 0) } else { a };
+      nxt' = nxt.push(combined);
+      i' = i + 2;
+    }.nxt;
+  }.cur;
+  fin[0] else #outOfBounds -> 0
+} test { [] -> 0, [1, 2, 3, 4, 5, 6, 7] -> 28 }
 
-// Canonical pairwise tree maximum over `[int]`.
-reduce_tree_max(xs: [int]) -> int | #empty =
-    if xs.len == 0 {
-        #empty
-    } else {
-        local fin = loop {
-            initial cur = xs;
-            while cur.len > 1;
-            cur' = loop {
-                initial i = 0;
-                initial nxt = [];
-                while i < cur.len;
-                local a = cur[i] else #outOfBounds -> 0;
-                local combined = if i + 1 < cur.len {
-                    max(a, cur[i + 1] else #outOfBounds -> a)
-                } else {
-                    a
-                };
-                nxt' = nxt.push(combined);
-                i' = i + 2;
-            }.nxt;
-        }.cur;
-        fin[0] else #outOfBounds -> #empty
-    };
+/// Canonical pairwise tree maximum over `[int]`, returning `#empty` on an empty slice.
+reduce_tree_max(xs: [int]) -> int | #empty = if xs.len == 0 { #empty } else {
+  fin = loop {
+    initial .cur = xs;
+    while cur.len > 1;
+    cur' = loop {
+      initial i = 0;
+      initial .nxt: [int] = [];
+      while i < cur.len;
+      a = cur[i] else #outOfBounds -> 0;
+      combined = if i + 1 < cur.len { max(a, cur[i + 1] else #outOfBounds -> a) } else { a };
+      nxt' = nxt.push(combined);
+      i' = i + 2;
+    }.nxt;
+  }.cur;
+  fin[0] else #outOfBounds -> #empty
+};
 
-/// Canonical pairwise tree sum over `[f64]`, guaranteeing 1-core == N-core bit-exact sums.
-reduce_tree_f64_add(xs: [f64]) -> f64 =
-    if xs.len == 0 {
-        0.0
-    } else {
-        local fin = loop {
-            initial cur = xs;
-            while cur.len > 1;
-            cur' = loop {
-                initial i = 0;
-                initial nxt = [];
-                while i < cur.len;
-                local a = cur[i] else #outOfBounds -> 0.0;
-                local combined = if i + 1 < cur.len {
-                    a + (cur[i + 1] else #outOfBounds -> 0.0)
-                } else {
-                    a
-                };
-                nxt' = nxt.push(combined);
-                i' = i + 2;
-            }.nxt;
-        }.cur;
-        fin[0] else #outOfBounds -> 0.0
-    };
+/// Canonical pairwise tree sum over `[f64]`, guaranteeing 1-core == N-core bit-exact sums despite
+/// floating-point non-associativity by fixing the binary reduction tree shape.
+reduce_tree_f64_add(xs: [f64]) -> f64 = if xs.len == 0 { 0.0 } else {
+  fin = loop {
+    initial .cur = xs;
+    while cur.len > 1;
+    cur' = loop {
+      initial i = 0;
+      initial .nxt: [f64] = [];
+      while i < cur.len;
+      a = cur[i] else #outOfBounds -> 0.0;
+      combined = if i + 1 < cur.len { a + (cur[i + 1] else #outOfBounds -> 0.0) } else { a };
+      nxt' = nxt.push(combined);
+      i' = i + 2;
+    }.nxt;
+  }.cur;
+  fin[0] else #outOfBounds -> 0.0
+};
 
-// Canonical balanced-tree sum smoke table.
-local _par_sum_smoke(xs: [int]) -> int = reduce_tree_add(xs)
-test {
-    [] -> 0,
-    [1, 2, 3, 4, 5, 6, 7] -> 28,
+// --- Multicore Parallel Temporal Short-Circuit (`&&&` / `|||`) & Cost-Guarded Dispatch ---
+
+/// Parallel temporal short-circuit conjunction (`a &&& b`).
+par_and(a: bool, b: bool) -> bool = a &&& b test {
+  (true, true) -> true,
+  (true, false) -> false,
+  (false, true) -> false,
 }
+
+/// Parallel temporal short-circuit disjunction (`a ||| b`).
+par_or(a: bool, b: bool) -> bool = a ||| b test {
+  (false, false) -> false,
+  (false, true) -> true,
+  (true, false) -> true,
+}
+
+/// Evaluates `pred(x)` and `pred(y)` concurrently with temporal short-circuit (`&&&`).
+par_all_pair(x: int, y: int, pred: int -> bool) -> bool = pred(x) &&& pred(y);
+
+/// Evaluates `pred(x)` and `pred(y)` concurrently with temporal short-circuit (`|||`).
+par_any_pair(x: int, y: int, pred: int -> bool) -> bool = pred(x) ||| pred(y);
+
+/// Cost-guarded parallel conjunction: runs sequentially (`&&`) when `choose_fork_mode` selects `#inline`, and
+/// forks via `&&&` when estimated work crosses `tau_fork_us` on `workers > 1`.
+par_all_guarded(
+  est_work_us: int,
+  tau_fork_us: int,
+  workers: int,
+  x: int,
+  y: int,
+  pred: int -> bool,
+) -> bool = if choose_fork_mode(est_work_us, tau_fork_us, workers) is #inline { pred(x) && pred(y) } else {
+  pred(x) &&& pred(y)
+};
+
+/// Cost-guarded parallel disjunction: runs sequentially (`||`) under `#inline`, and forks via `|||` when
+/// estimated work crosses `tau_fork_us` on `workers > 1`.
+par_any_guarded(
+  est_work_us: int,
+  tau_fork_us: int,
+  workers: int,
+  x: int,
+  y: int,
+  pred: int -> bool,
+) -> bool = if choose_fork_mode(est_work_us, tau_fork_us, workers) is #inline { pred(x) || pred(y) } else {
+  pred(x) ||| pred(y)
+};
+
+/// Cost-guarded 4-way balanced parallel conjunction (`(p(a) &&& p(b)) &&& (p(c) &&& p(d))`).
+par_all_quad(
+  a: int,
+  b: int,
+  c: int,
+  d: int,
+  workers: int,
+  est_work_us: int,
+  pred: int -> bool,
+) -> bool = if choose_fork_mode(est_work_us, 30, workers) is #inline {
+  pred(a) && pred(b) && pred(c) && pred(d)
+} else { (pred(a) &&& pred(b)) &&& (pred(c) &&& pred(d)) };
+
+/// Cost-guarded 4-way balanced parallel disjunction (`(p(a) ||| p(b)) ||| (p(c) ||| p(d))`).
+par_any_quad(
+  a: int,
+  b: int,
+  c: int,
+  d: int,
+  workers: int,
+  est_work_us: int,
+  pred: int -> bool,
+) -> bool = if choose_fork_mode(est_work_us, 30, workers) is #inline {
+  pred(a) || pred(b) || pred(c) || pred(d)
+} else { (pred(a) ||| pred(b)) ||| (pred(c) ||| pred(d)) };
+
+/// Evaluates `pred` sequentially over half-open chunk `[start, end)` with early exit on `false`.
+local chunk_all_seq(xs: [int], start: int, end: int, pred: int -> bool) -> bool = loop {
+  initial i = start;
+  initial .ok = true;
+  while i < end && ok;
+  v = xs[i] else #outOfBounds -> 0;
+  ok' = pred(v);
+  i' = i + 1;
+}.ok;
+
+/// Evaluates `pred` sequentially over half-open chunk `[start, end)` with early exit on `true`.
+local chunk_any_seq(xs: [int], start: int, end: int, pred: int -> bool) -> bool = loop {
+  initial i = start;
+  initial .hit = false;
+  while i < end && !hit;
+  v = xs[i] else #outOfBounds -> 0;
+  hit' = pred(v);
+  i' = i + 1;
+}.hit;
+
+/// Reduces a boolean chunk array via balanced pairwise `&&&` (`O(W)` work, `O(log W)` depth).
+local reduce_bool_par_and(bs: [bool]) -> bool = if bs.len == 0 { true } else {
+  fin = loop {
+    initial .cur = bs;
+    while cur.len > 1;
+    cur' = loop {
+      initial i = 0;
+      initial .nxt: [bool] = [];
+      while i < cur.len;
+      a = cur[i] else #outOfBounds -> true;
+      combined = if i + 1 < cur.len { a &&& (cur[i + 1] else #outOfBounds -> true) } else { a };
+      nxt' = nxt.push(combined);
+      i' = i + 2;
+    }.nxt;
+  }.cur;
+  fin[0] else #outOfBounds -> true
+};
+
+/// Reduces a boolean chunk array via balanced pairwise `|||` (`O(W)` work, `O(log W)` depth).
+local reduce_bool_par_or(bs: [bool]) -> bool = if bs.len == 0 { false } else {
+  fin = loop {
+    initial .cur = bs;
+    while cur.len > 1;
+    cur' = loop {
+      initial i = 0;
+      initial .nxt: [bool] = [];
+      while i < cur.len;
+      a = cur[i] else #outOfBounds -> false;
+      combined = if i + 1 < cur.len { a ||| (cur[i + 1] else #outOfBounds -> false) } else { a };
+      nxt' = nxt.push(combined);
+      i' = i + 2;
+    }.nxt;
+  }.cur;
+  fin[0] else #outOfBounds -> false
+};
+
+/// Evaluates `pred` across `partition_chunks(xs.len, workers)` and merges chunk flags via `&&&`.
+local eval_chunks_all(xs: [int], pred: int -> bool, workers: int) -> bool {
+  chunks = partition_chunks(xs.len, workers);
+  flags = loop i {
+    initial .out: [bool] = [];
+    while i < chunks.len;
+    c = chunks[i] else #outOfBounds -> ChunkSpan(worker: 0, start: 0, end: 0);
+    out' = out.push(chunk_all_seq(xs, c.start, c.end, pred));
+  }.out;
+  reduce_bool_par_and(flags)
+}
+
+/// Evaluates `pred` across `partition_chunks(xs.len, workers)` and merges chunk flags via `|||`.
+local eval_chunks_any(xs: [int], pred: int -> bool, workers: int) -> bool {
+  chunks = partition_chunks(xs.len, workers);
+  flags = loop i {
+    initial .out: [bool] = [];
+    while i < chunks.len;
+    c = chunks[i] else #outOfBounds -> ChunkSpan(worker: 0, start: 0, end: 0);
+    out' = out.push(chunk_any_seq(xs, c.start, c.end, pred));
+  }.out;
+  reduce_bool_par_or(flags)
+}
+
+/// Cost-guarded chunked parallel `all` over `xs`: falls back to sequential scan when `choose_fork_mode`
+/// returns `#inline`, otherwise partitions into `partition_chunks` and merges chunk flags via `&&&`.
+par_all_slice(xs: [int], pred: int -> bool, workers: int, est_per_item_us: int) -> bool = if xs.len == 0 {
+  true
+} else if choose_fork_mode(xs.len * max(0, est_per_item_us), 30, workers) is #inline {
+  chunk_all_seq(xs, 0, xs.len, pred)
+} else { eval_chunks_all(xs, pred, workers) };
+
+/// Cost-guarded chunked parallel `any` over `xs`: falls back to sequential scan when `choose_fork_mode`
+/// returns `#inline`, otherwise partitions into `partition_chunks` and merges chunk flags via `|||`.
+par_any_slice(xs: [int], pred: int -> bool, workers: int, est_per_item_us: int) -> bool = if xs.len == 0 {
+  false
+} else if choose_fork_mode(xs.len * max(0, est_per_item_us), 30, workers) is #inline {
+  chunk_any_seq(xs, 0, xs.len, pred)
+} else { eval_chunks_any(xs, pred, workers) };
+
+/// Partitions `xs` across `workers` contiguous slices, sums each slice via canonical balanced-tree reduction,
+/// and combines worker subtotals via `reduce_tree_add` (`O(N)` work, exact `1-core == N-core`).
+par_chunk_reduce_add(xs: [int], workers: int) -> int = if xs.len == 0 { 0 } else if workers <= 1 {
+  reduce_tree_add(xs)
+} else {
+  chunks = partition_chunks(xs.len, workers);
+  partials = loop i {
+    initial .out: [int] = [];
+    while i < chunks.len;
+    c = chunks[i] else #outOfBounds -> ChunkSpan(worker: 0, start: 0, end: 0);
+    out' = out.push(reduce_tree_add(xs.slice(c.start, c.end)));
+  }.out;
+  reduce_tree_add(partials)
+};

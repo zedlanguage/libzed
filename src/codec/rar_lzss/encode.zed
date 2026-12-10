@@ -1,0 +1,130 @@
+// RAR5 UnRAR v5 block-header (`0x5A` XOR checksum) framer and canonical
+// Huffman + LZSS block encoder (`libzed::codec::rar_lzss::encode`, `PortCaps = []`).
+//
+// Zero-cycle submodule backing `src.codec.rar_lzss`:
+// - Frames a 129-byte nibble-packed code-length table + compressed bitstream with a
+//   2-byte (`body_sz < 65536`) or 3-byte (`body_sz < 16777216`) RAR5 block header
+//   protected by the `0x5A ^ bflags ^ size_bytes` checksum (`rar5_frame_lzss_block_impl`).
+// - Encodes payloads using a canonical 258-symbol Kraft Huffman table (`254` 8-bit
+//   codes for literals `0..=253`, plus `4` 9-bit codes `508..=511` for literals
+//   `254..=255`, LZSS match symbol `256`, and EOB symbol `257`) with distance-4
+//   LZSS match folding (`rar5_encode_huff_lzss_block_impl`).
+
+import src.codec.crc.{codec_append, codec_empty, codec_get_u8};
+
+/// Wraps a 129-byte code-length table and MSB-first bitstream `payload` with a 2-byte
+/// or 3-byte RAR5 `0x5A` XOR-checksummed block header. Returns `#limitExceeded` when
+/// `tbl.len + payload.len >= 16777216` (24-bit RAR5 block size ceiling).
+rar5_frame_lzss_block_impl(tbl: [int], payload: [int], rem_bits: int) -> [int] | #limitExceeded {
+  body_sz = tbl.len + payload.len;
+  // RAR5 block headers support 1..=3 size bytes; reject blocks >= 16 MiB.
+  if body_sz >= 16777216 { #limitExceeded } else {
+    // Low 3 bits of `bflags` store `(valid_bits_in_last_byte - 1)` in `0..=7`.
+    last_b = if rem_bits == 0 { 7 } else { rem_bits - 1 };
+    hdr: [int] = if body_sz < 65536 {
+      // Flags: bit 7 (table present = 128), bit 6 (last block = 64), bits 3..4 = 1 (2 size bytes = 8).
+      bflags = bitOr(128, bitOr(64, bitOr(8, last_b)));
+      sz0 = bitAnd(body_sz, 255);
+      sz1 = bitAnd(shr(body_sz, 8), 255);
+      // RAR5 header integrity byte: `0x5A` (90) XOR `bflags` XOR all little-endian size bytes.
+      csum = bitXor(bitXor(bitXor(90, bflags), sz0), sz1);
+      codec_empty().push(bflags).push(csum).push(sz0).push(sz1)
+    } else {
+      // Flags: bit 7 (128), bit 6 (64), bits 3..4 = 2 (3 size bytes = 16) for >= 64 KiB blocks.
+      bflags = bitOr(128, bitOr(64, bitOr(16, last_b)));
+      sz0 = bitAnd(body_sz, 255);
+      sz1 = bitAnd(shr(body_sz, 8), 255);
+      sz2 = bitAnd(shr(body_sz, 16), 255);
+      csum = bitXor(bitXor(bitXor(bitXor(90, bflags), sz0), sz1), sz2);
+      codec_empty().push(bflags).push(csum).push(sz0).push(sz1).push(sz2)
+    };
+    codec_append(codec_append(hdr, tbl), payload)
+  }
+}
+
+/// Flushes every complete 8-bit byte from MSB-first bit accumulator `(buf, cnt)` into
+/// `out`, returning `(next_out, remaining_buf, remaining_cnt)` with `remaining_cnt < 8`.
+local rar5_drain_bytes(out: [int], buf: int, cnt: int) -> ([int], int, int) {
+  st = loop {
+    initial .o = out;
+    initial .b = buf;
+    initial .c = cnt;
+    while c >= 8;
+    s = c - 8;
+    sh = max(s, 0);
+    // Extract the top 8 bits and mask `b` down to the remaining `sh` lower bits.
+    o' = o.push(bitAnd(shr(b, sh), 255));
+    b' = bitAnd(b, if sh == 0 { 0 } else { shl(1, sh) - 1 });
+    c' = s;
+  };
+  (st.o, st.b, st.c)
+}
+
+/// Encodes one input token starting at `data[i]` into MSB-first accumulator `(buf, cnt)`.
+/// Checks for a distance-4 LZSS repeat of length `4..=258`; emits symbol `256` (29 bits
+/// total) on match, or an 8-bit (`0..=253`) / 9-bit (`254..=255`) canonical literal code.
+local rar5_encode_step(data: [int], i: int, buf: int, cnt: int) -> (int, int, int) {
+  // Probe a fixed distance-4 lookback window (capped at max LZSS length 258 = 255 + 3).
+  mlen = if i >= 4 {
+    max_m = min(data.len - i, 258);
+    loop {
+      initial .k = 0;
+      while k < max_m && codec_get_u8(data, i - 4 + k) == codec_get_u8(data, i + k);
+      k' = k + 1;
+    }.k
+  } else { 0 };
+  if mlen >= 4 {
+    // Emit symbol 256 (9-bit code 510), 12-bit `dist - 1 = 3`, and 8-bit `len - 3`.
+    b1 = bitOr(shl(buf, 9), 510);
+    b2 = bitOr(shl(b1, 12), 3);
+    b3 = bitOr(shl(b2, 8), mlen - 3);
+    (b3, cnt + 29, i + mlen)
+  } else {
+    s = codec_get_u8(data, i);
+    // Canonical codes: `0..=253` take 8 bits; `254..=255` take 9-bit codes `508..=509`.
+    if s < 254 { (bitOr(shl(buf, 8), s), cnt + 8, i + 1) } else {
+      (bitOr(shl(buf, 9), 508 + (s - 254)), cnt + 9, i + 1)
+    }
+  }
+}
+
+/// Builds the 129-byte nibble-packed canonical code-length table for 258 symbols:
+/// 254 symbols of length 8 (`0..=253`) followed by 4 symbols of length 9 (`254..=257`).
+/// Kraft sum: `254 * 2^-8 + 4 * 2^-9 = 254/256 + 2/256 = 1` (exact complete tree).
+local rar5_canonical_len_table() -> [int] = loop {
+  initial i = 0;
+  initial .acc = codec_empty();
+  while i < 129;
+  hi = if i * 2 < 254 { 8 } else { 9 };
+  lo = if i * 2 + 1 < 254 { 8 } else { 9 };
+  acc' = acc.push(bitOr(shl(hi, 4), lo));
+  i' = i + 1;
+}.acc;
+
+/// Emits a complete framed RAR5 LZSS/Huffman block (`0x5A` checksum header, 129-byte
+/// Kraft code-length table, and MSB-first bitstream terminated by EOB symbol `257`).
+rar5_encode_huff_lzss_block_impl(data: [int]) -> [int] | #limitExceeded {
+  // Encode every literal or distance-4 match and drain complete bytes after each token.
+  bw = loop {
+    initial i = 0;
+    initial .out = codec_empty();
+    initial .buf = 0;
+    initial .cnt = 0;
+    while i < data.len;
+    step = rar5_encode_step(data, i, buf, cnt);
+    flushed = rar5_drain_bytes(out, step[0], step[1]);
+    out' = flushed[0];
+    buf' = flushed[1];
+    cnt' = flushed[2];
+    i' = step[2];
+  };
+  // Append EOB symbol 257 (9-bit canonical code 511) and flush all complete bytes.
+  fin = rar5_drain_bytes(bw.out, bitOr(shl(bw.buf, 9), 511), bw.cnt + 9);
+  rem_bits = fin[2];
+  // Left-align any leftover `1..=7` tail bits into the final byte of the block payload.
+  payload = if rem_bits > 0 {
+    rsh = max(8 - rem_bits, 0);
+    fin[0].push(bitAnd(shl(fin[1], rsh), 255))
+  } else { fin[0] };
+  rar5_frame_lzss_block_impl(rar5_canonical_len_table(), payload, rem_bits)
+}

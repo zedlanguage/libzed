@@ -1,181 +1,281 @@
-// Capability-safe process execution specs, hermetic environment filtering, executable
-// allowlists, and deterministic mock runner (`libzed::sys::proc`, `PortCaps = [proc, env]`).
-// Manifest grant: `src.sys.proc: proc, env`. Zero ambient `PATH` or environment leakage.
+// Capability-safe process execution specs, hermetic environment filtering, executable allowlists, and
+// deterministic mock runner (`libzed::sys::proc`, `PortCaps = [proc, env]`).
+//
+// Manifest grant: `src.sys.proc: proc, env`. Zero ambient `PATH` or host environment leakage: every child
+// process specification starts from a hermetic baseline (`PATH=/nonexistent`, `LC_ALL=C`, `TZ=UTC`) and
+// requires explicit `ProcCap` approval.
 
 // --- Standard Process Exit Codes ---
 
+/// Standard POSIX success exit code (`0`).
 exit_ok() -> int = 0;
+
+/// Standard generic failure exit code (`1`).
 exit_err() -> int = 1;
+
+/// Standard CLI argument / usage error exit code (`2`).
 exit_usage() -> int = 2;
 
 // --- Hermetic Environment Filtering ---
 
-struct EnvVar {
-    key: Utf8String,
-    val: Utf8String,
-}
+/// Single `KEY=VAL` environment variable entry.
+struct EnvVar { key: Utf8String, val: Utf8String }
 
 /// Allowlist + canonical override policy controlling which host env vars reach a child process.
 struct EnvFilter {
-    local _tag: #envFilter = #envFilter,
-    allowed_keys: Set(Utf8String),
-    overrides: Utf8String ->? Utf8String,
-    override_keys: [Utf8String],
+  local _tag: #envFilter = #envFilter,
+  allowed_keys: Set(Utf8String),
+  overrides: Utf8String ->? Utf8String,
+  override_keys: [Utf8String],
 }
 
-// Strict hermetic environment baseline (`PATH=/nonexistent`, `LC_ALL=C`, `TZ=UTC`).
-env_filter_hermetic() -> EnvFilter = {
-    local ov0 = Map();
-    local ov1 = ov0.set("PATH", "/nonexistent").set("LC_ALL", "C").set("TZ", "UTC");
-    EnvFilter(
-        allowed_keys: Set(),
-        overrides: ov1,
-        override_keys: ["LC_ALL", "PATH", "TZ"],
-    )
+/// Strict hermetic environment baseline (`PATH=/nonexistent`, `LC_ALL=C`, `TZ=UTC`) blocking all host
+/// variables until explicitly allowlisted.
+env_filter_hermetic() -> EnvFilter {
+  ov0: Utf8String ->? Utf8String = Map();
+  ov1 = ov0.set("PATH", "/nonexistent").set("LC_ALL", "C").set("TZ", "UTC");
+  EnvFilter(allowed_keys: Set(), overrides: ov1, override_keys: ["LC_ALL", "PATH", "TZ"])
+}
+
+/// Permits host environment variable `key` to pass through `f` unless overridden.
+env_filter_allow(f: EnvFilter, key: Utf8String) -> EnvFilter = f with {
+  allowed_keys = f.allowed_keys.insert(key),
 };
 
-env_filter_allow(f: EnvFilter, key: Utf8String) -> EnvFilter =
-    f with { allowed_keys = f.allowed_keys.insert(key) };
+/// Sets or updates an explicit deterministic override `key = val` in `f`.
+env_filter_set(f: EnvFilter, key: Utf8String, val: Utf8String) -> EnvFilter {
+  exists = f.overrides.contains(key);
+  // Preserve canonical first-insertion order in `override_keys` without duplicates.
+  keys2 = if exists { f.override_keys } else { f.override_keys.push(key) };
+  f with { overrides = f.overrides.set(key, val), override_keys = keys2 }
+}
 
-env_filter_set(f: EnvFilter, key: Utf8String, val: Utf8String) -> EnvFilter = {
-    local exists = f.overrides.contains(key);
-    local keys2 = if exists { f.override_keys } else { f.override_keys.push(key) };
-    f with { overrides = f.overrides.set(key, val), override_keys = keys2 }
-};
+/// Filters `host_env` to explicitly allowed keys (excluding overridden keys) and appends deterministic
+/// overrides in canonical insertion order.
+env_filter_apply(f: EnvFilter, host_env: [EnvVar]) -> [EnvVar] {
+  // Pass 1: retain host variables present in `allowed_keys` and not masked by `overrides`.
+  kept = loop {
+    initial i = 0;
+    initial .out: [EnvVar] = [];
+    while i < host_env.len;
+    ev = host_env[i] else #outOfBounds -> EnvVar(key: "", val: "");
+    keep = f.allowed_keys.contains(ev.key) && !f.overrides.contains(ev.key);
+    out' = if keep { out.push(ev) } else { out };
+    i' = i + 1;
+  }.out;
+  // Pass 2: append deterministic overrides in `f.override_keys` order.
+  loop {
+    initial i = 0;
+    initial .out = kept;
+    while i < f.override_keys.len;
+    k = f.override_keys[i] else #outOfBounds -> "";
+    v = f.overrides.get(k) else #notFound -> "";
+    out' = out.push(EnvVar(key: k, val: v));
+    i' = i + 1;
+  }.out
+}
 
-// Filters `host_env` to explicitly allowed keys (not overridden) and appends
-// deterministic overrides in canonical insertion order.
-env_filter_apply(f: EnvFilter, host_env: [EnvVar]) -> [EnvVar] = {
-    local kept = loop {
-        initial i = 0;
-        initial out = [];
-        while i < host_env.len;
-        local ev = host_env[i] else #outOfBounds -> EnvVar(key: "", val: "");
-        local keep = f.allowed_keys.contains(ev.key) && !f.overrides.contains(ev.key);
-        out' = if keep { out.push(ev) } else { out };
-        i' = i + 1;
-    }.out;
-    loop {
-        initial i = 0;
-        initial out = kept;
-        while i < f.override_keys.len;
-        local k = f.override_keys[i] else #outOfBounds -> "";
-        local v = f.overrides.get(k) else #notFound -> "";
-        out' = out.push(EnvVar(key: k, val: v));
-        i' = i + 1;
-    }.out
-};
-
-env_lookup(vars: [EnvVar], key: Utf8String) -> Utf8String | #notFound = {
-    local st = loop {
-        initial i = 0;
-        initial found = false;
-        initial val = "";
-        while i < vars.len && !found;
-        local ev = vars[i] else #outOfBounds -> EnvVar(key: "", val: "");
-        found' = ev.key == key;
-        val' = if ev.key == key { ev.val } else { val };
-        i' = i + 1;
+/// Linearly looks up `key` in `vars`, returning its first matching value or `#notFound`.
+env_lookup(vars: [EnvVar], key: Utf8String) -> Utf8String | #notFound {
+  st = loop {
+    initial i = 0;
+    initial .found = false;
+    initial .val = "";
+    while i < vars.len && !found;
+    ev = vars[i] else #outOfBounds -> EnvVar(key: "", val: "");
+    if ev.key == key {
+      found' = true;
+      val' = ev.val;
     };
-    if st.found { st.val } else { #notFound }
-};
+    i' = i + 1;
+  };
+  if st.found { st.val } else { #notFound }
+}
 
 // --- Capability-Checked Process Specification ---
 
+/// Declarative specification of one child process invocation.
 struct ProcSpec {
-    program: Utf8String,
-    args: [Utf8String],
-    cwd: Utf8String,
-    env: [EnvVar],
-    timeout_ms: int,
-    need_network: bool,
+  program: Utf8String,
+  args: [Utf8String],
+  cwd: Utf8String,
+  env: [EnvVar],
+  timeout_ms: int,
+  need_network: bool,
 }
 
-proc_spec_new(program: Utf8String, args: [Utf8String], cwd: Utf8String) -> ProcSpec =
-    ProcSpec(
-        program: program,
-        args: args,
-        cwd: cwd,
-        env: env_filter_apply(env_filter_hermetic(), []),
-        timeout_ms: 30000,
-        need_network: false,
-    );
+/// Builds a hermetic `ProcSpec` (`30000 ms` timeout, network disabled, hermetic baseline env).
+proc_spec_new(program: Utf8String, args: [Utf8String], cwd: Utf8String) -> ProcSpec = ProcSpec(
+  program:,
+  args:,
+  cwd:,
+  env: env_filter_apply(env_filter_hermetic(), []),
+  timeout_ms: 30000,
+  need_network: false,
+);
 
 /// Explicit least-privilege process capability (program allowlist, network flag, timeout cap).
 struct ProcCap {
-    local _tag: #procCap = #procCap,
-    allowed_programs: Set(Utf8String),
-    allow_network: bool,
-    max_timeout_ms: int,
+  local _tag: #procCap = #procCap,
+  allowed_programs: Set(Utf8String),
+  allow_network: bool,
+  max_timeout_ms: int,
 }
 
-proc_cap_deny_all() -> ProcCap =
-    ProcCap(allowed_programs: Set(), allow_network: false, max_timeout_ms: 0);
+/// Fail-closed capability denying every program, network access, and non-zero timeout.
+proc_cap_deny_all() -> ProcCap = ProcCap(allowed_programs: Set(), allow_network: false, max_timeout_ms: 0);
 
-proc_cap_new(max_timeout_ms: int, allow_network: bool) -> ProcCap =
-    ProcCap(
-        allowed_programs: Set(),
-        allow_network: allow_network,
-        max_timeout_ms: if max_timeout_ms < 0 { 0 } else { max_timeout_ms },
-    );
+/// Creates a `ProcCap` with empty program allowlist, `allow_network`, and `max(0, max_timeout_ms)`.
+proc_cap_new(max_timeout_ms: int, allow_network: bool) -> ProcCap = ProcCap(
+  allowed_programs: Set(),
+  allow_network:,
+  max_timeout_ms: max(0, max_timeout_ms),
+);
 
-proc_cap_allow_program(cap: ProcCap, program: Utf8String) -> ProcCap =
-    cap with { allowed_programs = cap.allowed_programs.insert(program) };
+/// Adds `program` to `cap.allowed_programs`.
+proc_cap_allow_program(cap: ProcCap, program: Utf8String) -> ProcCap = cap with {
+  allowed_programs = cap.allowed_programs.insert(program),
+};
 
-type ProcError =
-    #programNotAllowed(program: Utf8String)
-    | #networkDenied
-    | #timeoutExceeded(requested_ms: int, limit_ms: int)
-    | #notStubbed(program: Utf8String);
+/// Closed failure union emitted by `proc_cap_validate` and `mock_proc_run`.
+type ProcError = #programNotAllowed(program: Utf8String)
+  | #networkDenied
+  | #timeoutExceeded(requested_ms: int, limit_ms: int)
+  | #notStubbed(program: Utf8String);
 
 /// Validates `spec` against `cap`, failing closed on disallowed program, network, or timeout.
-proc_cap_validate(cap: ProcCap, spec: ProcSpec) -> #ok | ProcError =
-    if !cap.allowed_programs.contains(spec.program) {
-        #programNotAllowed(program: spec.program)
-    } else if spec.need_network && !cap.allow_network {
-        #networkDenied
-    } else if spec.timeout_ms < 0 || spec.timeout_ms > cap.max_timeout_ms {
-        #timeoutExceeded(requested_ms: spec.timeout_ms, limit_ms: cap.max_timeout_ms)
-    } else {
-        #ok
-    };
+proc_cap_validate(cap: ProcCap, spec: ProcSpec) -> #ok | ProcError = if !cap.allowed_programs.contains(
+  spec.program,
+) { #programNotAllowed(program: spec.program) } else if spec.need_network && !cap.allow_network {
+  #networkDenied
+} else if spec.timeout_ms < 0 || spec.timeout_ms > cap.max_timeout_ms {
+  #timeoutExceeded(requested_ms: spec.timeout_ms, limit_ms: cap.max_timeout_ms)
+} else { #ok };
 
 // --- Deterministic Process Output & Hermetic Mock Runner ---
 
-struct ProcOutput {
-    exit_code: int,
-    stdout: [int],
-    stderr: [int],
-}
+/// Captured exit status and raw stdout/stderr byte streams of a completed process.
+struct ProcOutput { exit_code: int, stdout: [int], stderr: [int] }
 
-proc_output_ok(output: ProcOutput) -> bool = output.exit_code == exit_ok();
+/// Returns `true` iff `output.exit_code == exit_ok()` (`0`).
+proc_output_ok(output: ProcOutput) -> bool = output.exit_code == exit_ok() test {
+  ProcOutput(exit_code: 0, stdout: [], stderr: []) -> true,
+  ProcOutput(exit_code: 1, stdout: [], stderr: []) -> false,
+}
 
 /// Deterministic in-memory mock process runner enforcing `proc_cap_validate` before stub lookup.
-struct MockProcRunner {
-    local _tag: #mockProcRunner = #mockProcRunner,
-    stubs: Utf8String ->? ProcOutput,
-}
+struct MockProcRunner { local _tag: #mockProcRunner = #mockProcRunner, stubs: Utf8String ->? ProcOutput }
 
+/// Creates an empty `MockProcRunner` with zero registered program stubs.
 mock_proc_new() -> MockProcRunner = MockProcRunner(stubs: Map());
 
-mock_proc_register(r: MockProcRunner, program: Utf8String, output: ProcOutput) -> MockProcRunner =
-    r with { stubs = r.stubs.set(program, output) };
+/// Registers deterministic stub `output` for `program` in `r`.
+mock_proc_register(r: MockProcRunner, program: Utf8String, output: ProcOutput) -> MockProcRunner = r with {
+  stubs = r.stubs.set(program, output),
+};
 
-mock_proc_run(r: MockProcRunner, cap: ProcCap, spec: ProcSpec) -> ProcOutput | ProcError =
-    match proc_cap_validate(cap, spec) {
-        #ok -> match r.stubs.get(spec.program) {
-            #notFound -> #notStubbed(program: spec.program),
-            out -> out,
-        },
-        #programNotAllowed(p) -> #programNotAllowed(program: p),
-        #networkDenied -> #networkDenied,
-        #timeoutExceeded(req, lim) -> #timeoutExceeded(requested_ms: req, limit_ms: lim),
-        #notStubbed(p) -> #notStubbed(program: p),
-    };
+/// Validates `spec` under `cap` before returning the registered stub output (or `#notStubbed`).
+mock_proc_run(r: MockProcRunner, cap: ProcCap, spec: ProcSpec) -> ProcOutput
+  | ProcError = match proc_cap_validate(cap, spec) {
+  #ok -> match r.stubs.get(spec.program) { #notFound -> #notStubbed(program: spec.program), out -> out },
+  #programNotAllowed(p) -> #programNotAllowed(program: p),
+  #networkDenied -> #networkDenied,
+  #timeoutExceeded(req, lim) -> #timeoutExceeded(requested_ms: req, limit_ms: lim),
+  #notStubbed(p) -> #notStubbed(program: p),
+};
 
-// Exit-code predicate smoke table.
-local _proc_ok_smoke(code: int) -> bool = proc_output_ok(ProcOutput(exit_code: code, stdout: [], stderr: []))
-test {
-    0 -> true,
-    1 -> false,
+// --- Capability-Checked OS Process Execution (`PortCaps = [proc, env]`) ---
+
+/// Extended failure union returned by real OS process execution entrypoints.
+type OsProcError = ProcError | #notFound | #permissionDenied | #invalidUtf8 | #ioError | #timeout;
+
+/// Captured result of a real OS child process invocation alongside its filtered hermetic env.
+struct OsProcResult { exit_code: int, stdout: Utf8String, stderr: Utf8String, env_applied: [EnvVar] }
+
+/// Returns `true` iff `res.exit_code == exit_ok()` (`0`).
+os_proc_result_ok(res: OsProcResult) -> bool = res.exit_code == exit_ok() test {
+  OsProcResult(exit_code: 0, stdout: "", stderr: "", env_applied: []) -> true,
+  OsProcResult(exit_code: 1, stdout: "", stderr: "", env_applied: []) -> false,
+}
+
+/// Validates `spec` against `cap` and executes the real OS child process directly without shell interpolation
+/// via runtime `runProc`.
+os_proc_run(cap: ProcCap, spec: ProcSpec) -> OsProcResult | OsProcError {
+  chk = proc_cap_validate(cap, spec);
+  if !(chk is #ok) { chk } else {
+    match runProc(spec.program, spec.args) {
+      #notFound -> #notFound,
+      #permissionDenied -> #permissionDenied,
+      #invalidUtf8 -> #invalidUtf8,
+      #ioError -> #ioError,
+      #timeout -> #timeout,
+      (code, out, err) -> OsProcResult(exit_code: code, stdout: out, stderr: err, env_applied: spec.env),
+    }
+  }
+}
+
+/// Filters `host_env` through hermetic `filter`, validates `spec` under `cap`, and executes the child process
+/// on the OS via `runProc` without ambient environment leakage.
+os_proc_run_hermetic(cap: ProcCap, filter: EnvFilter, host_env: [EnvVar], spec: ProcSpec) -> OsProcResult
+  | OsProcError {
+  filtered = env_filter_apply(filter, host_env);
+  os_proc_run(cap, spec with { env = filtered })
+}
+
+/// Result of auditing both `ProcCap` policy rejection and OS sandbox denial alongside an allowed real child
+/// process invocation in a single linear `proc` port session.
+struct OsProcAudit {
+  allowed_ok: bool,
+  exit_code: int,
+  stdout: Utf8String,
+  env_applied: [EnvVar],
+  cap_denied: bool,
+  os_denied: bool,
+}
+
+/// Runs a single-session linear OS process audit: validates `cap_blocked_spec` fails closed under `cap`,
+/// filters `host_env` hermetically, runs `allowed_spec` via `runProc`, and probes `os_blocked_exe` against
+/// the OS runtime allowlist (`#permissionDenied`).
+os_proc_audit_allowlist(
+  cap: ProcCap,
+  filter: EnvFilter,
+  host_env: [EnvVar],
+  allowed_spec: ProcSpec,
+  cap_blocked_spec: ProcSpec,
+  os_blocked_exe: Utf8String,
+) -> OsProcAudit {
+  filtered = env_filter_apply(filter, host_env);
+  cap_ok = proc_cap_validate(cap, allowed_spec) is #ok;
+  cap_denied = match proc_cap_validate(cap, cap_blocked_spec) { #programNotAllowed(_) -> true, _ -> false };
+  if !cap_ok {
+    OsProcAudit(
+      allowed_ok: false,
+      exit_code: -1,
+      stdout: "",
+      env_applied: filtered,
+      cap_denied:,
+      os_denied: false,
+    )
+  } else {
+    (c1, out1, _err1) = runProc(allowed_spec.program, allowed_spec.args)
+      else #notFound -> (-1, "", "")
+      else #permissionDenied -> (-2, "", "")
+      else #invalidUtf8 -> (-3, "", "")
+      else #ioError -> (-4, "", "")
+      else #timeout -> (-5, "", "");
+    (c2, _out2, _err2) = runProc(os_blocked_exe, [])
+      else #permissionDenied -> (-99, "", "")
+      else #notFound -> (-1, "", "")
+      else #invalidUtf8 -> (-3, "", "")
+      else #ioError -> (-4, "", "")
+      else #timeout -> (-5, "", "");
+    OsProcAudit(
+      allowed_ok: c1 == exit_ok(),
+      exit_code: c1,
+      stdout: out1,
+      env_applied: filtered,
+      cap_denied:,
+      os_denied: c2 == -99,
+    )
+  }
 }

@@ -1,0 +1,227 @@
+// Topological-rank binary min-heap, DAG validation, node transfer evaluator, and Adapton
+// early-cutoff incremental wave kernels (`libzed::algo::incremental::wave`, `PortCaps = []`).
+//
+// Isolated as a pure array/CSR submodule importing only `src.algo.graph` and `src.core.ds`
+// so `src.algo.incremental` stays modular, cycle-free, and well under 500 LOC / 80 LOC-per-fn.
+
+import src.algo.graph.{DiGraph};
+
+// --- Bounds-Safe Array Primitives ---
+
+/// Reads `xs[idx]`, returning `def` when out of bounds.
+inc_get_i(xs: [int], idx: int, def: int) -> int = xs[idx] else #outOfBounds -> def;
+
+/// Writes `xs[idx] = val` in-place (`RC = 1`) when `0 <= idx < xs.len`; returns `xs` unchanged
+/// otherwise.
+inc_set_i(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Pops and discards the last element of `xs` (`[]` when already empty).
+local inc_pop(xs: [int]) -> [int] = match xs.pop() { #empty -> [], p -> p[0] };
+
+// --- DAG Validation & Node Transfer Evaluation ---
+
+/// Validates edge endpoints (in `0..<node_count`, no self-loops) and node opcodes (`0..=4`,
+/// positive modulus for `Mod` opcode `3`).
+inc_validate_dag_raw(node_count: int[0..], srcs: [int], dsts: [int], op_kinds: [int], params: [int]) -> bool {
+  edges_ok = loop {
+    initial i = 0;
+    initial .ok = true;
+    while i < srcs.len && ok;
+    s = inc_get_i(srcs, i, -1);
+    d = inc_get_i(dsts, i, -1);
+    ok' = s >= 0 && s < node_count && d >= 0 && d < node_count && s != d;
+    i' = i + 1;
+  }.ok;
+  loop {
+    initial i = 0;
+    initial .ok = edges_ok;
+    while i < node_count && ok;
+    op = inc_get_i(op_kinds, i, -1);
+    p = inc_get_i(params, i, 0);
+    ok' = op is int[0..=4] && (op != 3 || p > 0);
+    i' = i + 1;
+  }.ok
+}
+
+/// Evaluates node `u` from its reverse-CSR predecessors (`0=Input, 1=Add, 2=Mul, 3=Mod, 4=Clamp`).
+inc_eval_node_val(rev: DiGraph, op_kinds: [int], params: [int], vals: [int], u: int) -> int {
+  op = min(max(inc_get_i(op_kinds, u, 0), 0), 4);
+  p = inc_get_i(params, u, 0);
+  if op == 0 { inc_get_i(vals, u, 0) } else {
+    // Fold predecessor values via multiplication (`op == 2`) or summation (`op in {1, 3, 4}`).
+    lo = inc_get_i(rev.offsets, u, 0);
+    hi = inc_get_i(rev.offsets, u + 1, lo);
+    is_mul = op == 2;
+    sum_in = loop {
+      initial ei = lo;
+      initial .acc = if is_mul { 1 } else { 0 };
+      while ei < hi;
+      dep = inc_get_i(rev.targets, ei, 0);
+      dv = inc_get_i(vals, dep, 0);
+      acc' = if is_mul { acc * dv } else { acc + dv };
+      ei' = ei + 1;
+    }.acc;
+    // Exhaustive opcode dispatch over flow-narrowed `op in 1..=4`.
+    match op {
+      1 -> sum_in + p,
+      2 -> sum_in + p,
+      3 -> if p > 0 { (sum_in mod p + p) mod p } else { sum_in },
+      4 -> min(max(sum_in, 0), max(0, p)),
+    }
+  }
+}
+
+// --- Binary Min-Heap Keyed by `(topo_rank[node], node)` ---
+
+/// Inserts `(node, rk)` into the parallel-array min-heap `(h_nodes, h_ranks)` in `O(log Q)`.
+local inc_heap_push(h_nodes: [int], h_ranks: [int], node: int, rk: int) -> ([int], [int]) {
+  idx0 = h_nodes.len;
+  st = loop {
+    initial i = idx0;
+    initial .hn = h_nodes.push(node);
+    initial .hr = h_ranks.push(rk);
+    while i > 0;
+    p = (i - 1) div 2;
+    pr = inc_get_i(hr, p, 0);
+    ir = inc_get_i(hr, i, 0);
+    pn = inc_get_i(hn, p, 0);
+    in_ = inc_get_i(hn, i, 0);
+    // Order primarily by ascending topological rank, breaking ties by ascending node ID.
+    swap = ir < pr || ir == pr && in_ < pn;
+    hn' = if swap { inc_set_i(inc_set_i(hn, i, pn), p, in_) } else { hn };
+    hr' = if swap { inc_set_i(inc_set_i(hr, i, pr), p, ir) } else { hr };
+    i' = if swap { p } else { 0 };
+  };
+  (st.hn, st.hr)
+}
+
+/// Pops the minimum-rank vertex from `(h_nodes, h_ranks)`, returning `(next_nodes, next_ranks, top)`.
+local inc_heap_pop(h_nodes: [int], h_ranks: [int]) -> ([int], [int], int) {
+  top = inc_get_i(h_nodes, 0, -1);
+  last_i = h_nodes.len - 1;
+  if last_i <= 0 { ([], [], top) } else {
+    ln = inc_get_i(h_nodes, last_i, 0);
+    lr = inc_get_i(h_ranks, last_i, 0);
+    hn0 = inc_set_i(inc_pop(h_nodes), 0, ln);
+    hr0 = inc_set_i(inc_pop(h_ranks), 0, lr);
+    sz = hn0.len;
+    // Sift down from root index `0` until both children are >= current `(rank, node)`.
+    st = loop {
+      initial i = 0;
+      initial .hn = hn0;
+      initial .hr = hr0;
+      initial done = false;
+      while !done;
+      l = 2 * i + 1;
+      r = 2 * i + 2;
+      cur_r = inc_get_i(hr, i, 0);
+      cur_n = inc_get_i(hn, i, 0);
+      // Compare left child `l` against current root `i` by `(rank, node)`.
+      best1 = if l < sz {
+        lr1 = inc_get_i(hr, l, 0);
+        ln1 = inc_get_i(hn, l, 0);
+        if lr1 < cur_r || lr1 == cur_r && ln1 < cur_n { l } else { i }
+      } else { i };
+      b1_r = inc_get_i(hr, best1, 0);
+      b1_n = inc_get_i(hn, best1, 0);
+      // Compare right child `r` against winner `best1` by `(rank, node)`.
+      best = if r < sz {
+        rr1 = inc_get_i(hr, r, 0);
+        rn1 = inc_get_i(hn, r, 0);
+        if rr1 < b1_r || rr1 == b1_r && rn1 < b1_n { r } else { best1 }
+      } else { best1 };
+      // Swap parent `i` with strictly smaller child `best` in-place (`RC = 1`).
+      swapped = best != i;
+      br = inc_get_i(hr, best, 0);
+      bn = inc_get_i(hn, best, 0);
+      hn' = if swapped { inc_set_i(inc_set_i(hn, i, bn), best, cur_n) } else { hn };
+      hr' = if swapped { inc_set_i(inc_set_i(hr, i, br), best, cur_r) } else { hr };
+      i' = best;
+      done' = !swapped;
+    };
+    (st.hn, st.hr, top)
+  }
+}
+
+// --- Glitch-Free Adapton Early-Cutoff Wave Propagation ---
+
+/// Enqueues every unvisited forward dependent of `u` into the rank-ordered wave heap using
+/// `O(1)` epoch stamping `seen_epoch[w] == epoch`.
+local inc_enqueue_dependents(
+  fwd: DiGraph,
+  topo_rank: [int],
+  u: int,
+  epoch: int,
+  qn_in: [int],
+  qr_in: [int],
+  qse_in: [int],
+) -> ([int], [int], [int]) {
+  lo = inc_get_i(fwd.offsets, u, 0);
+  hi = inc_get_i(fwd.offsets, u + 1, lo);
+  // Iterate CSR outgoing slice `[lo..hi)` of `u`, stamping each unseen dependent with `epoch`.
+  res = loop {
+    initial ei = lo;
+    initial .qn = qn_in;
+    initial .qr = qr_in;
+    initial .qse = qse_in;
+    while ei < hi;
+    w = inc_get_i(fwd.targets, ei, 0);
+    // Epoch check deduplicates diamond fan-in in `O(1)` without clearing visited tables.
+    seen = inc_get_i(qse, w, 0) == epoch;
+    pushed = if !seen { inc_heap_push(qn, qr, w, inc_get_i(topo_rank, w, 0)) } else { (qn, qr) };
+    qn' = pushed[0];
+    qr' = pushed[1];
+    qse' = if !seen { inc_set_i(qse, w, epoch) } else { qse };
+    ei' = ei + 1;
+  };
+  (res.qn, res.qr, res.qse)
+}
+
+/// Executes a glitch-free incremental wave from `edited_node -> new_val` with Adapton early
+/// cutoff, returning `(next_vals, next_seen_epoch, evaluated_count, cutoff_count)`.
+inc_run_wave_raw(
+  fwd: DiGraph,
+  rev: DiGraph,
+  topo_rank: [int],
+  op_kinds: [int],
+  params: [int],
+  vals: [int],
+  seen_epoch: [int],
+  edited_node: int,
+  new_val: int,
+  next_epoch: int,
+) -> ([int], [int], int[0..], int[0..]) {
+  // Stamp edited input node, update its value, and seed its immediate dependents.
+  vals1 = inc_set_i(vals, edited_node, new_val);
+  se0 = inc_set_i(seen_epoch, edited_node, next_epoch);
+  seed = inc_enqueue_dependents(fwd, topo_rank, edited_node, next_epoch, [], [], se0);
+  // Drain dependents strictly in ascending topological rank so each node evaluates at most once.
+  run = loop {
+    initial hn = seed[0];
+    initial hr = seed[1];
+    initial .se = seed[2];
+    initial .vs = vals1;
+    initial .evals = 1;
+    initial .cuts = 0;
+    while hn.len > 0;
+    popped = inc_heap_pop(hn, hr);
+    u = popped[2];
+    old_u = inc_get_i(vs, u, 0);
+    new_u = inc_eval_node_val(rev, op_kinds, params, vs, u);
+    changed = new_u != old_u;
+    vs2 = if changed { inc_set_i(vs, u, new_u) } else { vs };
+    // Early cutoff: only enqueue downstream dependents of `u` when its output actually changed.
+    enq = if changed {
+      inc_enqueue_dependents(fwd, topo_rank, u, next_epoch, popped[0], popped[1], se)
+    } else { (popped[0], popped[1], se) };
+    hn' = enq[0];
+    hr' = enq[1];
+    se' = enq[2];
+    vs' = vs2;
+    evals' = evals + 1;
+    cuts' = if changed { cuts } else { cuts + 1 };
+  };
+  (run.vs, run.se, max(0, run.evals), max(0, run.cuts))
+}

@@ -1,0 +1,40 @@
+// Shared `O(N)` contiguous array constructors (`libzed::core::ds::arrays`, `PortCaps = []`).
+//
+// Isolated as a leaf submodule so `src.core.ds` and its algorithmic submodules (`bitset`,
+// `union_find`, `radix`) can allocate initialized arrays without import cycles.
+
+/// Builds a contiguous `[int]` array of length `max(0, n)` filled with `v`.
+///
+/// Negative lengths clamp to an empty array so callers never need separate non-negative guards.
+fill_ints_raw(n: int, v: int) -> [int] = loop {
+  // Cursor `i` advances monotonically from `0` up to `n`, pushing one `v` per step.
+  initial i = 0;
+  initial .out = [];
+  while i < n;
+  i' = i + 1;
+  out' = out.push(v);
+}.out;
+
+/// Builds a contiguous `[bool]` array of length `max(0, n)` filled with `v`.
+///
+/// Negative lengths clamp to an empty array.
+fill_bools_raw(n: int, v: bool) -> [bool] = loop {
+  // Cursor `i` advances monotonically from `0` up to `n`, pushing one `v` per step.
+  initial i = 0;
+  initial .out = [];
+  while i < n;
+  i' = i + 1;
+  out' = out.push(v);
+}.out;
+
+/// Builds the ascending identity sequence `[0, 1, ..., n - 1]` of length `max(0, n)`.
+///
+/// Used to initialize disjoint-set parent arrays and parallel index payloads in `O(N)` time.
+iota_ints_raw(n: int) -> [int] = loop {
+  // Element at slot `i` equals `i`; negative `n` yields `[]` immediately.
+  initial i = 0;
+  initial .out = [];
+  while i < n;
+  i' = i + 1;
+  out' = out.push(i);
+}.out;

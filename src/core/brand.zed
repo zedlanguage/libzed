@@ -1,128 +1,210 @@
 // Zero-byte `#semantic brand(#tag)` nominal index facets (`libzed::core::brand`, `PortCaps = []`).
-// Erased before codegen (0 runtime bytes) while preventing cross-domain mixing of arena,
-// graph, symbol, file, offset, diagnostic, work, transaction, seed, and frame indices.
+//
+// Each nominal index alias attaches a `#semantic` brand facet to `int`. The type checker enforces
+// domain isolation across arenas, graphs, symbol tables, source files, byte offsets, line numbers,
+// diagnostics, parallel work items, transactional marks, PRNG seeds, and codec frames, while codegen
+// erases every brand to zero runtime bytes.
 
 /// Distinct nominal index domains enforced by `#semantic` brand facets.
-type BrandKind =
-    #arenaIdx
-    | #nodeIdx
-    | #edgeIdx
-    | #symIdx
-    | #fileIdx
-    | #byteOff
-    | #lineIdx
-    | #diagIdx
-    | #workId
-    | #txMark
-    | #seedKey
-    | #frameTag;
+type BrandKind = #arenaIdx
+  | #nodeIdx
+  | #edgeIdx
+  | #symIdx
+  | #fileIdx
+  | #byteOff
+  | #lineIdx
+  | #diagIdx
+  | #workId
+  | #txMark
+  | #seedKey
+  | #frameTag;
 
+/// Nominal index into a flat owning arena (`IntArena`, `StrArena`).
 type ArenaIdx = int with brand(#arenaIdx);
+
+/// Nominal vertex index into a CSR directed graph (`DiGraph`).
 type NodeIdx = int with brand(#nodeIdx);
+
+/// Nominal directed edge index in a graph adjacency table.
 type EdgeIdx = int with brand(#edgeIdx);
+
+/// Nominal interned symbol identifier (`StringInterner`).
 type SymIdx = int with brand(#symIdx);
+
+/// Nominal source-file identifier inside a `SourceMap`.
 type FileIdx = int with brand(#fileIdx);
+
+/// Nominal zero-based UTF-8 byte offset within a source buffer.
 type ByteOff = int with brand(#byteOff);
+
+/// Nominal zero-based or one-based line index inside a `LineIndex`.
 type LineIdx = int with brand(#lineIdx);
+
+/// Nominal diagnostic handle inside a `DiagBag`.
 type DiagIdx = int with brand(#diagIdx);
+
+/// Nominal deterministic parallel work-item identifier.
 type WorkId = int with brand(#workId);
+
+/// Nominal rollback checkpoint inside an `UndoLog`.
 type TxMark = int with brand(#txMark);
+
+/// Nominal stream or key seed identifier for reproducible PRNG splitting.
 type SeedKey = int with brand(#seedKey);
+
+/// Nominal binary or text protocol frame tag identifier.
 type FrameTag = int with brand(#frameTag);
 
 /// Metadata descriptor summarizing the `#semantic` facet laws of a nominal brand.
+///
+/// Every brand carries zero erased payload bytes, cannot be silently stripped, and participates
+/// in structural value equality.
 struct BrandMeta {
-    tag: BrandKind,
-    local facet_kind: #semantic = #semantic,
-    erased_bytes: int = 0,
-    removable: bool = false,
-    enters_value_eq: bool = true,
+  tag: BrandKind,
+  local facet_kind: #semantic = #semantic,
+  erased_bytes: int[0..] = 0,
+  removable: bool = false,
+  enters_value_eq: bool = true,
 }
 
-brand_meta(tag: BrandKind) -> BrandMeta = BrandMeta(tag: tag);
+/// Constructs the canonical zero-byte `#semantic` facet descriptor for `tag`.
+brand_meta(tag: BrandKind) -> BrandMeta = BrandMeta(tag:);
 
+/// Returns the canonical camelCase identifier string for a nominal `BrandKind`.
 brand_tag_name(tag: BrandKind) -> Utf8String = match tag {
-    #arenaIdx -> "arenaIdx",
-    #nodeIdx -> "nodeIdx",
-    #edgeIdx -> "edgeIdx",
-    #symIdx -> "symIdx",
-    #fileIdx -> "fileIdx",
-    #byteOff -> "byteOff",
-    #lineIdx -> "lineIdx",
-    #diagIdx -> "diagIdx",
-    #workId -> "workId",
-    #txMark -> "txMark",
-    #seedKey -> "seedKey",
-    #frameTag -> "frameTag",
+  #arenaIdx -> "arenaIdx",
+  #nodeIdx -> "nodeIdx",
+  #edgeIdx -> "edgeIdx",
+  #symIdx -> "symIdx",
+  #fileIdx -> "fileIdx",
+  #byteOff -> "byteOff",
+  #lineIdx -> "lineIdx",
+  #diagIdx -> "diagIdx",
+  #workId -> "workId",
+  #txMark -> "txMark",
+  #seedKey -> "seedKey",
+  #frameTag -> "frameTag",
 };
 
-brand_tag_code(tag: BrandKind) -> int = match tag {
-    #arenaIdx -> 1,
-    #nodeIdx -> 2,
-    #edgeIdx -> 3,
-    #symIdx -> 4,
-    #fileIdx -> 5,
-    #byteOff -> 6,
-    #lineIdx -> 7,
-    #diagIdx -> 8,
-    #workId -> 9,
-    #txMark -> 10,
-    #seedKey -> 11,
-    #frameTag -> 12,
-}
-test {
-    #arenaIdx -> 1,
-    #symIdx -> 4,
-    #frameTag -> 12,
-}
+/// Maps each `BrandKind` to its stable 1-based numeric domain code (`1..=12`).
+brand_tag_code(tag: BrandKind) -> int[1..=12] = match tag {
+  #arenaIdx -> 1,
+  #nodeIdx -> 2,
+  #edgeIdx -> 3,
+  #symIdx -> 4,
+  #fileIdx -> 5,
+  #byteOff -> 6,
+  #lineIdx -> 7,
+  #diagIdx -> 8,
+  #workId -> 9,
+  #txMark -> 10,
+  #seedKey -> 11,
+  #frameTag -> 12,
+} test { #arenaIdx -> 1, #symIdx -> 4, #frameTag -> 12 }
 
-// Nominal wrap / unwrap / sentinel / comparison operations (`O(1)`, 0 bytes).
+// --- Nominal Wrap, Unwrap, Validity, and Ordering Operations (`O(1)`, 0 bytes) ---
 
-/// Unassigned/invalid index sentinel (`-1`), rejected by every `*_is_valid` predicate.
+/// Unassigned or invalid index sentinel (`-1`), rejected by every `*_is_valid` predicate.
 invalid_idx() -> int = -1;
 
+/// Wraps a raw integer slot index into a nominal `ArenaIdx`.
 arena_idx(raw: int) -> ArenaIdx = raw;
+
+/// Extracts the underlying integer slot index from an `ArenaIdx`.
 arena_raw(id: ArenaIdx) -> int = id;
+
+/// Returns `true` when `id` refers to a non-negative arena slot (`id >= 0`).
 arena_is_valid(id: ArenaIdx) -> bool = id >= 0;
+
+/// Compares two `ArenaIdx` values by ascending raw slot order.
 arena_cmp(a: ArenaIdx, b: ArenaIdx) -> Ordering = compare(a, b);
 
+/// Wraps a raw vertex index into a nominal `NodeIdx`.
 node_idx(raw: int) -> NodeIdx = raw;
+
+/// Extracts the underlying integer vertex index from a `NodeIdx`.
 node_raw(id: NodeIdx) -> int = id;
+
+/// Returns `true` when `id` refers to a non-negative vertex index (`id >= 0`).
 node_is_valid(id: NodeIdx) -> bool = id >= 0;
+
+/// Compares two `NodeIdx` values by ascending vertex order.
 node_cmp(a: NodeIdx, b: NodeIdx) -> Ordering = compare(a, b);
 
+/// Wraps a raw edge index into a nominal `EdgeIdx`.
 edge_idx(raw: int) -> EdgeIdx = raw;
+
+/// Extracts the underlying integer edge index from an `EdgeIdx`.
 edge_raw(id: EdgeIdx) -> int = id;
+
+/// Returns `true` when `id` refers to a non-negative edge index (`id >= 0`).
 edge_is_valid(id: EdgeIdx) -> bool = id >= 0;
 
+/// Wraps a raw symbol identifier into a nominal `SymIdx`.
 sym_idx(raw: int) -> SymIdx = raw;
+
+/// Extracts the underlying integer symbol identifier from a `SymIdx`.
 sym_raw(id: SymIdx) -> int = id;
+
+/// Returns `true` when `id` refers to a valid interned symbol (`id >= 0`).
 sym_is_valid(id: SymIdx) -> bool = id >= 0;
+
+/// Compares two `SymIdx` values by ascending interning order.
 sym_cmp(a: SymIdx, b: SymIdx) -> Ordering = compare(a, b);
 
+/// Wraps a raw source-map index into a nominal `FileIdx`.
 file_idx(raw: int) -> FileIdx = raw;
+
+/// Extracts the underlying integer file identifier from a `FileIdx`.
 file_raw(id: FileIdx) -> int = id;
+
+/// Returns `true` when `id` refers to a non-negative source file slot (`id >= 0`).
 file_is_valid(id: FileIdx) -> bool = id >= 0;
 
+/// Wraps a raw byte position into a nominal `ByteOff`.
 byte_off(raw: int) -> ByteOff = raw;
+
+/// Extracts the underlying integer byte offset from a `ByteOff`.
 byte_off_raw(off: ByteOff) -> int = off;
+
+/// Translates `off` by a signed byte `delta` while preserving the `ByteOff` brand.
 byte_off_add(off: ByteOff, delta: int) -> ByteOff = off + delta;
+
+/// Computes the signed byte distance `hi - lo` between two `ByteOff` positions.
 byte_off_diff(hi: ByteOff, lo: ByteOff) -> int = hi - lo;
 
+/// Wraps a raw line index into a nominal `LineIdx`.
 line_idx(raw: int) -> LineIdx = raw;
+
+/// Extracts the underlying integer line index from a `LineIdx`.
 line_raw(id: LineIdx) -> int = id;
 
+/// Wraps a raw diagnostic handle into a nominal `DiagIdx`.
 diag_idx(raw: int) -> DiagIdx = raw;
+
+/// Extracts the underlying integer diagnostic handle from a `DiagIdx`.
 diag_raw(id: DiagIdx) -> int = id;
 
+/// Wraps a raw work-item index into a nominal `WorkId`.
 work_id(raw: int) -> WorkId = raw;
+
+/// Extracts the underlying integer work-item index from a `WorkId`.
 work_raw(id: WorkId) -> int = id;
 
+/// Wraps a raw undo-log length checkpoint into a nominal `TxMark`.
 tx_mark(raw: int) -> TxMark = raw;
+
+/// Extracts the underlying integer checkpoint length from a `TxMark`.
 tx_raw(m: TxMark) -> int = m;
 
+/// Wraps a raw PRNG stream seed identifier into a nominal `SeedKey`.
 seed_key(raw: int) -> SeedKey = raw;
+
+/// Extracts the underlying integer seed identifier from a `SeedKey`.
 seed_raw(k: SeedKey) -> int = k;
 
+/// Wraps a raw protocol frame discriminator into a nominal `FrameTag`.
 frame_tag(raw: int) -> FrameTag = raw;
+
+/// Extracts the underlying integer frame discriminator from a `FrameTag`.
 frame_raw(t: FrameTag) -> int = t;

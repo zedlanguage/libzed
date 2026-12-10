@@ -1,0 +1,183 @@
+// Deterministic retry-schedule and hedged-request race kernels (`libzed::vfs::resource::policy`,
+// `PortCaps = []`).
+//
+// Pure state machines mirroring `zed_rt::port_policy`:
+// - Constant, linear, and capped exponential backoff delay computation (`res_backoff_delay_ns_core`).
+// - Deadline-aware retry loop (`res_retry_run`) supporting retryable vs. fatal attempt status codes.
+// - Four-branch hedged-request race resolution (`res_hedge_run`) tracking primary/secondary launch, loser
+//   cancellation, and exact elapsed time against an optional monotonic deadline.
+
+/// Backoff schedule tag `0`: constant `base_ns` delay on every retry.
+local KIND_BACKOFF_CONST() -> int = 0;
+
+/// Backoff schedule tag `1`: linear `min(base_ns + step_ns * retry_idx, max_ns)`.
+local KIND_BACKOFF_LINEAR() -> int = 1;
+
+/// Hedge winner code `1`: primary leg finished first (or alone).
+local WIN_PRIMARY() -> int = 1;
+
+/// Hedge winner code `2`: secondary hedge leg finished first.
+local WIN_SECONDARY() -> int = 2;
+
+/// Computes the backoff sleep duration (ns) for retry index `retry_idx` under schedule `kind`.
+res_backoff_delay_ns_core(kind: int, base_ns: int, step_ns: int, max_ns: int, retry_idx: int) -> int = if kind
+  == KIND_BACKOFF_CONST() { base_ns } else if kind == KIND_BACKOFF_LINEAR() {
+  min(base_ns + step_ns * retry_idx, max_ns)
+} else {
+  // Clamp shift exponent to `0..=30` to prevent bit-shift overflow before capping at `max_ns`.
+  sh0 = min(max(retry_idx, 0), 30);
+  min(base_ns * shl(1, sh0), max_ns)
+};
+
+/// Executes the deterministic retry state machine assuming write-idempotency is already verified.
+///
+/// `attempt_status` codes: `0 = Ok`, `1 = Retryable`, any other value = fatal (`#nonRetryableErr`). Returns
+/// `(attempts, total_backoff_ns, elapsed_ns)` on success or a typed policy error atom.
+res_retry_run(
+  max_retries: int,
+  backoff_kind: int,
+  base_ns: int,
+  step_ns: int,
+  max_ns: int,
+  start_ns: int,
+  deadline_ns: int,
+  attempt_durs: [int],
+  attempt_status: [int],
+) -> (int, int, int) | #timeout | #retryExhausted | #nonRetryableErr {
+  st = loop {
+    initial .att = 0;
+    initial .cur_ns = start_ns;
+    initial .bo = 0;
+    initial done = false;
+    // Closed error code: `0 = running/ok`, `1 = #timeout`, `2 = #retryExhausted`, `3 = #nonRetryableErr`.
+    initial .err = 0;
+    while !done && err == 0;
+    if deadline_ns >= 0 && cur_ns >= deadline_ns {
+      // Deadline expired before launching the next attempt.
+      err' = 1;
+    } else {
+      dur = attempt_durs[att] else #outOfBounds -> 0;
+      code = attempt_status[att] else #outOfBounds -> 2;
+      after_op = cur_ns + dur;
+      if code == 0 {
+        // Attempt succeeded: verify completion occurred strictly before any active deadline.
+        if deadline_ns >= 0 && after_op >= deadline_ns {
+          err' = 1;
+          cur_ns' = after_op;
+        } else {
+          done' = true;
+          att' = att + 1;
+          cur_ns' = after_op;
+        };
+      } else if code != 1 {
+        // Fatal error (`code != 1`): abort immediately without consuming retries.
+        err' = 3;
+        cur_ns' = after_op;
+      } else if att >= max_retries {
+        // Retryable error after exhausting all permitted retries.
+        err' = 2;
+        cur_ns' = after_op;
+      } else {
+        // Retryable error with remaining budget: advance clock by schedule backoff and re-check deadline.
+        dly = res_backoff_delay_ns_core(backoff_kind, base_ns, step_ns, max_ns, att);
+        nxt = after_op + dly;
+        if deadline_ns >= 0 && nxt >= deadline_ns {
+          err' = 1;
+          cur_ns' = nxt;
+        } else {
+          att' = att + 1;
+          cur_ns' = nxt;
+          bo' = bo + dly;
+        };
+      };
+    };
+  };
+  match st.err {
+    1 -> #timeout,
+    2 -> #retryExhausted,
+    3 -> #nonRetryableErr,
+    _ -> (st.att, st.bo, st.cur_ns - start_ns),
+  }
+}
+
+/// Checks whether `start_ns + elapsed_ns` reached or exceeded an active `deadline_ns` (`>= 0`).
+local hedge_check_dl(start_ns: int, elapsed_ns: int, deadline_ns: int) -> int | #timeout = if deadline_ns >= 0
+  && start_ns + elapsed_ns >= deadline_ns { #timeout } else { elapsed_ns };
+
+/// Resolves the 4-way outcome once both primary and secondary hedge legs have launched.
+///
+/// Returns `(value, winner, secondary_launched, cancelled_loser, elapsed_ns)` on success.
+local hedge_resolve_two(
+  start_ns: int,
+  deadline_ns: int,
+  p_dur: int,
+  p_ok: bool,
+  p_val: int,
+  s_ok: bool,
+  s_val: int,
+  sec_fin: int,
+) -> (int, int, bool, bool, int) | #timeout | #hedgeFailed = if p_ok && s_ok {
+  // Both legs succeeded: earliest finisher wins (ties favor primary) and cancels the slower leg.
+  p_wins = p_dur <= sec_fin;
+  el0 = if p_wins { p_dur } else { sec_fin };
+  match hedge_check_dl(start_ns, el0, deadline_ns) {
+    #timeout -> #timeout,
+    el -> (
+      if p_wins { p_val } else { s_val },
+      if p_wins { WIN_PRIMARY() } else { WIN_SECONDARY() },
+      true,
+      true,
+      el,
+    ),
+  }
+} else if p_ok {
+  // Only primary succeeded; loser was cancelled iff secondary had not already failed before `p_dur`.
+  match hedge_check_dl(start_ns, p_dur, deadline_ns) {
+    #timeout -> #timeout,
+    el -> (p_val, WIN_PRIMARY(), true, sec_fin > p_dur, el),
+  }
+} else if s_ok {
+  // Only secondary succeeded; loser was cancelled iff primary was still running at `sec_fin`.
+  match hedge_check_dl(start_ns, sec_fin, deadline_ns) {
+    #timeout -> #timeout,
+    el -> (s_val, WIN_SECONDARY(), true, p_dur > sec_fin, el),
+  }
+} else {
+  // Both legs failed: wait until the slower failure completes, checking deadline first.
+  el0 = max(p_dur, sec_fin);
+  match hedge_check_dl(start_ns, el0, deadline_ns) { #timeout -> #timeout, _el -> #hedgeFailed }
+};
+
+/// Executes the deterministic hedged-request race assuming `hedge_after_ns > 0` and idempotent policy.
+///
+/// Returns `(value, winner, secondary_launched, cancelled_loser, elapsed_ns)` on success.
+res_hedge_run(
+  hedge_after_ns: int,
+  start_ns: int,
+  deadline_ns: int,
+  p_dur_ns: int,
+  p_ok: bool,
+  p_retryable: bool,
+  p_val: int,
+  s_dur_ns: int,
+  s_ok: bool,
+  s_val: int,
+) -> (int, int, bool, bool, int) | #timeout | #hedgeFailed = if deadline_ns >= 0 && start_ns >= deadline_ns {
+  #timeout
+} else if p_dur_ns <= hedge_after_ns && p_ok {
+  // Primary finished before the hedge timer fired: secondary is never launched.
+  match hedge_check_dl(start_ns, p_dur_ns, deadline_ns) {
+    #timeout -> #timeout,
+    el -> (p_val, WIN_PRIMARY(), false, false, el),
+  }
+} else if p_dur_ns <= hedge_after_ns && !p_ok && !p_retryable {
+  // Primary failed with a non-retryable error before the hedge timer fired: fail immediately.
+  match hedge_check_dl(start_ns, p_dur_ns, deadline_ns) { #timeout -> #timeout, _el -> #hedgeFailed }
+} else {
+  // Launch secondary at `min(p_dur_ns, hedge_after_ns)` (immediately if primary failed retryably early).
+  sec_off = min(p_dur_ns, hedge_after_ns);
+  match hedge_check_dl(start_ns, sec_off, deadline_ns) {
+    #timeout -> #timeout,
+    _el -> hedge_resolve_two(start_ns, deadline_ns, p_dur_ns, p_ok, p_val, s_ok, s_val, sec_off + s_dur_ns),
+  }
+};

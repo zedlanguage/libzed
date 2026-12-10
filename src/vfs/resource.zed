@@ -1,495 +1,498 @@
 // Universal extensible `PerceusResource` protocol, constant-stack iterative dependency-DAG
 // drop queue, conservation tracker, and `idempotentWrite` `retry`/`hedge` port policies
-// (`libzed::vfs::resource`, `PortCaps = []`). Pure, zero ambient capabilities.
+// (`libzed::vfs::resource`, `PortCaps = []`).
+//
+// Defines all public resource and policy structs (`ResSpec`, `ResPool`, `WriteIdempPolicy`,
+// `RetryOut`, `HedgeOut`) and delegates heavy DAG teardown and retry/hedge execution to
+// `src.vfs.resource.{dag_drop,policy}` with zero ambient capabilities.
 
 import src.codec.crc.{codec_empty, codec_set_i};
 
+import src.vfs.resource.dag_drop.{res_dag_drop_run, res_retain_deps};
+
+import src.vfs.resource.policy.{res_backoff_delay_ns_core, res_hedge_run, res_retry_run};
+
+// --- 1. Policy Discriminator Constants ---
+
+/// Backoff schedule tag `0`: constant delay (`base_ns`) between retries.
 BACKOFF_CONST() -> int = 0;
+
+/// Backoff schedule tag `1`: linear delay (`min(base_ns + step_ns * retry_idx, max_ns)`).
 BACKOFF_LINEAR() -> int = 1;
+
+/// Backoff schedule tag `2`: exponential delay (`min(base_ns << retry_idx, max_ns)`).
 BACKOFF_EXP() -> int = 2;
 
+/// Hedge winner code `1`: primary request leg won the race.
 HEDGE_WIN_PRIMARY() -> int = 1;
+
+/// Hedge winner code `2`: secondary hedged request leg won the race.
 HEDGE_WIN_SECONDARY() -> int = 2;
 
-// Hook contract descriptor for any custom or built-in Perceus-managed resource.
-// Normative defaults: `on_error_closes = false`, `close_idempotent_write = true`.
+// --- 2. Resource Specification & Flat SoA `ResPool` ---
+
+/// Hook contract descriptor for any custom or built-in Perceus-managed resource.
+///
+/// Normative defaults: `on_error_closes = false`, `close_idempotent_write = true`.
 struct ResSpec {
-    type_id: int,
-    on_error_closes: bool,
-    close_idempotent_write: bool,
-    is_fd: bool,
-    spill_bytes: int,
+  /// Caller-assigned resource kind identifier.
+  type_id: int,
+  /// When `true`, `res_notify_error` automatically invokes `res_close_once` on this handle.
+  on_error_closes: bool,
+  /// Declares whether physical close is safe to retry/deduplicate idempotently.
+  close_idempotent_write: bool,
+  /// When `true`, acquiring/finalizing this handle updates `open_fds`.
+  is_fd: bool,
+  /// Spill storage size in bytes (`> 0` increments `live_spill_files` and `live_spill_bytes`).
+  spill_bytes: int,
 }
 
-res_spec_default(type_id: int) -> ResSpec =
-    ResSpec(
-        type_id: type_id,
-        on_error_closes: false,
-        close_idempotent_write: true,
-        is_fd: false,
-        spill_bytes: 0,
-    );
+/// Constructs a default `ResSpec` (`on_error_closes = false`, non-FD, 0 spill bytes).
+res_spec_default(type_id: int) -> ResSpec = ResSpec(
+  type_id:,
+  on_error_closes: false,
+  close_idempotent_write: true,
+  is_fd: false,
+  spill_bytes: 0,
+);
 
-res_spec_closing_on_error(type_id: int) -> ResSpec =
-    ResSpec(
-        type_id: type_id,
-        on_error_closes: true,
-        close_idempotent_write: true,
-        is_fd: false,
-        spill_bytes: 0,
-    );
+/// Constructs a `ResSpec` whose `on_error` hook triggers immediate idempotent close.
+res_spec_closing_on_error(type_id: int) -> ResSpec = ResSpec(
+  type_id:,
+  on_error_closes: true,
+  close_idempotent_write: true,
+  is_fd: false,
+  spill_bytes: 0,
+);
 
-res_spec_spill_file(type_id: int, spill_bytes: int) -> ResSpec =
-    ResSpec(
-        type_id: type_id,
-        on_error_closes: false,
-        close_idempotent_write: true,
-        is_fd: true,
-        spill_bytes: spill_bytes,
-    );
+/// Constructs an FD-backed temporary spill-file `ResSpec` accounting for `spill_bytes`.
+res_spec_spill_file(type_id: int, spill_bytes: int) -> ResSpec = ResSpec(
+  type_id:,
+  on_error_closes: false,
+  close_idempotent_write: true,
+  is_fd: true,
+  spill_bytes:,
+);
 
 /// Flat SoA resource pool tracking refcounts, active borrows, dependency edges, and FD/spill counts.
 struct ResPool {
-    type_ids: [int],
-    on_err_closes: [int],
-    is_fd: [int],
-    spill_bytes: [int],
-    rc: [int],
-    closed: [int],
-    phys_closed: [int],
-    borrows: [int],
-    dep_start: [int],
-    dep_len: [int],
-    dep_edges: [int],
-    init_count: int,
-    open_resources: int,
-    physical_close_count: int,
-    noop_close_count: int,
-    on_error_count: int,
-    on_error_close_count: int,
-    open_fds: int,
-    live_spill_files: int,
-    live_spill_bytes: int,
-    close_order: [int],
-    record_order: bool,
+  /// Resource type IDs indexed by handle ID.
+  type_ids: [int],
+  /// Per-handle `0`/`1` flag copied from `ResSpec.on_error_closes`.
+  on_err_closes: [int],
+  /// Per-handle `0`/`1` flag copied from `ResSpec.is_fd`.
+  is_fd: [int],
+  /// Per-handle spill-byte footprint.
+  spill_bytes: [int],
+  /// Per-handle Perceus reference count (`0` once released).
+  rc: [int],
+  /// Per-handle `0`/`1` logical close latch (`close_once`).
+  closed: [int],
+  /// Per-handle `0`/`1` physical finalization latch (runs at most once).
+  phys_closed: [int],
+  /// Per-handle active re-entrant borrow count (defers physical close while `> 0`).
+  borrows: [int],
+  /// CSR start offset into `dep_edges` for each handle's parent dependencies.
+  dep_start: [int],
+  /// Number of parent dependencies retained by each handle.
+  dep_len: [int],
+  /// Flat CSR array of parent dependency handle IDs.
+  dep_edges: [int],
+  /// Cumulative count of resources initialized in this pool.
+  init_count: int,
+  /// Currently un-finalized resource count.
+  open_resources: int,
+  /// Cumulative count of physical resource closes executed.
+  physical_close_count: int,
+  /// Cumulative count of idempotent no-op calls to `res_close_once`.
+  noop_close_count: int,
+  /// Cumulative count of `res_notify_error` notifications delivered.
+  on_error_count: int,
+  /// Cumulative count of errors that triggered automatic resource close.
+  on_error_close_count: int,
+  /// Currently live FD count across open handles.
+  open_fds: int,
+  /// Currently live spill-file count across open handles.
+  live_spill_files: int,
+  /// Currently live spill-file byte total across open handles.
+  live_spill_bytes: int,
+  /// Recorded physical close order (populated only when `record_order == true`).
+  close_order: [int],
+  /// Whether to append finalized handle IDs to `close_order`.
+  record_order: bool,
 }
 
-res_pool_new(record_order: bool) -> ResPool =
-    ResPool(
-        type_ids: [], on_err_closes: [], is_fd: [], spill_bytes: [],
-        rc: [], closed: [], phys_closed: [], borrows: [],
-        dep_start: [], dep_len: [], dep_edges: [],
-        init_count: 0, open_resources: 0, physical_close_count: 0,
-        noop_close_count: 0, on_error_count: 0, on_error_close_count: 0,
-        open_fds: 0, live_spill_files: 0, live_spill_bytes: 0,
-        close_order: [], record_order: record_order,
-    );
+/// Constructs an empty `ResPool` with optional close-order recording (`record_order`).
+res_pool_new(record_order: bool) -> ResPool = ResPool(
+  type_ids: [],
+  on_err_closes: [],
+  is_fd: [],
+  spill_bytes: [],
+  rc: [],
+  closed: [],
+  phys_closed: [],
+  borrows: [],
+  dep_start: [],
+  dep_len: [],
+  dep_edges: [],
+  init_count: 0,
+  open_resources: 0,
+  physical_close_count: 0,
+  noop_close_count: 0,
+  on_error_count: 0,
+  on_error_close_count: 0,
+  open_fds: 0,
+  live_spill_files: 0,
+  live_spill_bytes: 0,
+  close_order: [],
+  record_order:,
+);
 
 /// Returns `true` iff every acquired resource, FD, and spill file has been physically closed.
-res_is_conserved(p: ResPool) -> bool =
-    p.open_resources == 0
-        && p.physical_close_count == p.init_count
-        && p.open_fds == 0
-        && p.live_spill_files == 0
-        && p.live_spill_bytes == 0;
+res_is_conserved(p: ResPool) -> bool = p.open_resources == 0
+  && p.physical_close_count == p.init_count
+  && p.open_fds == 0
+  && p.live_spill_files == 0
+  && p.live_spill_bytes == 0;
 
-// Acquire a managed resource retaining parent dependency handles `deps` (`rc[dep] += 1`).
-res_acquire_with_deps(p: ResPool, spec: ResSpec, deps: [int]) -> (ResPool, int) | #invalidResource =
-    if spec.spill_bytes < 0 {
-        #invalidResource
-    } else {
-        local bad = loop {
-            initial i = 0; initial err = false;
-            while i < deps.len && !err;
-            local d = deps[i] else #outOfBounds -> -1;
-            err' = d < 0 || d >= p.rc.len || (p.rc[d] else #outOfBounds -> 0) <= 0;
-            i' = i + 1;
-        }.err;
-        if bad {
-            #invalidResource
-        } else {
-            local id = p.rc.len;
-            local dstart = p.dep_edges.len;
-            local st = loop {
-                initial i = 0; initial nrc = p.rc; initial nedges = p.dep_edges;
-                while i < deps.len;
-                local d = deps[i] else #outOfBounds -> 0;
-                nrc' = codec_set_i(nrc, d, (nrc[d] else #outOfBounds -> 0) + 1);
-                nedges' = nedges.push(d);
-                i' = i + 1;
-            };
-            local fd_inc = if spec.is_fd { 1 } else { 0 };
-            local sp_inc = if spec.spill_bytes > 0 { 1 } else { 0 };
-            local np = p with {
-                type_ids = p.type_ids.push(spec.type_id),
-                on_err_closes = p.on_err_closes.push(if spec.on_error_closes { 1 } else { 0 }),
-                is_fd = p.is_fd.push(fd_inc),
-                spill_bytes = p.spill_bytes.push(spec.spill_bytes),
-                rc = st.nrc.push(1),
-                closed = p.closed.push(0),
-                phys_closed = p.phys_closed.push(0),
-                borrows = p.borrows.push(0),
-                dep_start = p.dep_start.push(dstart),
-                dep_len = p.dep_len.push(deps.len),
-                dep_edges = st.nedges,
-                init_count = p.init_count + 1,
-                open_resources = p.open_resources + 1,
-                open_fds = p.open_fds + fd_inc,
-                live_spill_files = p.live_spill_files + sp_inc,
-                live_spill_bytes = p.live_spill_bytes + spec.spill_bytes,
-            };
-            (np, id)
-        }
-    };
+/// Acquires a managed resource retaining parent dependency handles `deps` (`rc[dep] += 1`).
+///
+/// Fails closed with `#invalidResource` if `spec.spill_bytes < 0` or any handle in `deps` is
+/// out of range or already released (`rc <= 0`).
+res_acquire_with_deps(p: ResPool, spec: ResSpec, deps: [int]) -> (ResPool, int)
+  | #invalidResource = if spec.spill_bytes < 0 { #invalidResource } else {
+  // Delegate fail-closed validation and CSR edge retention to `dag_drop.res_retain_deps`.
+  match res_retain_deps(p.rc, p.dep_edges, deps) {
+    #invalidResource -> #invalidResource,
+    ret -> {
+      id = p.rc.len;
+      dstart = p.dep_edges.len;
+      fd_inc = if spec.is_fd { 1 } else { 0 };
+      sp_inc = if spec.spill_bytes > 0 { 1 } else { 0 };
+      np = p with {
+        type_ids = p.type_ids.push(spec.type_id),
+        on_err_closes = p.on_err_closes.push(if spec.on_error_closes { 1 } else { 0 }),
+        is_fd = p.is_fd.push(fd_inc),
+        spill_bytes = p.spill_bytes.push(spec.spill_bytes),
+        rc = ret[0].push(1),
+        closed = p.closed.push(0),
+        phys_closed = p.phys_closed.push(0),
+        borrows = p.borrows.push(0),
+        dep_start = p.dep_start.push(dstart),
+        dep_len = p.dep_len.push(deps.len),
+        dep_edges = ret[1],
+        init_count = p.init_count + 1,
+        open_resources = p.open_resources + 1,
+        open_fds = p.open_fds + fd_inc,
+        live_spill_files = p.live_spill_files + sp_inc,
+        live_spill_bytes = p.live_spill_bytes + spec.spill_bytes,
+      };
+      (np, id)
+    },
+  }
+};
 
-res_acquire(p: ResPool, spec: ResSpec) -> (ResPool, int) =
-    res_acquire_with_deps(p, spec, codec_empty()) else #invalidResource -> (p, -1);
+/// Acquires a root resource with zero parent dependencies (returns `(p, -1)` if `spec` is invalid).
+res_acquire(p: ResPool, spec: ResSpec) -> (ResPool, int) = res_acquire_with_deps(p, spec, codec_empty())
+  else #invalidResource -> (p, -1);
 
-res_clone(p: ResPool, id: int) -> ResPool | #invalidResource =
-    if id < 0 || id >= p.rc.len || (p.rc[id] else #outOfBounds -> 0) <= 0 {
-        #invalidResource
-    } else {
-        p with { rc = codec_set_i(p.rc, id, (p.rc[id] else #outOfBounds -> 0) + 1) }
-    };
+/// Increments the reference count of live handle `id` (`#invalidResource` if out of range or dead).
+res_clone(p: ResPool, id: int) -> ResPool | #invalidResource = if id < 0
+  || id >= p.rc.len
+  || (p.rc[id] else #outOfBounds -> 0) <= 0 { #invalidResource } else {
+  p with { rc = codec_set_i(p.rc, id, (p.rc[id] else #outOfBounds -> 0) + 1) }
+};
 
-local res_finalize_physical(p: ResPool, id: int) -> ResPool =
-    if (p.borrows[id] else #outOfBounds -> 0) != 0 || (p.phys_closed[id] else #outOfBounds -> 1) != 0 {
-        p
-    } else {
-        local fd_dec = p.is_fd[id] else #outOfBounds -> 0;
-        local sb = p.spill_bytes[id] else #outOfBounds -> 0;
-        local sp_dec = if sb > 0 { 1 } else { 0 };
-        local ord = if p.record_order { p.close_order.push(id) } else { p.close_order };
-        p with {
-            phys_closed = codec_set_i(p.phys_closed, id, 1),
-            open_resources = if p.open_resources > 0 { p.open_resources - 1 } else { 0 },
-            physical_close_count = p.physical_close_count + 1,
-            open_fds = if p.open_fds >= fd_dec { p.open_fds - fd_dec } else { 0 },
-            live_spill_files = if p.live_spill_files >= sp_dec { p.live_spill_files - sp_dec } else { 0 },
-            live_spill_bytes = if p.live_spill_bytes >= sb { p.live_spill_bytes - sb } else { 0 },
-            close_order = ord,
-        }
-    };
+/// Executes physical teardown for handle `id` at most once once `borrows[id] == 0`.
+local res_finalize_physical(p: ResPool, id: int) -> ResPool = if (p.borrows[id] else #outOfBounds -> 0) != 0
+  || (p.phys_closed[id] else #outOfBounds -> 1) != 0 { p } else {
+  fd_dec = p.is_fd[id] else #outOfBounds -> 0;
+  sb = p.spill_bytes[id] else #outOfBounds -> 0;
+  sp_dec = if sb > 0 { 1 } else { 0 };
+  ord = if p.record_order { p.close_order.push(id) } else { p.close_order };
+  p with {
+    phys_closed = codec_set_i(p.phys_closed, id, 1),
+    open_resources = max(p.open_resources - 1, 0),
+    physical_close_count = p.physical_close_count + 1,
+    open_fds = max(p.open_fds - fd_dec, 0),
+    live_spill_files = max(p.live_spill_files - sp_dec, 0),
+    live_spill_bytes = max(p.live_spill_bytes - sb, 0),
+    close_order = ord,
+  }
+};
 
-// Idempotent `close_once` latch: physical close runs at most once.
-res_close_once(p: ResPool, id: int) -> (ResPool, bool) =
-    if id < 0 || id >= p.closed.len {
-        (p, false)
-    } else if (p.closed[id] else #outOfBounds -> 1) != 0 {
-        (p with { noop_close_count = p.noop_close_count + 1 }, false)
-    } else {
-        local p1 = p with { closed = codec_set_i(p.closed, id, 1) };
-        (res_finalize_physical(p1, id), true)
-    };
+/// Idempotent `close_once` latch: marks `id` closed and triggers physical close at most once.
+res_close_once(p: ResPool, id: int) -> (ResPool, bool) = if id < 0 || id >= p.closed.len {
+  (p, false)
+} else if (p.closed[id] else #outOfBounds -> 1) != 0 {
+  // Already closed: increment no-op counter and return `false`.
+  (p with { noop_close_count = p.noop_close_count + 1 }, false)
+} else {
+  p1 = p with { closed = codec_set_i(p.closed, id, 1) };
+  (res_finalize_physical(p1, id), true)
+};
 
-// Re-entrant borrow guard: rejects already-closed handles; defers physical close until borrow count hits 0.
-res_begin_borrow(p: ResPool, id: int) -> ResPool | #resourceClosed =
-    if id < 0 || id >= p.closed.len || (p.closed[id] else #outOfBounds -> 1) != 0 {
-        #resourceClosed
-    } else {
-        p with { borrows = codec_set_i(p.borrows, id, (p.borrows[id] else #outOfBounds -> 0) + 1) }
-    };
+/// Starts a re-entrant borrow on `id`, rejecting already-closed handles with `#resourceClosed`.
+res_begin_borrow(p: ResPool, id: int) -> ResPool | #resourceClosed = if id < 0
+  || id >= p.closed.len
+  || (p.closed[id] else #outOfBounds -> 1) != 0 { #resourceClosed } else {
+  p with { borrows = codec_set_i(p.borrows, id, (p.borrows[id] else #outOfBounds -> 0) + 1) }
+};
 
-res_end_borrow(p: ResPool, id: int) -> ResPool =
-    if id < 0 || id >= p.borrows.len {
-        p
-    } else {
-        local nb = (p.borrows[id] else #outOfBounds -> 0) - 1;
-        local cnb = if nb < 0 { 0 } else { nb };
-        local p1 = p with { borrows = codec_set_i(p.borrows, id, cnb) };
-        if cnb == 0 && (p1.closed[id] else #outOfBounds -> 0) != 0 {
-            res_finalize_physical(p1, id)
-        } else {
-            p1
-        }
-    };
+/// Ends a re-entrant borrow on `id`, finalizing physical teardown if `id` was already closed.
+res_end_borrow(p: ResPool, id: int) -> ResPool = if id < 0 || id >= p.borrows.len { p } else {
+  cnb = max((p.borrows[id] else #outOfBounds -> 0) - 1, 0);
+  p1 = p with { borrows = codec_set_i(p.borrows, id, cnb) };
+  if cnb == 0 && (p1.closed[id] else #outOfBounds -> 0) != 0 { res_finalize_physical(p1, id) } else { p1 }
+};
 
-// Non-closing by default (`on_error_closes == false`), preserving sibling/nested handles.
-res_notify_error(p: ResPool, id: int, err_code: int) -> (ResPool, bool) =
-    if id < 0 || id >= p.closed.len || (p.closed[id] else #outOfBounds -> 1) != 0 {
-        (p, false)
-    } else {
-        local p1 = p with { on_error_count = p.on_error_count + 1 };
-        if (p1.on_err_closes[id] else #outOfBounds -> 0) != 0 {
-            local cl = res_close_once(p1, id);
-            if cl[1] {
-                (cl[0] with { on_error_close_count = cl[0].on_error_close_count + 1 }, true)
-            } else {
-                (cl[0], false)
-            }
-        } else {
-            (p1, false)
-        }
-    };
+/// Delivers an I/O or protocol error notification to `id`; non-closing unless `on_error_closes == true`.
+res_notify_error(p: ResPool, id: int, _err_code: int) -> (ResPool, bool) = if id < 0
+  || id >= p.closed.len
+  || (p.closed[id] else #outOfBounds -> 1) != 0 { (p, false) } else {
+  p1 = p with { on_error_count = p.on_error_count + 1 };
+  if (p1.on_err_closes[id] else #outOfBounds -> 0) != 0 {
+    cl = res_close_once(p1, id);
+    if cl[1] { (cl[0] with { on_error_close_count = cl[0].on_error_close_count + 1 }, true) } else {
+      (cl[0], false)
+    }
+  } else { (p1, false) }
+};
 
 /// Constant-stack iterative Perceus dependency-DAG release (`O(V + E)`, reverse-dependency close).
-res_release(p: ResPool, id: int) -> ResPool =
-    if id < 0 || id >= p.rc.len {
-        p
-    } else if (p.rc[id] else #outOfBounds -> 0) <= 0 {
-        p
-    } else {
-        local tids = p.type_ids; local oec = p.on_err_closes; local isfd = p.is_fd; local spb = p.spill_bytes;
-        local rc0 = p.rc; local cl0 = p.closed; local pc0 = p.phys_closed; local brw = p.borrows;
-        local ds0 = p.dep_start; local dl0 = p.dep_len; local de0 = p.dep_edges;
-        local ic = p.init_count; local or0 = p.open_resources; local pcc0 = p.physical_close_count;
-        local ncc = p.noop_close_count; local oecnt = p.on_error_count; local oecl = p.on_error_close_count;
-        local ofd0 = p.open_fds; local lsf0 = p.live_spill_files; local lsb0 = p.live_spill_bytes;
-        local ord0 = p.close_order; local rec = p.record_order;
-        local cur_rc = rc0[id] else #outOfBounds -> 0;
-        if cur_rc > 1 {
-            ResPool(
-                type_ids: tids, on_err_closes: oec, is_fd: isfd, spill_bytes: spb,
-                rc: codec_set_i(rc0, id, cur_rc - 1), closed: cl0, phys_closed: pc0, borrows: brw,
-                dep_start: ds0, dep_len: dl0, dep_edges: de0, init_count: ic, open_resources: or0,
-                physical_close_count: pcc0, noop_close_count: ncc, on_error_count: oecnt,
-                on_error_close_count: oecl, open_fds: ofd0, live_spill_files: lsf0,
-                live_spill_bytes: lsb0, close_order: ord0, record_order: rec,
-            )
-        } else {
-            local fin = loop {
-                initial rc = codec_set_i(rc0, id, 0); initial cl = cl0; initial pc = pc0;
-                initial or_c = or0; initial pcc = pcc0; initial ofd = ofd0;
-                initial lsf = lsf0; initial lsb = lsb0; initial ord = ord0;
-                initial stk = [id]; initial sp = 1;
-                while sp > 0;
-                local nsp = sp - 1;
-                local nid = stk[nsp] else #outOfBounds -> -1;
-                local cl1 = if (cl[nid] else #outOfBounds -> 1) == 0 { codec_set_i(cl, nid, 1) } else { cl };
-                local do_fin = (brw[nid] else #outOfBounds -> 0) == 0 && (pc[nid] else #outOfBounds -> 1) == 0;
-                local fd_dec = if do_fin { isfd[nid] else #outOfBounds -> 0 } else { 0 };
-                local sb = if do_fin { spb[nid] else #outOfBounds -> 0 } else { 0 };
-                local sp_dec = if do_fin && sb > 0 { 1 } else { 0 };
-                local pc1 = if do_fin { codec_set_i(pc, nid, 1) } else { pc };
-                local ord1 = if do_fin && rec { ord.push(nid) } else { ord };
-                local ds = ds0[nid] else #outOfBounds -> 0;
-                local dl = dl0[nid] else #outOfBounds -> 0;
-                local push_st = loop {
-                    initial k = dl - 1; initial rca = rc; initial sa = stk; initial spa = nsp;
-                    while k >= 0;
-                    local dep = de0[ds + k] else #outOfBounds -> -1;
-                    local drc = rca[dep] else #outOfBounds -> 0;
-                    if drc > 1 {
-                        rca' = codec_set_i(rca, dep, drc - 1); sa' = sa; spa' = spa; k' = k - 1;
-                    } else if drc == 1 {
-                        rca' = codec_set_i(rca, dep, 0);
-                        sa' = if spa < sa.len { codec_set_i(sa, spa, dep) } else { sa.push(dep) };
-                        spa' = spa + 1; k' = k - 1;
-                    } else {
-                        rca' = rca; sa' = sa; spa' = spa; k' = k - 1;
-                    }
-                };
-                rc' = push_st.rca; cl' = cl1; pc' = pc1;
-                or_c' = if do_fin && or_c > 0 { or_c - 1 } else { or_c };
-                pcc' = if do_fin { pcc + 1 } else { pcc };
-                ofd' = if ofd >= fd_dec { ofd - fd_dec } else { 0 };
-                lsf' = if lsf >= sp_dec { lsf - sp_dec } else { 0 };
-                lsb' = if lsb >= sb { lsb - sb } else { 0 };
-                ord' = ord1; stk' = push_st.sa; sp' = push_st.spa;
-            };
-            ResPool(
-                type_ids: tids, on_err_closes: oec, is_fd: isfd, spill_bytes: spb,
-                rc: fin.rc, closed: fin.cl, phys_closed: fin.pc, borrows: brw,
-                dep_start: ds0, dep_len: dl0, dep_edges: de0, init_count: ic,
-                open_resources: fin.or_c, physical_close_count: fin.pcc, noop_close_count: ncc,
-                on_error_count: oecnt, on_error_close_count: oecl, open_fds: fin.ofd,
-                live_spill_files: fin.lsf, live_spill_bytes: fin.lsb,
-                close_order: fin.ord, record_order: rec,
-            )
-        }
-    };
+res_release(p: ResPool, id: int) -> ResPool = if id < 0
+  || id >= p.rc.len
+  || (p.rc[id] else #outOfBounds -> 0) <= 0 { p } else {
+  // Unpack SoA arrays so Perceus keeps `RC == 1` across in-place decrements and DAG drops.
+  cur_rc = p.rc[id] else #outOfBounds -> 0;
+  if cur_rc > 1 { p with { rc = codec_set_i(p.rc, id, cur_rc - 1) } } else {
+    tids = p.type_ids;
+    oec = p.on_err_closes;
+    isfd = p.is_fd;
+    spb = p.spill_bytes;
+    rc0 = p.rc;
+    cl0 = p.closed;
+    pc0 = p.phys_closed;
+    brw = p.borrows;
+    ds0 = p.dep_start;
+    dl0 = p.dep_len;
+    de0 = p.dep_edges;
+    ic = p.init_count;
+    or0 = p.open_resources;
+    pcc0 = p.physical_close_count;
+    ncc = p.noop_close_count;
+    oecnt = p.on_error_count;
+    oecl = p.on_error_close_count;
+    ofd0 = p.open_fds;
+    lsf0 = p.live_spill_files;
+    lsb0 = p.live_spill_bytes;
+    ord0 = p.close_order;
+    rec = p.record_order;
+    fin = res_dag_drop_run(
+      id,
+      rc0,
+      cl0,
+      pc0,
+      brw,
+      isfd,
+      spb,
+      ds0,
+      dl0,
+      de0,
+      or0,
+      pcc0,
+      ofd0,
+      lsf0,
+      lsb0,
+      ord0,
+      rec,
+    );
+    ResPool(
+      type_ids: tids,
+      on_err_closes: oec,
+      is_fd: isfd,
+      spill_bytes: spb,
+      rc: fin[0],
+      closed: fin[1],
+      phys_closed: fin[2],
+      borrows: brw,
+      dep_start: ds0,
+      dep_len: dl0,
+      dep_edges: de0,
+      init_count: ic,
+      open_resources: fin[3],
+      physical_close_count: fin[4],
+      noop_close_count: ncc,
+      on_error_count: oecnt,
+      on_error_close_count: oecl,
+      open_fds: fin[5],
+      live_spill_files: fin[6],
+      live_spill_bytes: fin[7],
+      close_order: fin[8],
+      record_order: rec,
+    )
+  }
+};
 
-// Strictly O(1), zero-allocation resource & idempotency hot-path queries.
-res_is_closed_o1(p: ResPool, id: int) -> int =
-    if id < 0 || id >= p.closed.len { -1 } else { p.closed[id] else #outOfBounds -> -1 };
+/// Strictly `O(1)`, zero-allocation query returning `closed[id]` (`0`/`1`, or `-1` if OOB).
+res_is_closed_o1(p: ResPool, id: int) -> int = if id < 0 || id >= p.closed.len { -1 } else {
+  p.closed[id] else #outOfBounds -> -1
+};
 
-res_idemp_close_noop_o1(p: ResPool, id: int) -> int =
-    if id < 0 || id >= p.closed.len { -1 } else if (p.closed[id] else #outOfBounds -> 0) != 0 { 1 } else { 0 };
+/// Strictly `O(1)`, zero-allocation query returning `1` iff closing `id` is already a no-op (`-1` OOB).
+res_idemp_close_noop_o1(p: ResPool, id: int) -> int = if id < 0 || id >= p.closed.len {
+  -1
+} else if (p.closed[id] else #outOfBounds -> 0) != 0 { 1 } else { 0 };
 
-// --- `WriteIdempotencyPolicy` + `RetryPolicy` + `HedgePolicy` (exact mirror of `port_policy_retry.rs`) ---
+// --- 3. `WriteIdempotencyPolicy` + `RetryPolicy` + `HedgePolicy` Facade ---
 
 /// Write-idempotency policy governing whether automatic `retry` or `hedge` is permitted.
 struct WriteIdempPolicy {
-    writes_external: bool,
-    idempotent_write: bool,
-    has_idempotency_key: bool,
+  /// `true` when the operation mutates external state outside the process.
+  writes_external: bool,
+  /// `true` when repeated execution produces the same external state.
+  idempotent_write: bool,
+  /// `true` when requests carry an explicit caller-supplied idempotency key.
+  has_idempotency_key: bool,
 }
 
-res_policy_pure() -> WriteIdempPolicy =
-    WriteIdempPolicy(writes_external: false, idempotent_write: true, has_idempotency_key: false);
+/// Pure read/compute policy (never writes externally; always retry/hedge-safe).
+res_policy_pure() -> WriteIdempPolicy = WriteIdempPolicy(
+  writes_external: false,
+  idempotent_write: true,
+  has_idempotency_key: false,
+);
 
-res_policy_idempotent() -> WriteIdempPolicy =
-    WriteIdempPolicy(writes_external: true, idempotent_write: true, has_idempotency_key: false);
+/// Idempotent external-write policy (safe to retry and hedge).
+res_policy_idempotent() -> WriteIdempPolicy = WriteIdempPolicy(
+  writes_external: true,
+  idempotent_write: true,
+  has_idempotency_key: false,
+);
 
-res_policy_non_idempotent() -> WriteIdempPolicy =
-    WriteIdempPolicy(writes_external: true, idempotent_write: false, has_idempotency_key: false);
+/// Non-idempotent external-write policy (forbids retry/hedge unless upgraded with a key).
+res_policy_non_idempotent() -> WriteIdempPolicy = WriteIdempPolicy(
+  writes_external: true,
+  idempotent_write: false,
+  has_idempotency_key: false,
+);
 
-res_policy_with_key(pol: WriteIdempPolicy) -> WriteIdempPolicy =
-    pol with { has_idempotency_key = true };
+/// Attaches an explicit idempotency key to `pol`, enabling safe retry/hedge execution.
+res_policy_with_key(pol: WriteIdempPolicy) -> WriteIdempPolicy = pol with { has_idempotency_key = true };
 
-res_policy_allows_retry_o1(pol: WriteIdempPolicy) -> int =
-    if !pol.writes_external || pol.idempotent_write || pol.has_idempotency_key { 1 } else { 0 };
+/// Strictly `O(1)` check returning `1` iff `pol` permits automatic retry/hedge, else `0`.
+res_policy_allows_retry_o1(pol: WriteIdempPolicy) -> int = if !pol.writes_external
+  || pol.idempotent_write
+  || pol.has_idempotency_key { 1 } else { 0 };
 
-res_backoff_delay_ns(kind: int, base_ns: int, step_ns: int, max_ns: int, retry_idx: int) -> int =
-    if kind == BACKOFF_CONST() {
-        base_ns
-    } else if kind == BACKOFF_LINEAR() {
-        local raw = base_ns + step_ns * retry_idx;
-        if raw > max_ns { max_ns } else { raw }
-    } else {
-        local sh0 = if retry_idx < 0 { 0 } else if retry_idx > 30 { 30 } else { retry_idx };
-        local raw = base_ns * shl(1, sh0);
-        if raw > max_ns { max_ns } else { raw }
-    };
+/// Computes backoff sleep duration (ns) for `retry_idx` under `BACKOFF_{CONST,LINEAR,EXP}`.
+res_backoff_delay_ns(
+  kind: int,
+  base_ns: int,
+  step_ns: int,
+  max_ns: int,
+  retry_idx: int,
+) -> int = res_backoff_delay_ns_core(kind, base_ns, step_ns, max_ns, retry_idx);
 
+/// Outcome record returned by a successful `res_retry_checked` run.
 struct RetryOut {
-    value: int,
-    attempts: int,
-    total_backoff_ns: int,
-    elapsed_ns: int,
+  /// Caller-supplied success payload value (`ok_val`).
+  value: int,
+  /// Total attempts executed (1-based).
+  attempts: int,
+  /// Cumulative nanoseconds spent sleeping in backoff intervals.
+  total_backoff_ns: int,
+  /// Total elapsed nanoseconds from `start_ns` to completion.
+  elapsed_ns: int,
 }
 
 /// Deterministic `RetryPolicy` check: rejects non-idempotent external writes before attempt 0
 /// and enforces `deadline_ns` around every attempt/backoff (`status`: `0=Ok, 1=Retryable, 2=Fatal`).
 res_retry_checked(
-    pol: WriteIdempPolicy,
-    max_retries: int,
-    backoff_kind: int,
-    base_ns: int,
-    step_ns: int,
-    max_ns: int,
-    start_ns: int,
-    deadline_ns: int,
-    attempt_durs: [int],
-    attempt_status: [int],
-    ok_val: int,
-) -> RetryOut | #nonIdempotentRetry | #timeout | #retryExhausted | #nonRetryableErr =
-    if res_policy_allows_retry_o1(pol) == 0 {
-        #nonIdempotentRetry
-    } else {
-        local st = loop {
-            initial att = 0; initial now = start_ns; initial bo = 0; initial done = false; initial err = 0;
-            while !done && err == 0;
-            if deadline_ns >= 0 && now >= deadline_ns {
-                err' = 1; att' = att; now' = now; bo' = bo; done' = false;
-            } else {
-                local dur = attempt_durs[att] else #outOfBounds -> 0;
-                local code = attempt_status[att] else #outOfBounds -> 2;
-                local after_op = now + dur;
-                if code == 0 {
-                    if deadline_ns >= 0 && after_op >= deadline_ns {
-                        err' = 1; att' = att; now' = after_op; bo' = bo; done' = false;
-                    } else {
-                        done' = true; err' = 0; att' = att + 1; now' = after_op; bo' = bo;
-                    }
-                } else if code != 1 {
-                    err' = 3; att' = att; now' = after_op; bo' = bo; done' = false;
-                } else if att >= max_retries {
-                    err' = 2; att' = att; now' = after_op; bo' = bo; done' = false;
-                } else {
-                    local dly = res_backoff_delay_ns(backoff_kind, base_ns, step_ns, max_ns, att);
-                    local nxt = after_op + dly;
-                    if deadline_ns >= 0 && nxt >= deadline_ns {
-                        err' = 1; att' = att; now' = nxt; bo' = bo; done' = false;
-                    } else {
-                        att' = att + 1; now' = nxt; bo' = bo + dly; done' = false; err' = 0;
-                    }
-                }
-            }
-        };
-        if st.err == 1 { #timeout } else if st.err == 2 { #retryExhausted }
-        else if st.err == 3 { #nonRetryableErr }
-        else { RetryOut(value: ok_val, attempts: st.att, total_backoff_ns: st.bo, elapsed_ns: st.now - start_ns) }
-    };
+  pol: WriteIdempPolicy,
+  max_retries: int,
+  backoff_kind: int,
+  base_ns: int,
+  step_ns: int,
+  max_ns: int,
+  start_ns: int,
+  deadline_ns: int,
+  attempt_durs: [int],
+  attempt_status: [int],
+  ok_val: int,
+) -> RetryOut
+  | #nonIdempotentRetry
+  | #timeout
+  | #retryExhausted
+  | #nonRetryableErr = if res_policy_allows_retry_o1(pol) == 0 { #nonIdempotentRetry } else {
+  match res_retry_run(
+    max_retries,
+    backoff_kind,
+    base_ns,
+    step_ns,
+    max_ns,
+    start_ns,
+    deadline_ns,
+    attempt_durs,
+    attempt_status,
+  ) {
+    #timeout -> #timeout,
+    #retryExhausted -> #retryExhausted,
+    #nonRetryableErr -> #nonRetryableErr,
+    r -> RetryOut(value: ok_val, attempts: r[0], total_backoff_ns: r[1], elapsed_ns: r[2]),
+  }
+};
 
+/// Outcome record returned by a successful `res_hedge_checked` race.
 struct HedgeOut {
-    value: int,
-    winner: int,
-    secondary_launched: bool,
-    cancelled_loser: bool,
-    elapsed_ns: int,
+  /// Winning leg's return value.
+  value: int,
+  /// Winner discriminator (`HEDGE_WIN_PRIMARY` or `HEDGE_WIN_SECONDARY`).
+  winner: int,
+  /// `true` iff the secondary hedge leg was launched.
+  secondary_launched: bool,
+  /// `true` iff the slower in-flight leg was cancelled after the winner completed.
+  cancelled_loser: bool,
+  /// Total elapsed nanoseconds from `start_ns` to winning completion.
+  elapsed_ns: int,
 }
-
-local res_hedge_check_dl(start_ns: int, elapsed_ns: int, deadline_ns: int) -> int | #timeout =
-    if deadline_ns >= 0 && start_ns + elapsed_ns >= deadline_ns { #timeout } else { elapsed_ns };
-
-local res_hedge_resolve_two(
-    start_ns: int, deadline_ns: int,
-    p_dur: int, p_ok: bool, p_val: int,
-    s_ok: bool, s_val: int, sec_fin: int,
-) -> HedgeOut | #timeout | #hedgeFailed =
-    if p_ok && s_ok {
-        local p_wins = p_dur <= sec_fin;
-        local el0 = if p_wins { p_dur } else { sec_fin };
-        match res_hedge_check_dl(start_ns, el0, deadline_ns) {
-            #timeout -> #timeout,
-            el -> HedgeOut(
-                value: if p_wins { p_val } else { s_val },
-                winner: if p_wins { HEDGE_WIN_PRIMARY() } else { HEDGE_WIN_SECONDARY() },
-                secondary_launched: true, cancelled_loser: true, elapsed_ns: el,
-            ),
-        }
-    } else if p_ok {
-        match res_hedge_check_dl(start_ns, p_dur, deadline_ns) {
-            #timeout -> #timeout,
-            el -> HedgeOut(
-                value: p_val, winner: HEDGE_WIN_PRIMARY(),
-                secondary_launched: true, cancelled_loser: sec_fin > p_dur, elapsed_ns: el,
-            ),
-        }
-    } else if s_ok {
-        match res_hedge_check_dl(start_ns, sec_fin, deadline_ns) {
-            #timeout -> #timeout,
-            el -> HedgeOut(
-                value: s_val, winner: HEDGE_WIN_SECONDARY(),
-                secondary_launched: true, cancelled_loser: p_dur > sec_fin, elapsed_ns: el,
-            ),
-        }
-    } else {
-        local el0 = if p_dur >= sec_fin { p_dur } else { sec_fin };
-        match res_hedge_check_dl(start_ns, el0, deadline_ns) {
-            #timeout -> #timeout,
-            _ -> #hedgeFailed,
-        }
-    };
 
 /// Deterministic hedged-request race enforcing idempotency and `deadline_ns` on all 4 branches.
 res_hedge_checked(
-    pol: WriteIdempPolicy,
-    hedge_after_ns: int,
-    start_ns: int,
-    deadline_ns: int,
-    p_dur_ns: int,
-    p_ok: bool,
-    p_retryable: bool,
-    p_val: int,
-    s_dur_ns: int,
-    s_ok: bool,
-    s_val: int,
-) -> HedgeOut | #invalidLimit | #nonIdempotentRetry | #timeout | #hedgeFailed =
-    if hedge_after_ns <= 0 {
-        #invalidLimit
-    } else if res_policy_allows_retry_o1(pol) == 0 {
-        #nonIdempotentRetry
-    } else if deadline_ns >= 0 && start_ns >= deadline_ns {
-        #timeout
-    } else if p_dur_ns <= hedge_after_ns && p_ok {
-        match res_hedge_check_dl(start_ns, p_dur_ns, deadline_ns) {
-            #timeout -> #timeout,
-            el -> HedgeOut(
-                value: p_val, winner: HEDGE_WIN_PRIMARY(),
-                secondary_launched: false, cancelled_loser: false, elapsed_ns: el,
-            ),
-        }
-    } else if p_dur_ns <= hedge_after_ns && !p_ok && !p_retryable {
-        match res_hedge_check_dl(start_ns, p_dur_ns, deadline_ns) {
-            #timeout -> #timeout,
-            _ -> #hedgeFailed,
-        }
-    } else {
-        local sec_off = if p_dur_ns <= hedge_after_ns { p_dur_ns } else { hedge_after_ns };
-        match res_hedge_check_dl(start_ns, sec_off, deadline_ns) {
-            #timeout -> #timeout,
-            _ -> res_hedge_resolve_two(start_ns, deadline_ns, p_dur_ns, p_ok, p_val, s_ok, s_val, sec_off + s_dur_ns),
-        }
-    };
+  pol: WriteIdempPolicy,
+  hedge_after_ns: int,
+  start_ns: int,
+  deadline_ns: int,
+  p_dur_ns: int,
+  p_ok: bool,
+  p_retryable: bool,
+  p_val: int,
+  s_dur_ns: int,
+  s_ok: bool,
+  s_val: int,
+) -> HedgeOut | #invalidLimit | #nonIdempotentRetry | #timeout | #hedgeFailed = if hedge_after_ns <= 0 {
+  #invalidLimit
+} else if res_policy_allows_retry_o1(pol) == 0 { #nonIdempotentRetry } else {
+  match res_hedge_run(
+    hedge_after_ns,
+    start_ns,
+    deadline_ns,
+    p_dur_ns,
+    p_ok,
+    p_retryable,
+    p_val,
+    s_dur_ns,
+    s_ok,
+    s_val,
+  ) {
+    #timeout -> #timeout,
+    #hedgeFailed -> #hedgeFailed,
+    h -> HedgeOut(
+      value: h[0],
+      winner: h[1],
+      secondary_launched: h[2],
+      cancelled_loser: h[3],
+      elapsed_ns: h[4],
+    ),
+  }
+};

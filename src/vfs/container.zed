@@ -1,310 +1,304 @@
 // Container-agnostic VFS mount, `O(1)` format sniffer, cost-driven entry materialization,
-// and spill-budget enforcement (`libzed::vfs::container`, `PortCaps = []`). Pure, zero I/O.
+// and spill-budget enforcement (`libzed::vfs::container`, `PortCaps = []`).
+//
+// Exports:
+//   - `VfsState`: mutable session state threading `VfsAllowance`, `VfsCachePolicy`,
+//     `VfsTracker` telemetry, two-tier `VfsSliceCache`, and monotonic spill handle IDs.
+//   - `vfs_sniff_slice`: strictly `O(1)` zero-allocation container format sniffer.
+//   - `vfs_open_slice`: sniffs and mounts ZIP, TAR, RAR5, or compressed `.tar.{gz,bz2,xz}`
+//     into a unified `VfsMount`, caching decompressed `.tar` images across nested lookups.
+//   - `vfs_open_entry`: resolves a normalized entry path to an `O(1)` zero-copy `VfsSlice`
+//     when stored, or executes cost-driven StreamDirect / MemoryCache / TempFileSpill
+//     decompression with anti-bomb ratio checks and CRC-32 validation.
+//
+// Pure, zero ambient capabilities (`PortCaps = []`).
 
 import src.codec.compress.{COMP_BZIP2, COMP_GZIP, COMP_XZ, comp_decode_limited};
-import src.codec.crc.{
-    codec_empty,
-    codec_get_u8,
-    codec_slice_bytes,
-    codec_u32_le,
-    crc32_ieee,
-    crc32_ieee_slice,
+
+import src.codec.crc.{codec_empty, codec_slice_bytes};
+
+import src.vfs.cache.{VfsSliceCache, vfs_cache_get, vfs_cache_insert};
+
+import src.vfs.container.materialize.{
+  vfs_decompress_entry_raw,
+  vfs_materialize_bytes,
+  vfs_open_stored_entry,
+  vfs_sniff_format_id,
 };
-import src.codec.deflate.{def_inflate};
-import src.codec.rar_lzss.{rar5_unpack_huff_lzss};
-import src.vfs.cache.{
-    VfsSliceCache,
-    vfs_cache_evict_spill_for,
-    vfs_cache_get,
-    vfs_cache_insert,
-};
+
 import src.vfs.policy.{
-    VFS_HINT_NESTED,
-    VFS_PLAN_MEM_CACHE,
-    VFS_PLAN_TEMP_SPILL,
-    VFS_PLAN_ZERO_COPY,
-    VfsAllowance,
-    VfsCachePolicy,
-    VfsTracker,
-    vfs_allowance_check_ratio,
-    vfs_allowance_reserve,
-    vfs_decide_materialization,
-    vfs_tracker_open_spill,
+  VFS_HINT_NESTED,
+  VFS_PLAN_MEM_CACHE,
+  VFS_PLAN_TEMP_SPILL,
+  VFS_PLAN_ZERO_COPY,
+  VfsAllowance,
+  VfsCachePolicy,
+  VfsTracker,
+  vfs_allowance_check_ratio,
+  vfs_allowance_reserve,
+  vfs_decide_materialization,
 };
-import src.vfs.rar_view.{vfs_mount_rar5, vfs_rar5_has_magic};
-import src.vfs.slice.{
-    SLICE_BACKING_SPILL,
-    VfsSlice,
-    vfs_normalize_entry_path,
-    vfs_slice_from_backing,
-    vfs_slice_from_bytes,
-    vfs_slice_identity,
-    vfs_slice_subslice,
-};
-import src.vfs.tar_view.{vfs_mount_tar, vfs_tar_header_valid};
-import src.vfs.zip_view.{
-    VFS_FMT_BZIP2,
-    VFS_FMT_GZIP,
-    VFS_FMT_RAR5,
-    VFS_FMT_TAR,
-    VFS_FMT_UNKNOWN,
-    VFS_FMT_XZ,
-    VFS_FMT_ZIP,
-    VfsEntryRec,
-    VfsMount,
-    vfs_empty_entry_rec,
-    vfs_mount_lookup,
-    vfs_mount_zip,
-};
+
+import src.vfs.rar_view.{vfs_mount_rar5};
+
+import src.vfs.slice.{VfsSlice, vfs_normalize_entry_path, vfs_slice_from_bytes, vfs_slice_identity};
+
+import src.vfs.tar_view.{vfs_mount_tar};
+
+import src.vfs.zip_view.{VfsEntryRec, VfsMount, vfs_empty_entry_rec, vfs_mount_lookup, vfs_mount_zip};
 
 /// Mutable VFS session state threading inflation allowance, cache policy, telemetry, and LRU cache.
+/// Every container open and entry materialization threads `VfsState` purely without global state.
 struct VfsState {
-    allowance: VfsAllowance,
-    policy: VfsCachePolicy,
-    tracker: VfsTracker,
-    cache: VfsSliceCache,
-    next_spill_id: int,
+  /// Cumulative anti-bomb budget (nesting depth, inflated bytes, ratio caps, FD limits).
+  allowance: VfsAllowance,
+  /// Cost thresholds and temp-dir capability governing `vfs_decide_materialization`.
+  policy: VfsCachePolicy,
+  /// Live and cumulative FD, spill-file, zero-copy, and cache hit/miss/eviction counters.
+  tracker: VfsTracker,
+  /// Two-tier `O(log K)` binary min-heap LRU cache separating memory and spill slices.
+  cache: VfsSliceCache,
+  /// Monotonic identifier assigned to each newly created spill-backed `VfsSlice`.
+  next_spill_id: int,
 }
 
-local vfs_eff_max_spill(st: VfsState) -> int =
-    if st.policy.max_spill_bytes < st.cache.spill.cap_bytes {
-        st.policy.max_spill_bytes
-    } else {
-        st.cache.spill.cap_bytes
-    };
+/// Computes the tighter of the policy spill cap and the spill LRU tier's physical capacity
+/// so spill accounting never admits an entry that the cache tier would immediately reject.
+local vfs_eff_max_spill(st: VfsState) -> int = min(st.policy.max_spill_bytes, st.cache.spill.cap_bytes);
 
 /// Strictly `O(1)`, zero-alloc magic sniffer over `s` (TAR requires `len >= 512` + valid checksum).
-vfs_sniff_slice(s: VfsSlice) -> int =
-    if s.len >= 4 && (codec_u32_le(s.data, s.offset) == 67324752 || codec_u32_le(s.data, s.offset) == 101010256) {
-        VFS_FMT_ZIP()
-    } else if vfs_rar5_has_magic(s) {
-        VFS_FMT_RAR5()
-    } else if s.len >= 2 && codec_get_u8(s.data, s.offset) == 31 && codec_get_u8(s.data, s.offset + 1) == 139 {
-        VFS_FMT_GZIP()
-    } else if s.len >= 3 && codec_get_u8(s.data, s.offset) == 66
-        && codec_get_u8(s.data, s.offset + 1) == 90 && codec_get_u8(s.data, s.offset + 2) == 104
-    {
-        VFS_FMT_BZIP2()
-    } else if s.len >= 6 && codec_u32_le(s.data, s.offset) == 1484404733
-        && codec_get_u8(s.data, s.offset + 4) == 90 && codec_get_u8(s.data, s.offset + 5) == 0
-    {
-        VFS_FMT_XZ()
-    } else if vfs_tar_header_valid(s) {
-        VFS_FMT_TAR()
-    } else {
-        VFS_FMT_UNKNOWN()
-    };
+vfs_sniff_slice(s: VfsSlice) -> int = vfs_sniff_format_id(s);
 
-local vfs_open_compressed_tar(
-    comp_kind: int, s: VfsSlice, st: VfsState,
-) -> (VfsMount, VfsState)
-    | #badTar | #badGzip | #badBzip2 | #badXz | #badDeflate | #corruptChecksum
-    | #unsafeArchivePath | #limitExceeded | #unsupportedCompression | #missingTempDirCap = {
-    local pid = vfs_slice_identity(s);
-    local key = [116, 97, 114];
-    local hit = vfs_cache_get(st.cache, st.tracker, pid, key);
-    if hit[3] {
-        local st1 = st with { cache = hit[0], tracker = hit[1] };
-        match vfs_mount_tar(hit[2], st1.allowance.cfg.max_entries_per_container) {
-            #badTar -> #badTar, #corruptChecksum -> #corruptChecksum,
-            #unsafeArchivePath -> #unsafeArchivePath, #limitExceeded -> #limitExceeded,
-            m -> (m, st1),
-        }
-    } else {
-        local rem = st.allowance.cfg.max_total_inflated_bytes - st.allowance.total_inflated_bytes;
-        local raw_comp = codec_slice_bytes(s.data, s.offset, s.len);
-        match comp_decode_limited(comp_kind, raw_comp, rem, st.allowance.cfg.max_compression_ratio) {
-            #unsupportedCompression -> #unsupportedCompression,
-            #badGzip -> #badGzip, #badBzip2 -> #badBzip2, #badXz -> #badXz, #badDeflate -> #badDeflate,
-            #corruptChecksum -> #corruptChecksum, #limitExceeded -> #limitExceeded,
-            raw_tar -> match vfs_allowance_reserve(st.allowance, raw_tar.len, 0, s.len) {
-                #limitExceeded -> #limitExceeded,
-                na -> match vfs_decide_materialization(st.policy, false, raw_tar.len, VFS_HINT_NESTED(), 2) {
-                    #missingTempDirCap -> #missingTempDirCap,
-                    #limitExceeded -> #limitExceeded,
-                    plan -> {
-                        local t1 = hit[1] with { decompression_count = hit[1].decompression_count + 1 };
-                        local eff_sp = vfs_eff_max_spill(st);
-                        local mat = if plan == VFS_PLAN_TEMP_SPILL() {
-                            local ev = vfs_cache_evict_spill_for(hit[0], t1, raw_tar.len, eff_sp, na.cfg.max_open_fds);
-                            match vfs_tracker_open_spill(ev[1], raw_tar.len, na.cfg.max_open_fds, eff_sp) {
-                                #limitExceeded -> #limitExceeded,
-                                ts -> (vfs_slice_from_backing(raw_tar, SLICE_BACKING_SPILL(), st.next_spill_id), ev[0], ts, st.next_spill_id + 1),
-                            }
-                        } else {
-                            (vfs_slice_from_bytes(raw_tar), hit[0], t1 with { bytes_copied_to_mem = t1.bytes_copied_to_mem + raw_tar.len }, st.next_spill_id)
-                        };
-                        match mat {
-                            #limitExceeded -> #limitExceeded,
-                            mv -> {
-                                local ins = vfs_cache_insert(mv[1], mv[2], pid, key, mv[0]);
-                                local st2 = st with { allowance = na, cache = ins[0], tracker = ins[1], next_spill_id = mv[3] };
-                                match vfs_mount_tar(mv[0], na.cfg.max_entries_per_container) {
-                                    #badTar -> #badTar, #corruptChecksum -> #corruptChecksum,
-                                    #unsafeArchivePath -> #unsafeArchivePath, #limitExceeded -> #limitExceeded,
-                                    m -> (m, st2),
-                                }
-                            },
-                        }
-                    },
-                },
-            },
-        }
+/// Opens a compressed `.tar.gz`, `.tar.bz2`, or `.tar.xz` container slice `s`, checking the
+/// two-tier LRU cache keyed by `(slice_identity(s), "tar")` before inflating under the shared
+/// `VfsAllowance` byte and compression-ratio limits.
+local vfs_open_compressed_tar(comp_kind: int, s: VfsSlice, st: VfsState) -> (VfsMount, VfsState)
+  | #badTar
+  | #badGzip
+  | #badBzip2
+  | #badXz
+  | #badDeflate
+  | #corruptChecksum
+  | #unsafeArchivePath
+  | #limitExceeded
+  | #unsupportedCompression
+  | #missingTempDirCap {
+  pid = vfs_slice_identity(s);
+  // Cache key `"tar"` (`[116, 97, 114]`) scopes the inflated tar image under its compressed parent.
+  key = [116, 97, 114];
+  hit = vfs_cache_get(st.cache, st.tracker, pid, key);
+  if hit[3] {
+    // Cache hit: mount the already-inflated TAR slice without re-running decompression.
+    st1 = st with { cache = hit[0], tracker = hit[1] };
+    match vfs_mount_tar(hit[2], st1.allowance.cfg.max_entries_per_container) {
+      #badTar -> #badTar,
+      #corruptChecksum -> #corruptChecksum,
+      #unsafeArchivePath -> #unsafeArchivePath,
+      #limitExceeded -> #limitExceeded,
+      m -> (m, st1),
     }
-};
+  } else {
+    // Cache miss: bound single-stream decompression by remaining global inflation allowance.
+    rem = st.allowance.cfg.max_total_inflated_bytes - st.allowance.total_inflated_bytes;
+    raw_comp = codec_slice_bytes(s.data, s.offset, s.len);
+    match comp_decode_limited(comp_kind, raw_comp, rem, st.allowance.cfg.max_compression_ratio) {
+      #unsupportedCompression -> #unsupportedCompression,
+      #badGzip -> #badGzip,
+      #badBzip2 -> #badBzip2,
+      #badXz -> #badXz,
+      #badDeflate -> #badDeflate,
+      #corruptChecksum -> #corruptChecksum,
+      #limitExceeded -> #limitExceeded,
+      // Reserve decoded bytes in the cumulative anti-bomb allowance, then choose MemCache vs Spill.
+      raw_tar -> match vfs_allowance_reserve(st.allowance, raw_tar.len, 0, s.len) {
+        #limitExceeded -> #limitExceeded,
+        na -> match vfs_decide_materialization(st.policy, false, raw_tar.len, VFS_HINT_NESTED(), 2) {
+          #missingTempDirCap -> #missingTempDirCap,
+          #limitExceeded -> #limitExceeded,
+          plan -> match vfs_materialize_bytes(
+            raw_tar,
+            plan,
+            hit[0],
+            hit[1],
+            st.next_spill_id,
+            vfs_eff_max_spill(st),
+            na.cfg.max_open_fds,
+          ) {
+            #limitExceeded -> #limitExceeded,
+            mv -> {
+              // Insert the materialized TAR image into the LRU cache, then mount its index.
+              ins = vfs_cache_insert(mv[1], mv[2], pid, key, mv[0]);
+              st2 = st with { allowance = na, cache = ins[0], tracker = ins[1], next_spill_id = mv[3] };
+              match vfs_mount_tar(mv[0], na.cfg.max_entries_per_container) {
+                #badTar -> #badTar,
+                #corruptChecksum -> #corruptChecksum,
+                #unsafeArchivePath -> #unsafeArchivePath,
+                #limitExceeded -> #limitExceeded,
+                m -> (m, st2),
+              }
+            },
+          },
+        },
+      },
+    }
+  }
+}
 
 /// Sniffs container magic and mounts ZIP, TAR, RAR5, or compressed `.tar.{gz,bz2,xz}` (`#notAContainer`).
-vfs_open_slice(
-    s: VfsSlice, st: VfsState,
-) -> (VfsMount, VfsState)
-    | #notAContainer | #badZip | #badTar | #badRar | #badGzip | #badBzip2 | #badXz | #badDeflate
-    | #encryptedArchive | #unsupportedMethod | #unsupportedRarMethod | #unsupportedCompression
-    | #unsafeArchivePath | #corruptChecksum | #limitExceeded | #missingTempDirCap = {
-    local fmt = vfs_sniff_slice(s);
-    local max_e = st.allowance.cfg.max_entries_per_container;
-    if fmt == VFS_FMT_ZIP() {
-        match vfs_mount_zip(s, max_e) {
-            #badZip -> #badZip, #encryptedArchive -> #encryptedArchive,
-            #unsupportedMethod -> #unsupportedMethod, #unsafeArchivePath -> #unsafeArchivePath,
-            #corruptChecksum -> #corruptChecksum, #limitExceeded -> #limitExceeded,
-            m -> (m, st),
-        }
-    } else if fmt == VFS_FMT_TAR() {
-        match vfs_mount_tar(s, max_e) {
-            #badTar -> #badTar, #corruptChecksum -> #corruptChecksum,
-            #unsafeArchivePath -> #unsafeArchivePath, #limitExceeded -> #limitExceeded,
-            m -> (m, st),
-        }
-    } else if fmt == VFS_FMT_RAR5() {
-        match vfs_mount_rar5(s, max_e) {
-            #badRar -> #badRar, #encryptedArchive -> #encryptedArchive,
-            #unsupportedRarMethod -> #unsupportedRarMethod, #unsafeArchivePath -> #unsafeArchivePath,
-            #corruptChecksum -> #corruptChecksum, #limitExceeded -> #limitExceeded,
-            m -> (m, st),
-        }
-    } else if fmt == VFS_FMT_GZIP() {
-        vfs_open_compressed_tar(COMP_GZIP(), s, st)
-    } else if fmt == VFS_FMT_BZIP2() {
-        vfs_open_compressed_tar(COMP_BZIP2(), s, st)
-    } else if fmt == VFS_FMT_XZ() {
-        vfs_open_compressed_tar(COMP_XZ(), s, st)
-    } else {
-        #notAContainer
-    }
-};
+vfs_open_slice(s: VfsSlice, st: VfsState) -> (VfsMount, VfsState)
+  | #notAContainer
+  | #badZip
+  | #badTar
+  | #badRar
+  | #badGzip
+  | #badBzip2
+  | #badXz
+  | #badDeflate
+  | #encryptedArchive
+  | #unsupportedMethod
+  | #unsupportedRarMethod
+  | #unsupportedCompression
+  | #unsafeArchivePath
+  | #corruptChecksum
+  | #limitExceeded
+  | #missingTempDirCap {
+  max_e = st.allowance.cfg.max_entries_per_container;
+  // Exhaustive dispatch over bounded format tag `0..=6` returned by `vfs_sniff_format_id`.
+  match vfs_sniff_format_id(s) {
+    // `VFS_FMT_UNKNOWN`: reject non-container byte streams fail-closed.
+    0 -> #notAContainer,
+    // `VFS_FMT_ZIP`: mount PKZIP / ZIP64 central directory zero-copy.
+    1 -> match vfs_mount_zip(s, max_e) {
+      #badZip -> #badZip,
+      #encryptedArchive -> #encryptedArchive,
+      #unsupportedMethod -> #unsupportedMethod,
+      #unsafeArchivePath -> #unsafeArchivePath,
+      #corruptChecksum -> #corruptChecksum,
+      #limitExceeded -> #limitExceeded,
+      m -> (m, st),
+    },
+    // `VFS_FMT_TAR`: mount uncompressed TAR zero-copy.
+    2 -> match vfs_mount_tar(s, max_e) {
+      #badTar -> #badTar,
+      #corruptChecksum -> #corruptChecksum,
+      #unsafeArchivePath -> #unsafeArchivePath,
+      #limitExceeded -> #limitExceeded,
+      m -> (m, st),
+    },
+    // `VFS_FMT_RAR5`: mount RAR5 container zero-copy.
+    3 -> match vfs_mount_rar5(s, max_e) {
+      #badRar -> #badRar,
+      #encryptedArchive -> #encryptedArchive,
+      #unsupportedRarMethod -> #unsupportedRarMethod,
+      #unsafeArchivePath -> #unsafeArchivePath,
+      #corruptChecksum -> #corruptChecksum,
+      #limitExceeded -> #limitExceeded,
+      m -> (m, st),
+    },
+    // Compressed single-stream TAR wrappers (`GZIP`, `BZIP2`, `XZ`).
+    4 -> vfs_open_compressed_tar(COMP_GZIP(), s, st),
+    5 -> vfs_open_compressed_tar(COMP_BZIP2(), s, st),
+    6 -> vfs_open_compressed_tar(COMP_XZ(), s, st),
+  }
+}
 
-local vfs_decompress_entry(
-    m: VfsMount, rec: VfsEntryRec, st: VfsState,
-) -> ([int], VfsAllowance) | #badZip | #badRar | #unsupportedRarMethod | #corruptChecksum | #limitExceeded = {
-    local rem = st.allowance.cfg.max_total_inflated_bytes - st.allowance.total_inflated_bytes;
-    local cap = if rec.uncomp_size < rem { rec.uncomp_size } else { rem };
-    local comp = codec_slice_bytes(m.backing.data, m.backing.offset + rec.data_offset, rec.comp_size);
-    if m.format == VFS_FMT_ZIP() {
-        match def_inflate(comp, 0, cap) {
-            #badDeflate -> #badZip,
-            #limitExceeded -> if rec.uncomp_size < rem { #badZip } else { #limitExceeded },
-            inf -> if inf.next_pos != rec.comp_size { #badZip }
-            else if inf.bytes.len != rec.uncomp_size || (rec.has_crc && crc32_ieee(inf.bytes) != rec.crc32) { #corruptChecksum }
-            else {
-                match vfs_allowance_reserve(st.allowance, inf.bytes.len, 0, rec.comp_size) {
-                    #limitExceeded -> #limitExceeded,
-                    na -> (inf.bytes, na),
-                }
-            },
-        }
+/// Handles compressed (non-stored) entry materialization after `vfs_decide_materialization`
+/// selects `StreamDirect`, `MemCache`, or `TempSpill`: enforces compression-ratio bounds,
+/// consults the LRU cache when `plan` is cacheable, decompresses on miss, and records telemetry.
+local vfs_open_compressed_entry(m: VfsMount, rec: VfsEntryRec, plan: int, st: VfsState) -> (
+  VfsSlice,
+  VfsState,
+)
+  | #badZip
+  | #badRar
+  | #unsupportedRarMethod
+  | #corruptChecksum
+  | #limitExceeded = match vfs_allowance_check_ratio(st.allowance, rec.uncomp_size, rec.comp_size) {
+  #limitExceeded -> #limitExceeded,
+  false -> #limitExceeded,
+  true -> {
+    cacheable = plan == VFS_PLAN_MEM_CACHE() || plan == VFS_PLAN_TEMP_SPILL();
+    pid = vfs_slice_identity(m.backing);
+    // Bypass LRU lookup for single-pass `StreamDirect` plans so transient reads do not pollute cache.
+    hit = if cacheable { vfs_cache_get(st.cache, st.tracker, pid, rec.path) } else {
+      (st.cache, st.tracker, vfs_slice_from_bytes(codec_empty()), false)
+    };
+    if hit[3] {
+      // Cache hit: return the cached slice directly with updated LRU timestamps and hit count.
+      (hit[2], st with { cache = hit[0], tracker = hit[1] })
     } else {
-        match rar5_unpack_huff_lzss(comp, rec.uncomp_size, cap) {
-            #badRar -> #badRar, #unsupportedRarMethod -> #unsupportedRarMethod, #limitExceeded -> #limitExceeded,
-            raw -> if raw.len != rec.uncomp_size { #badRar }
-            else if rec.has_crc && crc32_ieee(raw) != rec.crc32 { #corruptChecksum }
-            else {
-                match vfs_allowance_reserve(st.allowance, raw.len, 0, rec.comp_size) {
-                    #limitExceeded -> #limitExceeded,
-                    na -> (raw, na),
-                }
-            },
-        }
+      // Cache miss (or StreamDirect): inflate payload, verify CRC-32, and charge allowance.
+      match vfs_decompress_entry_raw(m.format, m.backing, rec, st.allowance) {
+        #badZip -> #badZip,
+        #badRar -> #badRar,
+        #unsupportedRarMethod -> #unsupportedRarMethod,
+        #corruptChecksum -> #corruptChecksum,
+        #limitExceeded -> #limitExceeded,
+        dr -> match vfs_materialize_bytes(
+          dr[0],
+          plan,
+          hit[0],
+          hit[1],
+          st.next_spill_id,
+          vfs_eff_max_spill(st),
+          dr[1].cfg.max_open_fds,
+        ) {
+          #limitExceeded -> #limitExceeded,
+          mv -> if cacheable {
+            // Retain materialized slice in memory or spill LRU tier for repeat/nested reads.
+            ins = vfs_cache_insert(mv[1], mv[2], pid, rec.path, mv[0]);
+            (mv[0], st with { allowance = dr[1], cache = ins[0], tracker = ins[1], next_spill_id = mv[3] })
+          } else {
+            // StreamDirect: hand back the single-use slice without inserting into the LRU cache.
+            (mv[0], st with { allowance = dr[1], cache = mv[1], tracker = mv[2], next_spill_id = mv[3] })
+          },
+        },
+      }
     }
+  },
 };
 
 /// Opens `raw_path` from `m`: `O(1)` zero-copy `VfsSlice` when stored, else cost-driven
 /// StreamDirect / MemoryCache / TempFileSpill with CRC-32 and anti-bomb ratio checks.
-vfs_open_entry(
-    m: VfsMount, raw_path: [int], hint: int, expected_reads: int, st: VfsState,
-) -> (VfsSlice, VfsState)
-    | #unsafeArchivePath | #entryNotFound | #notAFile | #outOfBounds | #badZip | #badRar
-    | #unsupportedRarMethod | #corruptChecksum | #limitExceeded | #missingTempDirCap =
-    match vfs_normalize_entry_path(raw_path) {
-        #unsafeArchivePath -> #unsafeArchivePath,
-        norm -> {
-            local idx = vfs_mount_lookup(m, norm);
-            if idx < 0 { #entryNotFound } else {
-                local rec = m.entries[idx] else #outOfBounds -> vfs_empty_entry_rec();
-                if rec.is_dir { #notAFile } else {
-                    match vfs_decide_materialization(st.policy, rec.is_stored, rec.uncomp_size, hint, expected_reads) {
-                        #missingTempDirCap -> #missingTempDirCap,
-                        #limitExceeded -> #limitExceeded,
-                        plan -> if plan == VFS_PLAN_ZERO_COPY() {
-                            match vfs_slice_subslice(m.backing, rec.data_offset, rec.comp_size) {
-                                #outOfBounds -> #outOfBounds,
-                                sub -> {
-                                    local bad_c = rec.has_crc
-                                        && crc32_ieee_slice(sub.data, sub.offset, sub.len) != rec.crc32;
-                                    if bad_c { #corruptChecksum } else {
-                                        local nt = st.tracker with {
-                                            zero_copy_slices_created = st.tracker.zero_copy_slices_created + 1,
-                                        };
-                                        (sub, st with { tracker = nt })
-                                    }
-                                },
-                            }
-                        } else {
-                            match vfs_allowance_check_ratio(st.allowance, rec.uncomp_size, rec.comp_size) {
-                                #limitExceeded -> #limitExceeded,
-                                _ -> {
-                                    local cacheable = plan == VFS_PLAN_MEM_CACHE() || plan == VFS_PLAN_TEMP_SPILL();
-                                    local pid = vfs_slice_identity(m.backing);
-                                    local hit = if cacheable {
-                                        vfs_cache_get(st.cache, st.tracker, pid, rec.path)
-                                    } else {
-                                        (st.cache, st.tracker, vfs_slice_from_bytes(codec_empty()), false)
-                                    };
-                                    if hit[3] {
-                                        (hit[2], st with { cache = hit[0], tracker = hit[1] })
-                                    } else {
-                                        match vfs_decompress_entry(m, rec, st) {
-                                            #badZip -> #badZip, #badRar -> #badRar,
-                                            #unsupportedRarMethod -> #unsupportedRarMethod,
-                                            #corruptChecksum -> #corruptChecksum, #limitExceeded -> #limitExceeded,
-                                            dr -> {
-                                                local t1 = hit[1] with { decompression_count = hit[1].decompression_count + 1 };
-                                                local eff_sp = vfs_eff_max_spill(st);
-                                                local mat = if plan == VFS_PLAN_TEMP_SPILL() {
-                                                    local ev = vfs_cache_evict_spill_for(hit[0], t1, dr[0].len, eff_sp, dr[1].cfg.max_open_fds);
-                                                    match vfs_tracker_open_spill(ev[1], dr[0].len, dr[1].cfg.max_open_fds, eff_sp) {
-                                                        #limitExceeded -> #limitExceeded,
-                                                        ts -> (vfs_slice_from_backing(dr[0], SLICE_BACKING_SPILL(), st.next_spill_id), ev[0], ts, st.next_spill_id + 1),
-                                                    }
-                                                } else {
-                                                    (vfs_slice_from_bytes(dr[0]), hit[0], t1 with { bytes_copied_to_mem = t1.bytes_copied_to_mem + dr[0].len }, st.next_spill_id)
-                                                };
-                                                match mat {
-                                                    #limitExceeded -> #limitExceeded,
-                                                    mv -> if cacheable {
-                                                        local ins = vfs_cache_insert(mv[1], mv[2], pid, rec.path, mv[0]);
-                                                        (mv[0], st with { allowance = dr[1], cache = ins[0], tracker = ins[1], next_spill_id = mv[3] })
-                                                    } else {
-                                                        (mv[0], st with { allowance = dr[1], cache = mv[1], tracker = mv[2], next_spill_id = mv[3] })
-                                                    },
-                                                }
-                                            },
-                                        }
-                                    }
-                                },
-                            }
-                        },
-                    }
-                }
+vfs_open_entry(m: VfsMount, raw_path: [int], hint: int, expected_reads: int, st: VfsState) -> (
+  VfsSlice,
+  VfsState,
+)
+  | #unsafeArchivePath
+  | #entryNotFound
+  | #notAFile
+  | #outOfBounds
+  | #badZip
+  | #badRar
+  | #unsupportedRarMethod
+  | #corruptChecksum
+  | #limitExceeded
+  | #missingTempDirCap = match vfs_normalize_entry_path(raw_path) {
+  #unsafeArchivePath -> #unsafeArchivePath,
+  norm -> {
+    // Strictly O(1) lookup against the open-addressed container mount index.
+    idx = vfs_mount_lookup(m, norm);
+    if idx < 0 { #entryNotFound } else {
+      rec = m.entries[idx] else #outOfBounds -> vfs_empty_entry_rec();
+      // Directories cannot be opened as byte slices; fail closed with `#notAFile`.
+      if rec.is_dir { #notAFile } else {
+        // Select ZeroCopy / StreamDirect / MemCache / TempSpill from storage mode and hint.
+        match vfs_decide_materialization(st.policy, rec.is_stored, rec.uncomp_size, hint, expected_reads) {
+          #missingTempDirCap -> #missingTempDirCap,
+          #limitExceeded -> #limitExceeded,
+          plan -> if plan == VFS_PLAN_ZERO_COPY() {
+            // Fast path: stored entry resolves directly to an `O(1)` zero-copy child slice.
+            match vfs_open_stored_entry(m.backing, rec, st.tracker) {
+              #outOfBounds -> #outOfBounds,
+              #corruptChecksum -> #corruptChecksum,
+              res -> (res[0], st with { tracker = res[1] }),
             }
-        },
-    };
+          } else {
+            // Compressed path: verify ratio bounds, check LRU cache, and materialize on miss.
+            vfs_open_compressed_entry(m, rec, plan, st)
+          },
+        }
+      }
+    }
+  },
+};

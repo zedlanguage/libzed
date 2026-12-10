@@ -1,0 +1,98 @@
+// Standalone live-OS verification executable for `libzed` capability-checked system ports
+// (`src.sys.{fs,proc,parallel}` and `src.text.log`).
+//
+// Compiles to a `< 1 MB` stripped standalone ELF (`0` compiler symbols, `live_objects() == 0`). Pass an
+// optional scratch directory inside the package root as `argv[1]` to also exercise real OS `writeFile`,
+// `fileExists`, `readFile`, `readDir`, and traversal-denial staging on disk.
+
+import src.sys.fs.{fs_cap_from_strings, os_fs_stage_write_verify};
+
+import src.sys.parallel.{par_all_guarded, par_any_guarded};
+
+import src.sys.proc.{
+  EnvVar,
+  env_filter_hermetic,
+  env_lookup,
+  os_proc_audit_allowlist,
+  proc_cap_allow_program,
+  proc_cap_new,
+  proc_spec_new,
+};
+
+import src.text.log.{
+  LogField,
+  LogRecord,
+  format_log_plain,
+  os_clock_read_both,
+  os_log_stdout_line,
+  os_log_write_line,
+};
+
+/// Exercises cost-guarded multicore `&&&` / `|||` parallel dispatch on `4` workers.
+local verify_parallel_live() -> bool {
+  is_even = (x: int) -> x mod 2 == 0;
+  par_all_guarded(200, 30, 4, 4, 8, is_even) && par_any_guarded(200, 30, 4, 3, 14, is_even)
+}
+
+/// Runs real OS filesystem staging/denial, hermetic process spawn/denial, clock+log+stdio, and multicore
+/// parallel verification; returns exit code `0` iff every check succeeds.
+main(m: MainArgs) -> int {
+  has_dir = m.args.len >= 2;
+  base = if has_dir { m.args[1] else #outOfBounds -> "/etc" } else { "/etc" };
+  target = if has_dir { base ++ "/io_sys_live_stage.txt" } else { "/etc/hostname" };
+  escape = if has_dir { base ++ "/../outside_blocked.txt" } else { "/etc/hostname" };
+  rw_cap = fs_cap_from_strings([base], false);
+  fs_res = os_fs_stage_write_verify(rw_cap, base, target, "libzed-os-stage-verified", escape);
+  fs_ok = if has_dir {
+    match fs_res {
+      #pathTraversal -> false,
+      #permissionDenied -> false,
+      #notFound -> false,
+      #readOnly -> false,
+      #digestMismatch -> false,
+      #invalidUtf8 -> false,
+      #ioError -> false,
+      #timeout -> false,
+      rep -> rep.exists
+        && rep.content == "libzed-os-stage-verified"
+        && rep.byte_len == 24
+        && rep.dir_entries.len >= 1
+        && rep.denied_probe_blocked,
+    }
+  } else { fs_res is #permissionDenied };
+
+  proc_cap = proc_cap_allow_program(proc_cap_new(5000, false), "/bin/echo");
+  host_env = [EnvVar(key: "DROP_ME", val: "no"), EnvVar(key: "PATH", val: "/usr/bin")];
+  allowed = proc_spec_new("/bin/echo", ["libzed-live-ok"], ".") with { timeout_ms = 2000 };
+  blocked = proc_spec_new("/bin/sh", ["-c", "echo no"], ".") with { timeout_ms = 1000 };
+  aud = os_proc_audit_allowlist(proc_cap, env_filter_hermetic(), host_env, allowed, blocked, "/bin/sh");
+  proc_ok = aud.allowed_ok
+    && aud.stdout == "libzed-live-ok\n"
+    && (env_lookup(aud.env_applied, "PATH") else #notFound -> "") == "/nonexistent"
+    && env_lookup(aud.env_applied, "DROP_ME") is #notFound
+    && aud.cap_denied
+    && aud.os_denied;
+
+  (clk_ok, wall_ns) = match os_clock_read_both() {
+    #permissionDenied -> (false, 0),
+    #intOverflow -> (false, 0),
+    #ioError -> (false, 0),
+    #timeout -> (false, 0),
+    s -> (s.wall_ns >= 0 && s.monotonic_ns >= 0, s.wall_ns),
+  };
+  rec = LogRecord(
+    seq: 0,
+    timestamp_ns: wall_ns,
+    level: #info,
+    target: "io_sys_live",
+    message: "os-ports-verified",
+    fields: [LogField(key: "mode", val: "live")],
+  );
+  line = format_log_plain(rec);
+  log_ok = os_log_write_line(line) is #ok;
+
+  if fs_ok && proc_ok && clk_ok && log_ok && verify_parallel_live() {
+    os_log_stdout_line(m, line);
+    0
+  } else { 1 }
+}

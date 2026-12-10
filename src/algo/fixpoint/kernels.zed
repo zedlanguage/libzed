@@ -1,0 +1,229 @@
+// Bellman-Ford UTVPI feasibility solver and Bourdoncle WTO chaotic interval-fixpoint
+// kernels (`libzed::algo::fixpoint::kernels`, `PortCaps = []`).
+//
+// Isolated as a pure array/domain submodule importing only `src.core.ds`, `src.algo.graph`,
+// and `src.math.num` so `src.algo.fixpoint` remains cycle-free and well under 500 LOC /
+// 80 LOC-per-function budgets. All `.set` updates use `-> []` for Perceus `RC = 1`.
+
+import src.algo.graph.{DiGraph, WtoElem, bourdoncle_wto, digraph_node_count, digraph_reverse};
+
+import src.core.ds.{fill_ints};
+
+import src.math.num.{
+  Bound,
+  IntInterval,
+  iv_add,
+  iv_empty,
+  iv_is_empty,
+  iv_join,
+  iv_range,
+  iv_singleton,
+  iv_widen,
+};
+
+// --- Bounds-Safe Array & Arithmetic Helpers ---
+
+/// Reads `xs[idx]`, returning `def` when out of bounds.
+fp_get(xs: [int], idx: int, def: int) -> int = xs[idx] else #outOfBounds -> def;
+
+/// Writes `xs[idx] = val` in-place (`RC = 1`) when `0 <= idx < xs.len`; no-op otherwise.
+fp_set(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Writes `xs[idx] = v` in-place (`RC = 1`) when `0 <= idx < xs.len`; no-op otherwise.
+local iv_set(xs: [IntInterval], idx: int, v: IntInterval) -> [IntInterval] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, v) else #outOfBounds -> []
+} else { xs };
+
+/// Canonical non-negative Euclidean remainder `a mod m` (`0` when `m <= 0`).
+mod_pos(a: int, m: int) -> int = if m > 0 { (a mod m + m) mod m } else { 0 };
+
+// --- Extended-Bound Conversion and Exhaustive Equality ---
+
+/// Projects lower `Bound` to a finite integer (using `-1_000_000_000` for unbounded endpoints).
+local bound_lo_int(b: Bound) -> int = match b {
+  #finite(v) -> v,
+  #negInf -> -1000000000,
+  #posInf -> 1000000000,
+};
+
+/// Projects upper `Bound` to a finite integer (using `+1_000_000_000` for unbounded endpoints).
+local bound_hi_int(b: Bound) -> int = match b {
+  #finite(v) -> v,
+  #negInf -> -1000000000,
+  #posInf -> 1000000000,
+};
+
+/// Returns `1` when `b` is `#posInf`, `0` otherwise (exhaustive, wildcard-free).
+local bound_is_pos_inf(b: Bound) -> int[0..=1] = match b { #posInf -> 1, #negInf -> 0, #finite(_) -> 0 };
+
+/// Structural equality on two extended `Bound` values (exhaustive 3x3 dispatch, zero wildcards).
+local bound_eq(a: Bound, b: Bound) -> bool = match a {
+  #negInf -> match b { #negInf -> true, #posInf -> false, #finite(_) -> false },
+  #posInf -> match b { #negInf -> false, #posInf -> true, #finite(_) -> false },
+  #finite(va) -> match b { #negInf -> false, #posInf -> false, #finite(vb) -> va == vb },
+};
+
+/// Structural equality on two `IntInterval` values.
+local iv_eq(a: IntInterval, b: IntInterval) -> bool = bound_eq(a.lo, b.lo) && bound_eq(a.hi, b.hi);
+
+// --- Bounded Bellman-Ford Difference-Constraint Feasibility Solver ---
+
+/// Runs up to `min(n, max_rounds)` Bellman-Ford edge-relaxation rounds over zero-initialized
+/// potentials, returning feasible potentials, `#infeasible` (negative cycle), or `#fuelExhausted`.
+utvpi_bellman_ford_raw(n: int[0..], srcs: [int], dsts: [int], weights: [int], max_rounds: int) -> [int]
+  | #infeasible
+  | #fuelExhausted = if max_rounds < 1 { #fuelExhausted } else if n == 0 { [] } else {
+  m = srcs.len;
+  limit = min(n, max_rounds);
+  // Relax all `m` difference constraints `d[v] <= d[u] + w` until convergence or round cap.
+  run = loop {
+    initial .round = 0;
+    initial .dist = fill_ints(n, 0);
+    initial .changed = true;
+    while round < limit && changed;
+    relax = loop {
+      initial ei = 0;
+      initial .d = dist;
+      initial .ch = false;
+      while ei < m;
+      u = fp_get(srcs, ei, 0);
+      v = fp_get(dsts, ei, 0);
+      w = fp_get(weights, ei, 0);
+      cand = fp_get(d, u, 0) + w;
+      cur = fp_get(d, v, 0);
+      d' = if cand < cur { fp_set(d, v, cand) } else { d };
+      ch' = ch || cand < cur;
+      ei' = ei + 1;
+    };
+    dist' = relax.d;
+    changed' = relax.ch;
+    round' = round + 1;
+  };
+  if !run.changed { run.dist } else if run.round >= n {
+    // Relaxation still improving on iteration `n` certifies a negative-weight cycle.
+    #infeasible
+  } else { #fuelExhausted }
+};
+
+// --- Bourdoncle WTO Interval Chaotic Fixpoint Kernels ---
+
+/// Flattens a Bourdoncle `WtoElem` stream into `(visit_order, is_head_flags)` in `O(|WTO|)`.
+local wto_extract_schedule(wto: [WtoElem], n: int[0..]) -> ([int], [int]) {
+  prep = loop {
+    initial i = 0;
+    initial .order: [int] = [];
+    initial .is_head = fill_ints(n, 0);
+    while i < wto.len;
+    el = wto[i] else #outOfBounds -> #vertex(id: -1);
+    // Record every vertex in visit order and mark `#openComp(h)` headers as widening points.
+    step = match el {
+      #vertex(id) -> (order.push(id), is_head),
+      #openComp(h) -> (order.push(h), fp_set(is_head, h, 1)),
+      #closeComp(_) -> (order, is_head),
+    };
+    order' = step[0];
+    is_head' = step[1];
+    i' = i + 1;
+  };
+  (prep.order, prep.is_head)
+}
+
+/// Executes one chaotic interval-dataflow sweep in Bourdoncle WTO visit order.
+local wto_sweep_once(
+  rev: DiGraph,
+  order: [int],
+  is_head: [int],
+  entry: int,
+  init_iv: IntInterval,
+  step_add: [int],
+  states: [IntInterval],
+  do_widen: bool,
+) -> ([IntInterval], bool) {
+  sweep = loop {
+    initial k = 0;
+    initial .st = states;
+    initial .ch = false;
+    while k < order.len;
+    u = fp_get(order, k, 0);
+    prev = st[u] else #outOfBounds -> iv_empty();
+    lo = fp_get(rev.offsets, u, 0);
+    hi = fp_get(rev.offsets, u + 1, lo);
+    // Join abstract intervals across all CFG predecessors of `u` (plus `init_iv` at `entry`).
+    joined = loop {
+      initial ei = lo;
+      initial .acc = if u == entry { init_iv } else { iv_empty() };
+      while ei < hi;
+      p = fp_get(rev.targets, ei, 0);
+      piv = st[p] else #outOfBounds -> iv_empty();
+      acc' = iv_join(acc, piv);
+      ei' = ei + 1;
+    }.acc;
+    // Apply additive transfer function `x + step_add[u]` (no transfer on entry without back-edges).
+    delta = fp_get(step_add, u, 0);
+    transferred = if iv_is_empty(joined) { iv_empty() } else if u == entry && hi == lo { joined } else {
+      iv_add(joined, iv_singleton(delta))
+    };
+    // Apply Cousot widening strictly at WTO component heads once `iter >= widen_after`.
+    is_h = fp_get(is_head, u, 0) == 1;
+    next_iv = if is_h && do_widen { iv_widen(prev, transferred) } else { iv_join(prev, transferred) };
+    diff = !iv_eq(prev, next_iv);
+    st' = if diff { iv_set(st, u, next_iv) } else { st };
+    ch' = ch || diff;
+    k' = k + 1;
+  };
+  (sweep.st, sweep.ch)
+}
+
+/// Solves interval dataflow over CFG `g` from `entry` in Bourdoncle WTO order, returning
+/// `(converged, iterations, node_lo, node_hi, node_unbounded_hi)` or `#invalidCfg`.
+wto_solve_fixpoint_raw(
+  g: DiGraph,
+  entry: int,
+  init_lo: int,
+  init_hi: int,
+  step_add: [int],
+  widen_after: int,
+  max_iters: int,
+) -> (bool, int[0..], [int], [int], [int]) | #invalidCfg {
+  n = digraph_node_count(g);
+  if n < 1 || entry < 0 || entry >= n || step_add.len != n || max_iters < 1 { #invalidCfg } else {
+    // Phase 1: build reverse predecessor CSR and flatten Bourdoncle WTO schedule.
+    rev = digraph_reverse(g);
+    sched = wto_extract_schedule(bourdoncle_wto(g, entry), n);
+    init_iv = iv_range(init_lo, init_hi);
+    state0 = loop {
+      initial i = 0;
+      initial .arr: [IntInterval] = [];
+      while i < n;
+      arr' = arr.push(if i == entry { init_iv } else { iv_empty() });
+      i' = i + 1;
+    }.arr;
+    // Phase 2: iterate WTO sweeps until convergence or `max_iters` rounds.
+    run = loop {
+      initial .iter = 0;
+      initial .states = state0;
+      initial .changed = true;
+      while iter < max_iters && changed;
+      pass = wto_sweep_once(rev, sched[0], sched[1], entry, init_iv, step_add, states, iter >= widen_after);
+      states' = pass[0];
+      changed' = pass[1];
+      iter' = iter + 1;
+    };
+    // Phase 3: unpack final interval endpoints into flat summary arrays.
+    out = loop {
+      initial i = 0;
+      initial .los: [int] = [];
+      initial .his: [int] = [];
+      initial .unb: [int] = [];
+      while i < n;
+      iv = run.states[i] else #outOfBounds -> iv_empty();
+      los' = los.push(bound_lo_int(iv.lo));
+      his' = his.push(bound_hi_int(iv.hi));
+      unb' = unb.push(bound_is_pos_inf(iv.hi));
+      i' = i + 1;
+    };
+    (!run.changed, max(0, run.iter), out.los, out.his, out.unb)
+  }
+}

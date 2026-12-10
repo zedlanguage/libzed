@@ -1,347 +1,128 @@
 // RFC 1951 LSB-first bit-stream I/O, canonical Huffman tables, length/distance tables,
 // and dynamic Huffman header decoder (`libzed::codec::deflate_huff`, `PortCaps = []`).
+//
+// Preserves the complete public struct and function surface while delegating heavy bitstream,
+// canonical table, and dynamic-header algorithms to `src.codec.deflate_huff.{bits,tables,dynamic}`.
 
-import src.codec.crc.{
-    codec_empty,
-    codec_fill,
-    codec_get_u8,
-    codec_set_i,
-    codec_zeros,
+import src.codec.crc.{codec_empty, codec_zeros};
+
+import src.codec.deflate_huff.bits.{
+  def_bit_rev_raw,
+  def_br_align_raw,
+  def_br_bits_raw,
+  def_br_byte_pos_raw,
+  def_bw_flush_raw,
+  def_bw_put_raw,
 };
 
-/// LSB-first DEFLATE bit reader (`cnt` buffered bits in low bits of `buf`).
-struct DefBitR {
-    data: [int],
-    pos: int,
-    buf: int,
-    cnt: int,
-}
+import src.codec.deflate_huff.dynamic.{def_read_dynamic_huffs_raw};
 
-/// LSB-first DEFLATE bit writer (`cnt` pending bits in low bits of `buf`).
-struct DefBitW {
-    out: [int],
-    buf: int,
-    cnt: int,
-}
+import src.codec.deflate_huff.tables.{
+  def_build_huff_raw,
+  def_decode_sym_raw,
+  def_dist_base_raw,
+  def_dist_extra_raw,
+  def_fixed_dist_lens,
+  def_fixed_lit_lens,
+  def_len_base_raw,
+  def_len_extra_raw,
+};
+
+/// LSB-first DEFLATE bit reader (`cnt` buffered bits in the low bits of `buf`).
+struct DefBitR { data: [int], pos: int, buf: int, cnt: int }
+
+/// LSB-first DEFLATE bit writer (`cnt` pending bits in the low bits of `buf`).
+struct DefBitW { out: [int], buf: int, cnt: int }
 
 /// Canonical Huffman table (`counts[len]` symbol counts + sorted `syms`, max 15 bits).
-struct DefHuff {
-    counts: [int],
-    syms: [int],
-    max_bits: int,
+struct DefHuff { counts: [int], syms: [int], max_bits: int }
+
+/// Creates a fresh LSB-first DEFLATE bit reader positioned at byte offset `start_pos`.
+def_br_new(data: [int], start_pos: int) -> DefBitR = DefBitR(data:, pos: start_pos, buf: 0, cnt: 0);
+
+/// Reads `k` LSB-first bits from `br`, returning `(next_br, value)` or `#badDeflate` on EOF.
+def_br_bits(br: DefBitR, k: int) -> (DefBitR, int) | #badDeflate = match def_br_bits_raw(
+  br.data,
+  br.pos,
+  br.buf,
+  br.cnt,
+  k,
+) {
+  #badDeflate -> #badDeflate,
+  r -> (DefBitR(data: br.data, pos: r[0], buf: r[1], cnt: r[2]), r[3]),
+};
+
+/// Discards `0..=7` partial bits so `br` aligns cleanly to the next whole-byte boundary.
+def_br_align(br: DefBitR) -> DefBitR {
+  al = def_br_align_raw(br.buf, br.cnt);
+  DefBitR(data: br.data, pos: br.pos, buf: al[0], cnt: al[1])
 }
 
-def_br_new(data: [int], start_pos: int) -> DefBitR =
-    DefBitR(data: data, pos: start_pos, buf: 0, cnt: 0);
+/// Returns the logical byte position of `br` after accounting for unconsumed buffered bytes.
+def_br_byte_pos(br: DefBitR) -> int = def_br_byte_pos_raw(br.pos, br.cnt);
 
-local def_br_fill(br: DefBitR, need: int) -> DefBitR | #badDeflate = {
-    local st = loop {
-        initial p = br.pos;
-        initial b = br.buf;
-        initial c = br.cnt;
-        initial err = false;
-        while c < need && !err;
-        if p >= br.data.len {
-            err' = true;
-            p' = p;
-            b' = b;
-            c' = c;
-        } else {
-            local s = if c < 0 { 0 } else { c };
-            b' = bitOr(b, shl(codec_get_u8(br.data, p), s));
-            p' = p + 1;
-            c' = c + 8;
-            err' = false;
-        };
-    };
-    if st.err { #badDeflate } else { DefBitR(data: br.data, pos: st.p, buf: st.b, cnt: st.c) }
-};
+/// Appends the low `k` bits of `bits` onto `bw` in LSB-first order, flushing complete bytes.
+def_bw_put(bw: DefBitW, bits: int, k: int) -> DefBitW {
+  r = def_bw_put_raw(bw.out, bw.buf, bw.cnt, bits, k);
+  DefBitW(out: r[0], buf: r[1], cnt: r[2])
+}
 
-def_br_bits(br: DefBitR, k: int) -> (DefBitR, int) | #badDeflate =
-    if k <= 0 {
-        (br, 0)
-    } else {
-        match def_br_fill(br, k) {
-            #badDeflate -> #badDeflate,
-            r -> {
-                local mask = shl(1, k) - 1;
-                local val = bitAnd(r.buf, mask);
-                (DefBitR(data: r.data, pos: r.pos, buf: shr(r.buf, k), cnt: r.cnt - k), val)
-            },
-        }
-    };
+/// Emits any final partial byte in `bw` (zero-padded in high bits) and returns the output bytes.
+def_bw_flush(bw: DefBitW) -> [int] = def_bw_flush_raw(bw.out, bw.buf, bw.cnt);
 
-def_br_align(br: DefBitR) -> DefBitR = {
-    local drop = br.cnt mod 8;
-    local d = if drop < 0 { 0 } else { drop };
-    DefBitR(data: br.data, pos: br.pos, buf: shr(br.buf, d), cnt: br.cnt - d)
-};
+/// Reverses the low `k` bits of `code` (RFC 1951 Huffman codes are emitted MSB-first on LSB stream).
+def_bit_rev(code: int, k: int) -> int = def_bit_rev_raw(code, k);
 
-def_br_byte_pos(br: DefBitR) -> int =
-    br.pos - (br.cnt div 8);
+/// Returns the RFC 1951 base match length (`3..=258`) for length index `k` (`0..=28`).
+def_len_base(k: int) -> int = def_len_base_raw(k);
 
-def_bw_put(bw: DefBitW, bits: int, k: int) -> DefBitW = {
-    local raw_c = bw.cnt;
-    local c0 = if raw_c < 0 { 0 } else { raw_c };
-    local st = loop {
-        initial out = bw.out;
-        initial b = bitOr(bw.buf, shl(bits, c0));
-        initial c = bw.cnt + k;
-        while c >= 8;
-        out' = out.push(bitAnd(b, 255));
-        b' = shr(b, 8);
-        c' = c - 8;
-    };
-    DefBitW(out: st.out, buf: st.b, cnt: st.c)
-};
+/// Returns the RFC 1951 extra-bit count (`0..=5`) for length index `k` (`0..=28`).
+def_len_extra(k: int) -> int = def_len_extra_raw(k);
 
-def_bw_flush(bw: DefBitW) -> [int] =
-    if bw.cnt > 0 { bw.out.push(bitAnd(bw.buf, 255)) } else { bw.out };
+/// Returns the RFC 1951 base distance (`1..=24577`) for distance symbol `k` (`0..=29`).
+def_dist_base(k: int) -> int = def_dist_base_raw(k);
 
-/// Reverses the low `k` bits of `code` (RFC 1951 Huffman codes are emitted MSB-first on an LSB stream).
-def_bit_rev(code: int, k: int) -> int = loop {
-    initial i = 0;
-    initial src = code;
-    initial dst = 0;
-    while i < k;
-    dst' = bitOr(shl(dst, 1), bitAnd(src, 1));
-    src' = shr(src, 1);
-    i' = i + 1;
-}.dst;
-
-def_len_base(k: int) -> int =
-    ([3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258][k])
-        else #outOfBounds -> 3;
-
-def_len_extra(k: int) -> int =
-    ([0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0][k])
-        else #outOfBounds -> 0;
-
-def_dist_base(k: int) -> int =
-    ([1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577][k])
-        else #outOfBounds -> 1;
-
-def_dist_extra(k: int) -> int =
-    ([0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13][k])
-        else #outOfBounds -> 0;
+/// Returns the RFC 1951 extra-bit count (`0..=13`) for distance symbol `k` (`0..=29`).
+def_dist_extra(k: int) -> int = def_dist_extra_raw(k);
 
 /// Builds an RFC 1951 canonical Huffman table (`1..=15` bits), rejecting oversubscribed lengths.
-def_build_huff(lens: [int]) -> DefHuff | #badDeflate = {
-    local c_st = loop {
-        initial i = 0;
-        initial counts = codec_zeros(16);
-        initial max_b = 0;
-        initial bad = false;
-        while i < lens.len && !bad;
-        local l = lens[i] else #outOfBounds -> 0;
-        if l < 0 || l > 15 {
-            bad' = true; counts' = counts; max_b' = max_b;
-        } else if l > 0 {
-            local prev = counts[l] else #outOfBounds -> 0;
-            counts' = codec_set_i(counts, l, prev + 1);
-            max_b' = if l > max_b { l } else { max_b };
-            bad' = false;
-        } else {
-            counts' = counts; max_b' = max_b; bad' = false;
-        };
-        i' = i + 1;
-    };
-    if c_st.bad {
-        #badDeflate
-    } else {
-        local chk = loop {
-            initial l = 1;
-            initial left = 1;
-            while l <= 15 && left >= 0;
-            left' = left * 2 - (c_st.counts[l] else #outOfBounds -> 0);
-            l' = l + 1;
-        };
-        if chk.left < 0 {
-            #badDeflate
-        } else {
-            local offs = loop {
-                initial l = 1;
-                initial cur = 0;
-                initial arr = codec_zeros(16);
-                while l <= 15;
-                arr' = codec_set_i(arr, l, cur);
-                cur' = cur + (c_st.counts[l] else #outOfBounds -> 0);
-                l' = l + 1;
-            };
-            local syms = loop {
-                initial i = 0;
-                initial pos_arr = offs.arr;
-                initial out = codec_zeros(offs.cur);
-                while i < lens.len;
-                local l = lens[i] else #outOfBounds -> 0;
-                if l > 0 {
-                    local p = pos_arr[l] else #outOfBounds -> 0;
-                    out' = codec_set_i(out, p, i);
-                    pos_arr' = codec_set_i(pos_arr, l, p + 1);
-                } else {
-                    out' = out; pos_arr' = pos_arr;
-                };
-                i' = i + 1;
-            }.out;
-            DefHuff(counts: c_st.counts, syms: syms, max_bits: c_st.max_b)
-        }
-    }
+def_build_huff(lens: [int]) -> DefHuff | #badDeflate = match def_build_huff_raw(lens) {
+  #badDeflate -> #badDeflate,
+  r -> DefHuff(counts: r[0], syms: r[1], max_bits: r[2]),
 };
 
 /// Decodes one canonical Huffman symbol from LSB-first `br`, returning `(next_br, sym)` or `#badDeflate`.
-def_decode_sym(br: DefBitR, h: DefHuff) -> (DefBitR, int) | #badDeflate = {
-    local st = loop {
-        initial p = br.pos;
-        initial b = br.buf;
-        initial c = br.cnt;
-        initial l = 1;
-        initial code = 0;
-        initial first = 0;
-        initial idx = 0;
-        initial found = -1;
-        initial err = false;
-        while l <= h.max_bits && found < 0 && !err;
-        if c == 0 && p >= br.data.len {
-            err' = true; p' = p; b' = b; c' = c;
-            code' = code; first' = first; idx' = idx; found' = -1; l' = l + 1;
-        } else {
-            local nb = if c == 0 { codec_get_u8(br.data, p) } else { b };
-            local np = if c == 0 { p + 1 } else { p };
-            local ncb = if c == 0 { 8 } else { c };
-            local nc = code * 2 + bitAnd(nb, 1);
-            local cnt = h.counts[l] else #outOfBounds -> 0;
-            p' = np;
-            b' = shr(nb, 1);
-            c' = ncb - 1;
-            code' = nc;
-            err' = false;
-            l' = l + 1;
-            if nc - cnt < first {
-                found' = h.syms[idx + (nc - first)] else #outOfBounds -> -1;
-                first' = first; idx' = idx;
-            } else {
-                found' = -1;
-                first' = (first + cnt) * 2;
-                idx' = idx + cnt;
-            };
-        };
-    };
-    if st.err || st.found < 0 {
-        #badDeflate
-    } else {
-        (DefBitR(data: br.data, pos: st.p, buf: st.b, cnt: st.c), st.found)
-    }
+def_decode_sym(br: DefBitR, h: DefHuff) -> (DefBitR, int) | #badDeflate = match def_decode_sym_raw(
+  br.data,
+  br.pos,
+  br.buf,
+  br.cnt,
+  h.counts,
+  h.syms,
+  h.max_bits,
+) {
+  #badDeflate -> #badDeflate,
+  r -> (DefBitR(data: br.data, pos: r[0], buf: r[1], cnt: r[2]), r[3]),
 };
 
-def_fixed_lit_huff() -> DefHuff = {
-    local lens = loop {
-        initial i = 0;
-        initial out = codec_empty();
-        while i < 288;
-        local l = if i <= 143 { 8 } else if i <= 255 { 9 } else if i <= 279 { 7 } else { 8 };
-        out' = out.push(l);
-        i' = i + 1;
-    }.out;
-    def_build_huff(lens) else #badDeflate -> DefHuff(counts: codec_zeros(16), syms: codec_empty(), max_bits: 0)
-};
+/// Constructs the RFC 1951 §3.2.6 fixed literal/length canonical Huffman table (`288` symbols).
+def_fixed_lit_huff() -> DefHuff = def_build_huff(def_fixed_lit_lens())
+  else #badDeflate -> DefHuff(counts: codec_zeros(16), syms: codec_empty(), max_bits: 0);
 
-def_fixed_dist_huff() -> DefHuff =
-    def_build_huff(codec_fill(32, 5)) else #badDeflate -> DefHuff(counts: codec_zeros(16), syms: codec_empty(), max_bits: 0);
-
-local def_decode_dyn_lens(
-    br: DefBitR,
-    ch: DefHuff,
-    hlit: int,
-    hdist: int,
-) -> (DefBitR, DefHuff, DefHuff) | #badDeflate = {
-    local total = hlit + hdist;
-    local st = loop {
-        initial cur = br;
-        initial lens = codec_empty();
-        initial err = false;
-        while lens.len < total && !err;
-        match def_decode_sym(cur, ch) {
-            #badDeflate -> { err' = true; cur' = cur; lens' = lens; },
-            sp -> {
-                local sym = sp[1];
-                if sym < 16 {
-                    cur' = sp[0]; lens' = lens.push(sym); err' = false;
-                } else {
-                    local eb = if sym == 16 { 2 } else if sym == 17 { 3 } else { 7 };
-                    local base = if sym == 18 { 11 } else { 3 };
-                    match def_br_bits(sp[0], eb) {
-                        #badDeflate -> { err' = true; cur' = sp[0]; lens' = lens; },
-                        ep -> {
-                            local rep = base + ep[1];
-                            local val = if sym == 16 {
-                                if lens.len == 0 { -1 } else { lens[lens.len - 1] else #outOfBounds -> 0 }
-                            } else { 0 };
-                            if val < 0 || lens.len + rep > total {
-                                err' = true; cur' = ep[0]; lens' = lens;
-                            } else {
-                                cur' = ep[0]; err' = false;
-                                lens' = loop {
-                                    initial k = 0; initial out = lens;
-                                    while k < rep;
-                                    out' = out.push(val); k' = k + 1;
-                                }.out;
-                            }
-                        },
-                    }
-                }
-            },
-        }
-    };
-    if st.err {
-        #badDeflate
-    } else {
-        match def_build_huff(st.lens.slice(0, hlit)) {
-            #badDeflate -> #badDeflate,
-            lh -> match def_build_huff(st.lens.slice(hlit, total)) {
-                #badDeflate -> #badDeflate,
-                dh -> (st.cur, lh, dh),
-            },
-        }
-    }
-};
+/// Constructs the RFC 1951 §3.2.6 fixed distance canonical Huffman table (`32` 5-bit symbols).
+def_fixed_dist_huff() -> DefHuff = def_build_huff(def_fixed_dist_lens())
+  else #badDeflate -> DefHuff(counts: codec_zeros(16), syms: codec_empty(), max_bits: 0);
 
 /// Parses an RFC 1951 dynamic block header (`HLIT`/`HDIST`/`HCLEN` + RLE code lengths 16/17/18).
-def_read_dynamic_huffs(br: DefBitR) -> (DefBitR, DefHuff, DefHuff) | #badDeflate =
-    match def_br_bits(br, 5) {
-        #badDeflate -> #badDeflate,
-        r1 -> match def_br_bits(r1[0], 5) {
-            #badDeflate -> #badDeflate,
-            r2 -> match def_br_bits(r2[0], 4) {
-                #badDeflate -> #badDeflate,
-                r3 -> {
-                    local hlit = r1[1] + 257;
-                    local hdist = r2[1] + 1;
-                    local hclen = r3[1] + 4;
-                    local order = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
-                    local cl = loop {
-                        initial i = 0;
-                        initial cur = r3[0];
-                        initial arr = codec_zeros(19);
-                        initial err = false;
-                        while i < hclen && !err;
-                        match def_br_bits(cur, 3) {
-                            #badDeflate -> { err' = true; cur' = cur; arr' = arr; i' = i + 1; },
-                            pr -> {
-                                local slot = order[i] else #outOfBounds -> 0;
-                                arr' = codec_set_i(arr, slot, pr[1]);
-                                cur' = pr[0]; err' = false; i' = i + 1;
-                            },
-                        }
-                    };
-                    if cl.err || hlit > 286 || hdist > 30 {
-                        #badDeflate
-                    } else {
-                        match def_build_huff(cl.arr) {
-                            #badDeflate -> #badDeflate,
-                            ch -> def_decode_dyn_lens(cl.cur, ch, hlit, hdist),
-                        }
-                    }
-                },
-            },
-        },
-    };
+def_read_dynamic_huffs(br: DefBitR) -> (DefBitR, DefHuff, DefHuff)
+  | #badDeflate = match def_read_dynamic_huffs_raw(br.data, br.pos, br.buf, br.cnt) {
+  #badDeflate -> #badDeflate,
+  r -> {
+    lh_raw = r[3];
+    dh_raw = r[4];
+    next_br = DefBitR(data: br.data, pos: r[0], buf: r[1], cnt: r[2]);
+    lh = DefHuff(counts: lh_raw[0], syms: lh_raw[1], max_bits: lh_raw[2]);
+    dh = DefHuff(counts: dh_raw[0], syms: dh_raw[1], max_bits: dh_raw[2]);
+    (next_br, lh, dh)
+  },
+};

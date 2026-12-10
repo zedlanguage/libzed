@@ -8,4 +8,4 @@ version = "0.1.0";
 compiler = "0.1.0";
 cprefix = "libzed";
 options = "bootstrap, deterministic";
-grants = "src.sys.fs: fs; src.sys.proc: proc, env; src.text.log: stdio, clock;";
+grants = "src.sys.fs: fs; src.sys.proc: proc, env; src.text.log: stdio, clock, log; src.sys.pmu: pmu;";

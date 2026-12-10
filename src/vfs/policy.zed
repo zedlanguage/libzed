@@ -1,187 +1,247 @@
 // Cost-driven 4-plan VFS materialization policy, shared `VfsAllowance` anti-bomb budget,
-// and Perceus FD/spill telemetry tracker (`libzed::vfs::policy`, `PortCaps = []`). Pure.
+// and Perceus FD/spill telemetry tracker (`libzed::vfs::policy`, `PortCaps = []`).
+//
+// Encodes the pure decision rules mirrored against `zed_rt::vfs`:
+// 1. 4-plan materialization matrix (`ZeroCopySlice`, `StreamDirect`, `MemCache`, `TempSpill`).
+// 2. Cumulative nesting depth, compression ratio, and total inflated-byte limits (`VfsAllowance`).
+// 3. Deterministic FD, spill-file, zero-copy, and cache conservation telemetry (`VfsTracker`).
 
+// --- Policy Constants & Access-Hint Discriminators ---
+
+/// Minimum uncompressed byte threshold (`4 KiB`) below which compression-ratio checks are waived.
 VFS_RATIO_CHECK_MIN_UNCOMPRESSED() -> int = 4096;
 
+/// Plan 0: zero-copy subslice directly over an uncompressed stored archive payload.
 VFS_PLAN_ZERO_COPY() -> int = 0;
+
+/// Plan 1: single-pass streaming decompression with no caching or disk spill.
 VFS_PLAN_STREAM_DIRECT() -> int = 1;
+
+/// Plan 2: transient in-memory decompression cache (`uncompressed_size <= mem_cache_threshold`).
 VFS_PLAN_MEM_CACHE() -> int = 2;
+
+/// Plan 3: bounded temporary spill file on disk (requires explicit `has_temp_dir_cap`).
 VFS_PLAN_TEMP_SPILL() -> int = 3;
 
+/// Access hint 0: single sequential read pass (prefers streaming over caching).
 VFS_HINT_SINGLE_SEQ() -> int = 0;
+
+/// Access hint 1: repeated reads (`expected_reads >= 2` triggers caching/spill materialization).
 VFS_HINT_REPEATED() -> int = 1;
+
+/// Access hint 2: random-access seeking (always materializes compressed entries).
 VFS_HINT_RANDOM() -> int = 2;
+
+/// Access hint 3: nested container mount (always materializes compressed entries).
 VFS_HINT_NESTED() -> int = 3;
+
+// --- 1. 4-Plan Materialization Policy ---
 
 /// Thresholds and temp-dir capability flag governing `vfs_decide_materialization`.
 struct VfsCachePolicy {
-    mem_cache_threshold: int,
-    max_mem_cache_bytes: int,
-    max_spill_bytes: int,
-    has_temp_dir_cap: bool,
+  /// Maximum uncompressed entry size (bytes) eligible for in-memory caching.
+  mem_cache_threshold: int,
+  /// Maximum total bytes retained across the in-memory transient LRU tier.
+  max_mem_cache_bytes: int,
+  /// Maximum total bytes permitted across temporary spill files.
+  max_spill_bytes: int,
+  /// Explicit capability flag permitting temporary disk spill (`false` rejects spill fail-closed).
+  has_temp_dir_cap: bool,
 }
 
-vfs_cache_policy_default() -> VfsCachePolicy =
-    VfsCachePolicy(
-        mem_cache_threshold: 262144,
-        max_mem_cache_bytes: 16777216,
-        max_spill_bytes: 134217728,
-        has_temp_dir_cap: false,
-    );
+/// Returns conservative default cache policy (256 KiB mem threshold, 16 MiB mem, 128 MiB spill,
+/// no temp-dir capability granted by default).
+vfs_cache_policy_default() -> VfsCachePolicy = VfsCachePolicy(
+  mem_cache_threshold: 262144,
+  max_mem_cache_bytes: 16777216,
+  max_spill_bytes: 134217728,
+  has_temp_dir_cap: false,
+);
 
-/// 4-plan materialization decision: Stored -> ZeroCopy; single-pass -> StreamDirect;
-/// repeated/random/nested -> MemCache (`<= threshold`) or TempSpill (requires `has_temp_dir_cap`).
+/// 4-plan materialization decision matching `zed_rt::vfs::VfsCachePolicy::decide_materialization`.
+///
+/// - Stored entries always pick `VFS_PLAN_ZERO_COPY` (`O(1)` view, zero bytes copied).
+/// - Compressed single-pass entries pick `VFS_PLAN_STREAM_DIRECT`.
+/// - Compressed repeated (`expected_reads >= 2`), random, or nested entries pick
+///   `VFS_PLAN_MEM_CACHE` when `<= mem_cache_threshold`, otherwise `VFS_PLAN_TEMP_SPILL` if
+///   `has_temp_dir_cap` is granted and `uncompressed_size <= max_spill_bytes` (else fails closed
+///   with `#missingTempDirCap` or `#limitExceeded`).
 vfs_decide_materialization(
-    policy: VfsCachePolicy,
-    is_stored: bool,
-    uncompressed_size: int,
-    hint: int,
-    expected_reads: int,
-) -> int | #missingTempDirCap | #limitExceeded =
-    if is_stored {
-        VFS_PLAN_ZERO_COPY()
-    } else {
-        local wants_mat = hint == VFS_HINT_RANDOM()
-            || hint == VFS_HINT_NESTED()
-            || (hint == VFS_HINT_REPEATED() && expected_reads >= 2);
-        if !wants_mat {
-            VFS_PLAN_STREAM_DIRECT()
-        } else if uncompressed_size <= policy.mem_cache_threshold {
-            VFS_PLAN_MEM_CACHE()
-        } else if !policy.has_temp_dir_cap {
-            #missingTempDirCap
-        } else if uncompressed_size > policy.max_spill_bytes {
-            #limitExceeded
-        } else {
-            VFS_PLAN_TEMP_SPILL()
-        }
-    };
+  policy: VfsCachePolicy,
+  is_stored: bool,
+  uncompressed_size: int,
+  hint: int,
+  expected_reads: int,
+) -> int | #missingTempDirCap | #limitExceeded = if is_stored {
+  // Uncompressed entries are always mounted zero-copy regardless of hint or size.
+  VFS_PLAN_ZERO_COPY()
+} else {
+  wants_mat = hint == VFS_HINT_RANDOM()
+    || hint == VFS_HINT_NESTED()
+    || hint == VFS_HINT_REPEATED() && expected_reads >= 2;
+  if !wants_mat { VFS_PLAN_STREAM_DIRECT() } else if uncompressed_size <= policy.mem_cache_threshold {
+    VFS_PLAN_MEM_CACHE()
+  } else if !policy.has_temp_dir_cap {
+    // Fail closed when a large compressed entry needs spill storage without temp-dir capability.
+    #missingTempDirCap
+  } else if uncompressed_size > policy.max_spill_bytes { #limitExceeded } else { VFS_PLAN_TEMP_SPILL() }
+};
+
+// --- 2. Anti-Zip-Bomb Budget & Nested Inflation Allowance ---
 
 /// Shared anti-zip-bomb caps (total inflated bytes, ratio, nesting depth, open FDs, entry count).
 struct VfsBudgetConfig {
-    max_total_inflated_bytes: int,
-    max_compression_ratio: int,
-    max_nesting_depth: int,
-    max_open_fds: int,
-    max_entries_per_container: int,
+  /// Cumulative inflated bytes cap shared across all nested archive levels.
+  max_total_inflated_bytes: int,
+  /// Maximum `uncompressed / max(1, compressed)` expansion ratio above 4 KiB.
+  max_compression_ratio: int,
+  /// Maximum container nesting depth (`0` means top-level only).
+  max_nesting_depth: int,
+  /// Maximum simultaneously open spill/file descriptors.
+  max_open_fds: int,
+  /// Maximum directory/file entries permitted inside a single mounted container.
+  max_entries_per_container: int,
 }
 
-vfs_budget_default() -> VfsBudgetConfig =
-    VfsBudgetConfig(
-        max_total_inflated_bytes: 67108864,
-        max_compression_ratio: 100,
-        max_nesting_depth: 16,
-        max_open_fds: 256,
-        max_entries_per_container: 100000,
-    );
+/// Returns conservative default anti-bomb budget (64 MiB, 100x ratio, depth 16, 256 FDs, 100k entries).
+vfs_budget_default() -> VfsBudgetConfig = VfsBudgetConfig(
+  max_total_inflated_bytes: 67108864,
+  max_compression_ratio: 100,
+  max_nesting_depth: 16,
+  max_open_fds: 256,
+  max_entries_per_container: 100000,
+);
 
 /// Cumulative nesting depth and inflated-byte counter enforced across nested archive chains.
 struct VfsAllowance {
-    cfg: VfsBudgetConfig,
-    depth: int,
-    total_inflated_bytes: int,
+  /// Immutable budget limits applied to this resolution tree.
+  cfg: VfsBudgetConfig,
+  /// Current nesting depth (`0` at the outermost mount).
+  depth: int,
+  /// Total bytes decompressed across all entries and nesting levels so far.
+  total_inflated_bytes: int,
 }
 
-vfs_allowance_new(cfg: VfsBudgetConfig) -> VfsAllowance =
-    VfsAllowance(cfg: cfg, depth: 0, total_inflated_bytes: 0);
+/// Constructs a fresh `VfsAllowance` at depth `0` with `0` inflated bytes consumed.
+vfs_allowance_new(cfg: VfsBudgetConfig) -> VfsAllowance = VfsAllowance(
+  cfg:,
+  depth: 0,
+  total_inflated_bytes: 0,
+);
 
-vfs_allowance_enter_nested(a: VfsAllowance) -> VfsAllowance | #limitExceeded =
-    if a.depth + 1 > a.cfg.max_nesting_depth {
-        #limitExceeded
-    } else {
-        a with { depth = a.depth + 1 }
-    };
+/// Increments nesting depth by `1`, failing closed with `#limitExceeded` past `max_nesting_depth`.
+vfs_allowance_enter_nested(a: VfsAllowance) -> VfsAllowance | #limitExceeded = if a.depth + 1
+  > a.cfg.max_nesting_depth { #limitExceeded } else { a with { depth = a.depth + 1 } };
 
-/// Checks compression ratio (`uncompressed <= max(1, compressed) * max_ratio`) above 4096 B.
-vfs_allowance_check_ratio(a: VfsAllowance, uncompressed: int, compressed: int) -> bool | #limitExceeded =
-    if uncompressed <= VFS_RATIO_CHECK_MIN_UNCOMPRESSED() {
-        true
-    } else {
-        local denom = if compressed > 1 { compressed } else { 1 };
-        if uncompressed > denom * a.cfg.max_compression_ratio {
-            #limitExceeded
-        } else {
-            true
-        }
-    };
+/// Checks compression ratio (`uncompressed <= max(1, compressed) * max_ratio`) above 4,096 bytes.
+vfs_allowance_check_ratio(a: VfsAllowance, uncompressed: int, compressed: int) -> bool
+  | #limitExceeded = if uncompressed <= VFS_RATIO_CHECK_MIN_UNCOMPRESSED() {
+  // Small payloads (<= 4 KiB) are exempt from ratio rejection to avoid false positives.
+  true
+} else {
+  denom = max(compressed, 1);
+  if uncompressed > denom * a.cfg.max_compression_ratio { #limitExceeded } else { true }
+};
 
-vfs_allowance_reserve(
-    a: VfsAllowance,
-    delta: int,
-    entry_so_far: int,
-    compressed_size: int,
-) -> VfsAllowance | #limitExceeded =
-    if delta < 0 || entry_so_far < 0 {
-        #limitExceeded
-    } else {
-        match vfs_allowance_check_ratio(a, entry_so_far + delta, compressed_size) {
-            #limitExceeded -> #limitExceeded,
-            _ -> if a.total_inflated_bytes + delta > a.cfg.max_total_inflated_bytes {
-                #limitExceeded
-            } else {
-                a with { total_inflated_bytes = a.total_inflated_bytes + delta }
-            },
-        }
-    };
+/// Reserves `delta` newly inflated bytes after checking both ratio and total inflated-byte caps.
+vfs_allowance_reserve(a: VfsAllowance, delta: int, entry_so_far: int, compressed_size: int) -> VfsAllowance
+  | #limitExceeded = if delta < 0 || entry_so_far < 0 {
+  // Negative reservations are malformed and fail closed immediately.
+  #limitExceeded
+} else {
+  match vfs_allowance_check_ratio(a, entry_so_far + delta, compressed_size) {
+    #limitExceeded -> #limitExceeded,
+    _ok -> if a.total_inflated_bytes + delta > a.cfg.max_total_inflated_bytes { #limitExceeded } else {
+      a with { total_inflated_bytes = a.total_inflated_bytes + delta }
+    },
+  }
+};
+
+// --- 3. Deterministic Resource & Cache Telemetry Tracker ---
 
 /// Live and cumulative FD, spill-file, zero-copy, and cache telemetry counters.
 struct VfsTracker {
-    open_fds: int,
-    peak_open_fds: int,
-    total_fds_opened: int,
-    total_fds_closed: int,
-    live_spill_files: int,
-    total_spill_files_created: int,
-    total_spill_files_unlinked: int,
-    live_spill_bytes: int,
-    zero_copy_slices_created: int,
-    bytes_copied_to_mem: int,
-    bytes_spilled_to_disk: int,
-    decompression_count: int,
-    cache_hits: int,
-    cache_misses: int,
-    cache_evictions: int,
+  /// Currently open descriptor count (must return to `0` on clean teardown).
+  open_fds: int,
+  /// High-water mark of simultaneously open descriptors.
+  peak_open_fds: int,
+  /// Total descriptors ever opened.
+  total_fds_opened: int,
+  /// Total descriptors ever closed.
+  total_fds_closed: int,
+  /// Currently live temporary spill files.
+  live_spill_files: int,
+  /// Total temporary spill files created.
+  total_spill_files_created: int,
+  /// Total temporary spill files unlinked.
+  total_spill_files_unlinked: int,
+  /// Live bytes currently occupying temporary spill storage.
+  live_spill_bytes: int,
+  /// Count of zero-copy `VfsSlice` sub-views created.
+  zero_copy_slices_created: int,
+  /// Total payload bytes materialized into RAM.
+  bytes_copied_to_mem: int,
+  /// Total payload bytes materialized into temporary spill storage.
+  bytes_spilled_to_disk: int,
+  /// Count of decompression operations invoked.
+  decompression_count: int,
+  /// Total transient slice cache hits.
+  cache_hits: int,
+  /// Total transient slice cache misses.
+  cache_misses: int,
+  /// Total transient slice cache evictions.
+  cache_evictions: int,
 }
 
-vfs_tracker_new() -> VfsTracker =
-    VfsTracker(
-        open_fds: 0, peak_open_fds: 0, total_fds_opened: 0, total_fds_closed: 0,
-        live_spill_files: 0, total_spill_files_created: 0, total_spill_files_unlinked: 0,
-        live_spill_bytes: 0, zero_copy_slices_created: 0, bytes_copied_to_mem: 0,
-        bytes_spilled_to_disk: 0, decompression_count: 0, cache_hits: 0,
-        cache_misses: 0, cache_evictions: 0,
-    );
+/// Constructs a zero-initialized `VfsTracker`.
+vfs_tracker_new() -> VfsTracker = VfsTracker(
+  open_fds: 0,
+  peak_open_fds: 0,
+  total_fds_opened: 0,
+  total_fds_closed: 0,
+  live_spill_files: 0,
+  total_spill_files_created: 0,
+  total_spill_files_unlinked: 0,
+  live_spill_bytes: 0,
+  zero_copy_slices_created: 0,
+  bytes_copied_to_mem: 0,
+  bytes_spilled_to_disk: 0,
+  decompression_count: 0,
+  cache_hits: 0,
+  cache_misses: 0,
+  cache_evictions: 0,
+);
 
 /// Returns `true` iff every opened FD and spill file has been deterministically closed/unlinked.
-vfs_tracker_is_clean(t: VfsTracker) -> bool =
-    t.open_fds == 0
-        && t.live_spill_files == 0
-        && t.live_spill_bytes == 0
-        && t.total_fds_opened == t.total_fds_closed
-        && t.total_spill_files_created == t.total_spill_files_unlinked;
+vfs_tracker_is_clean(t: VfsTracker) -> bool = t.open_fds == 0
+  && t.live_spill_files == 0
+  && t.live_spill_bytes == 0
+  && t.total_fds_opened == t.total_fds_closed
+  && t.total_spill_files_created == t.total_spill_files_unlinked;
 
-vfs_tracker_open_spill(t: VfsTracker, bytes: int, max_fds: int, max_spill: int) -> VfsTracker | #limitExceeded =
-    if t.open_fds + 1 > max_fds || t.live_spill_bytes + bytes > max_spill {
-        #limitExceeded
-    } else {
-        local nf = t.open_fds + 1;
-        local pk = if nf > t.peak_open_fds { nf } else { t.peak_open_fds };
-        t with {
-            open_fds = nf,
-            peak_open_fds = pk,
-            total_fds_opened = t.total_fds_opened + 1,
-            live_spill_files = t.live_spill_files + 1,
-            total_spill_files_created = t.total_spill_files_created + 1,
-            live_spill_bytes = t.live_spill_bytes + bytes,
-            bytes_spilled_to_disk = t.bytes_spilled_to_disk + bytes,
-        }
-    };
+/// Accounts for opening a new temporary spill file of `bytes`, enforcing `max_fds` and `max_spill`.
+vfs_tracker_open_spill(t: VfsTracker, bytes: int, max_fds: int, max_spill: int) -> VfsTracker
+  | #limitExceeded = if t.open_fds + 1 > max_fds || t.live_spill_bytes + bytes > max_spill {
+  #limitExceeded
+} else {
+  nf = t.open_fds + 1;
+  pk = max(nf, t.peak_open_fds);
+  t with {
+    open_fds = nf,
+    peak_open_fds = pk,
+    total_fds_opened = t.total_fds_opened + 1,
+    live_spill_files = t.live_spill_files + 1,
+    total_spill_files_created = t.total_spill_files_created + 1,
+    live_spill_bytes = t.live_spill_bytes + bytes,
+    bytes_spilled_to_disk = t.bytes_spilled_to_disk + bytes,
+  }
+};
 
-vfs_tracker_drop_spill(t: VfsTracker, bytes: int) -> VfsTracker =
-    t with {
-        open_fds = if t.open_fds > 0 { t.open_fds - 1 } else { 0 },
-        total_fds_closed = t.total_fds_closed + 1,
-        live_spill_files = if t.live_spill_files > 0 { t.live_spill_files - 1 } else { 0 },
-        total_spill_files_unlinked = t.total_spill_files_unlinked + 1,
-        live_spill_bytes = if t.live_spill_bytes >= bytes { t.live_spill_bytes - bytes } else { 0 },
-    };
+/// Accounts for closing and unlinking one temporary spill file of `bytes` (saturating at `0`).
+vfs_tracker_drop_spill(t: VfsTracker, bytes: int) -> VfsTracker = t with {
+  open_fds = max(t.open_fds - 1, 0),
+  total_fds_closed = t.total_fds_closed + 1,
+  live_spill_files = max(t.live_spill_files - 1, 0),
+  total_spill_files_unlinked = t.total_spill_files_unlinked + 1,
+  live_spill_bytes = max(t.live_spill_bytes - bytes, 0),
+};

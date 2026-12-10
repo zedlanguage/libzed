@@ -1,0 +1,117 @@
+// `.xz` v1.0.4 variable-length integer (VLI), padding, and check-field helpers
+// (`libzed::codec::xz::vli_check`, `PortCaps = []`).
+//
+// Provides 7-bit-per-byte LEB128 `.xz` VLI encoding/decoding, supported integrity check sizing
+// (`0 = None`, `1 = CRC32`, `4 = CRC64-ECMA`), block check verification, and 4-byte zero-padding
+// helpers. Zero I/O, zero cycle with `src.codec.xz`.
+
+import src.codec.crc.{Crc64, codec_get_u8, codec_u32_le, crc32_ieee, crc64_ecma, crc64_eq};
+
+/// Appends unsigned integer `v` in `.xz` 7-bit-per-byte variable-length integer (VLI) encoding.
+///
+/// Emits 7 payload bits per byte LSB-first, setting bit 7 (`0x80`) on every byte except the last.
+xz_push_vli(buf: [int], v: int) -> [int] = if v <= 0 { buf.push(0) } else {
+  loop {
+    initial rem = v;
+    initial .out = buf;
+    initial done = false;
+    while !done;
+    if rem < 128 {
+      // Final byte has high continuation bit cleared (`< 0x80`).
+      out' = out.push(rem);
+      rem' = 0;
+      done' = true;
+    } else {
+      // Non-final byte sets bit 7 (`0x80`) and shifts remaining bits right by 7.
+      out' = out.push(bitOr(bitAnd(rem, 127), 128));
+      rem' = shr(rem, 7);
+    }
+  }.out
+};
+
+/// Decodes an `.xz` variable-length integer (`<= 9` bytes, 63-bit cap) starting at `pos < limit`.
+///
+/// Returns `(next_pos, value)` with both non-negative on success, or `#badXz` on truncation or
+/// overly long encodings (`>= 63` shifted bits).
+xz_read_vli(data: [int], pos: int[0..], limit: int[0..]) -> (int[0..], int[0..]) | #badXz {
+  st = loop {
+    initial .p = pos;
+    initial sh = 0;
+    initial .acc = 0;
+    initial done = false;
+    initial .err = false;
+    while !done && !err;
+    if p >= limit || sh >= 63 {
+      // Exceeded header/buffer boundary or `.xz`'s 9-byte (63-bit) VLI ceiling.
+      err' = true;
+    } else {
+      b = codec_get_u8(data, p);
+      acc' = bitOr(acc, shl(bitAnd(b, 127), max(0, sh)));
+      // Clear continuation bit (`bit 7 == 0`) marks the final VLI byte.
+      done' = bitAnd(b, 128) == 0;
+      p' = p + 1;
+      sh' = sh + 7;
+    }
+  };
+  if st.err { #badXz } else {
+    np = st.p;
+    val = st.acc;
+    if np >= 0 && val >= 0 { (np, val) } else { #badXz }
+  }
+}
+
+/// Returns the byte width (`0`, `4`, or `8`) for supported `.xz` integrity check IDs.
+///
+/// Supported IDs: `0` (None, 0 B), `1` (CRC-32 IEEE, 4 B), `4` (CRC-64-ECMA, 8 B). Any other
+/// check type ID fails closed with `#badXz`.
+xz_check_size(check_type: int) -> int[0..=8] | #badXz = match check_type {
+  0 -> 0,
+  1 -> 4,
+  4 -> 8,
+  _ -> #badXz,
+};
+
+/// Verifies the trailing block integrity check at `pos` against decompressed `payload`.
+///
+/// Returns the byte offset immediately past the check field, `#badXz` on truncation or unknown
+/// check type, or `#corruptChecksum` on CRC-32 / CRC-64-ECMA digest mismatch.
+xz_verify_block_check(data: [int], pos: int[0..], check_type: int, payload: [int]) -> int[0..]
+  | #badXz
+  | #corruptChecksum = match check_type {
+  0 -> pos,
+  1 -> if pos + 4 > data.len { #badXz } else if codec_u32_le(data, pos) != crc32_ieee(payload) {
+    // 32-bit little-endian IEEE CRC-32 mismatch.
+    #corruptChecksum
+  } else { pos + 4 },
+  4 -> if pos + 8 > data.len { #badXz } else {
+    // 64-bit little-endian CRC-64-ECMA stored as `(lo32, hi32)` on wire.
+    want = Crc64(hi: codec_u32_le(data, pos + 4), lo: codec_u32_le(data, pos));
+    if !crc64_eq(crc64_ecma(payload), want) { #corruptChecksum } else { pos + 8 }
+  },
+  _ -> #badXz,
+};
+
+/// Verifies that `count` bytes starting at `start` exist in `data` and are all `0x00`.
+///
+/// Enforces the `.xz` specification requirement that block-header, block-payload, index, and
+/// stream padding bytes must be strictly zero.
+xz_verify_pad_zeros(data: [int], start: int, count: int) -> bool = if start + count > data.len {
+  false
+} else {
+  loop {
+    initial i = 0;
+    initial .ok = true;
+    while i < count && ok;
+    ok' = codec_get_u8(data, start + i) == 0;
+    i' = i + 1;
+  }.ok
+};
+
+/// Appends `count` zero padding bytes (`0x00`) onto `buf` to reach a 4-byte alignment boundary.
+xz_push_zero_pad(buf: [int], count: int) -> [int] = loop {
+  initial k = 0;
+  initial .acc = buf;
+  while k < count;
+  acc' = acc.push(0);
+  k' = k + 1;
+}.acc;

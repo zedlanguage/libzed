@@ -1,474 +1,304 @@
 // Flat-arena congruence-closure e-graph, bounded equality saturation, Knuth-Dijkstra
 // acyclic minimum-cost extraction, and independent proof-forest verification
-// (`libzed::algo::egraph`, `PortCaps = []`). Pure, zero compiler dependencies, strictly iterative.
+// (`libzed::algo::egraph`, `PortCaps = []`).
+//
+// Pure, zero compiler dependencies, strictly iterative. Heavy hash-consing, rebuild,
+// extraction, and certificate verification kernels live in `src.algo.egraph.kernels`
+// while this module preserves the complete public struct and function API.
+
+import src.algo.egraph.kernels.{
+  eg_extract_fixpoint_raw,
+  eg_get,
+  eg_next_pow2,
+  eg_probe_slots,
+  eg_rebuild_pass_raw,
+  eg_set,
+  eg_verify_proof_raw,
+};
 
 import src.core.ds.{UnionFind, fill_ints, uf_find_root, uf_new, uf_union};
 
-// Generic e-node opcodes:
-//   0 = Const(val), 1 = Var(id), 2 = Add(c0, c1), 3 = Mul(c0, c1), 4 = Neg(c0).
-eg_op_const() -> int = 0;
-eg_op_var() -> int = 1;
-eg_op_add() -> int = 2;
-eg_op_mul() -> int = 3;
-eg_op_neg() -> int = 4;
+// --- Generic E-Node Opcode Constants ---
 
-/// Flat-arena e-graph combining Union-Find classes, open-addressed hash-consing, and a union proof log.
+/// Opcode `0`: constant integer literal `Const(val)`.
+eg_op_const() -> int[0..=4] = 0;
+
+/// Opcode `1`: opaque variable leaf `Var(id)`.
+eg_op_var() -> int[0..=4] = 1;
+
+/// Opcode `2`: binary addition `Add(c0, c1)`.
+eg_op_add() -> int[0..=4] = 2;
+
+/// Opcode `3`: binary multiplication `Mul(c0, c1)`.
+eg_op_mul() -> int[0..=4] = 3;
+
+/// Opcode `4`: unary negation `Neg(c0)`.
+eg_op_neg() -> int[0..=4] = 4;
+
+// --- Public Data Structures ---
+
+/// Flat-arena e-graph combining Union-Find classes, open-addressed hash-consing, and a proof log.
 struct EGraph {
-    local _tag: #eGraph = #eGraph,
-    uf: UnionFind,
-    node_op: [int],
-    node_c0: [int],
-    node_c1: [int],
-    node_val: [int],
-    node_cls: [int],
-    // Open-addressed hash-cons table (`cap` power of 2, slots store `node_id` or `-1`).
-    ht_cap: int,
-    ht_slots: [int],
-    // Proof-forest union log: parallel arrays recording `(lhs_cls, rhs_cls, rule_id)`.
-    pf_lhs: [int],
-    pf_rhs: [int],
-    pf_rule: [int],
+  local _tag: #eGraph = #eGraph,
+  uf: UnionFind,
+  node_op: [int],
+  node_c0: [int],
+  node_c1: [int],
+  node_val: [int],
+  node_cls: [int],
+  // Open-addressed hash-cons table (`ht_cap` power of 2; empty slots store `-1`).
+  ht_cap: int,
+  ht_slots: [int],
+  // Proof-forest union log: parallel arrays recording `(lhs_cls, rhs_cls, rule_id)`.
+  pf_lhs: [int],
+  pf_rhs: [int],
+  pf_rule: [int],
 }
 
 /// Lowest-cost acyclic e-node selected for a target e-class by `eg_extract_acyclic`.
 struct ExtractPlan {
-    local _tag: #extractPlan = #extractPlan,
-    best_node: int,
-    best_cost: int,
-    best_op: int,
-    best_val: int,
+  local _tag: #extractPlan = #extractPlan,
+  best_node: int,
+  best_cost: int,
+  best_op: int,
+  best_val: int,
 }
 
 /// Self-contained equality proof checked independently by `eg_verify_proof_cert`.
 struct ProofForestCert {
-    local _tag: #proofForestCert = #proofForestCert,
-    step_kinds: [int],
-    step_a: [int],
-    step_b: [int],
-    step_aux: [int],
-    goal_lhs: int,
-    goal_rhs: int,
+  local _tag: #proofForestCert = #proofForestCert,
+  step_kinds: [int],
+  step_a: [int],
+  step_b: [int],
+  step_aux: [int],
+  goal_lhs: int,
+  goal_rhs: int,
 }
 
-local eg_get(xs: [int], idx: int, def: int) -> int =
-    xs[idx] else #outOfBounds -> def;
+/// Intermediate state bundle for a single congruence-closure rebuild step.
+struct EgRebuildStep { uf: UnionFind, sl: [int], pl: [int], pr: [int], pk: [int], ch: bool }
 
-local eg_set(xs: [int], idx: int, val: int) -> [int] =
-    if idx >= 0 && idx < xs.len {
-        xs.set(idx, val) else #outOfBounds -> []
-    } else {
-        xs
-    };
+/// Intermediate step verdict pairing validity with the derived `(l, r)` class equality.
+struct EgProofStep { good: bool, l: int, r: int }
 
-local eg_next_pow2(n: int) -> int =
-    loop {
-        initial p = 16;
-        while p < n;
-        p' = p * 2;
-    }.p;
+// --- E-Graph Construction, Lookup, Insertion, and Union ---
 
-local eg_hash_node(op: int, c0: int, c1: int, val: int, mask: int) -> int = {
-    local h0 = op * 1000003 + c0 * 9176 + c1 * 2654435 + val * 31337;
-    local h1 = bitXor(h0, h0 div 65536);
-    bitAnd(h1, mask)
+/// Creates an empty `EGraph` sized for at least `max(16, max_nodes)` e-nodes.
+eg_new(max_nodes: int) -> EGraph {
+  cap_n = max(16, max_nodes);
+  ht_cap = eg_next_pow2(cap_n * 2);
+  EGraph(
+    uf: uf_new(cap_n),
+    node_op: [],
+    node_c0: [],
+    node_c1: [],
+    node_val: [],
+    node_cls: [],
+    ht_cap:,
+    ht_slots: fill_ints(ht_cap, -1),
+    pf_lhs: [],
+    pf_rhs: [],
+    pf_rule: [],
+  )
+}
+
+/// Constant-time `O(1)` zero-allocation canonical e-class root lookup (`-1` if invalid, else `root + 1`).
+eg_find_root_o1(uf: UnionFind, cls: int) -> int = if cls < 0 || cls >= uf.parent.len { -1 } else {
+  uf_find_root(uf, cls) + 1
 };
 
-eg_new(max_nodes: int) -> EGraph = {
-    local cap_n = if max_nodes < 16 { 16 } else { max_nodes };
-    local ht_cap = eg_next_pow2(cap_n * 2);
-    EGraph(
-        uf: uf_new(cap_n),
-        node_op: [],
-        node_c0: [],
-        node_c1: [],
-        node_val: [],
-        node_cls: [],
-        ht_cap: ht_cap,
-        ht_slots: fill_ints(ht_cap, -1),
-        pf_lhs: [],
-        pf_rhs: [],
-        pf_rule: [],
-    )
-};
-
-// Constant-time O(1) zero-allocation canonical e-class root lookup (`ExpectZero`).
-eg_find_root_o1(uf: UnionFind, cls: int) -> int =
-    if cls < 0 || cls >= uf.parent.len { -1 } else { uf_find_root(uf, cls) + 1 };
-
-local eg_probe_hashcons(eg: EGraph, op: int, c0: int, c1: int, val: int) -> (int, int) = {
-    local mask = eg.ht_cap - 1;
-    local start = eg_hash_node(op, c0, c1, val, mask);
-    local res = loop {
-        initial off = 0;
-        initial found_node = -1;
-        initial free_slot = -1;
-        initial done = false;
-        while off < eg.ht_cap && !done;
-        local slot = bitAnd(start + off, mask);
-        local nid = eg_get(eg.ht_slots, slot, -1);
-        if nid < 0 {
-            found_node' = -1;
-            free_slot' = slot;
-            done' = true;
-            off' = off + 1;
-        } else {
-            local same = eg_get(eg.node_op, nid, -1) == op
-                && eg_get(eg.node_c0, nid, -1) == c0
-                && eg_get(eg.node_c1, nid, -1) == c1
-                && eg_get(eg.node_val, nid, 0) == val;
-            found_node' = if same { nid } else { -1 };
-            free_slot' = free_slot;
-            done' = same;
-            off' = off + 1;
-        }
-    };
-    (res.found_node, res.free_slot)
-};
-
-/// Hash-consing e-node insertion; validates opcodes/child bounds and returns `(eg, -1)` if invalid/full.
-eg_add_node(eg: EGraph, op: int, raw_c0: int, raw_c1: int, val: int) -> (EGraph, int) = {
-    local live = eg.node_op.len;
-    local bad_child = op < 0
-        || op > 4
-        || raw_c0 >= live
-        || raw_c1 >= live
-        || ((op == 2 || op == 3) && (raw_c0 < 0 || raw_c1 < 0))
-        || (op == 4 && raw_c0 < 0);
-    if bad_child {
-        (eg, -1)
-    } else {
-        local c0 = if raw_c0 >= 0 { uf_find_root(eg.uf, raw_c0) } else { -1 };
-        local c1 = if raw_c1 >= 0 { uf_find_root(eg.uf, raw_c1) } else { -1 };
-        local probe = eg_probe_hashcons(eg, op, c0, c1, val);
-        if probe[0] >= 0 {
-            local existing_cls = uf_find_root(eg.uf, eg_get(eg.node_cls, probe[0], 0));
-            (eg, existing_cls)
-        } else if live >= eg.uf.parent.len || probe[1] < 0 {
-            (eg, -1)
-        } else {
-            local nid = live;
-            local eg2 = EGraph(
-                uf: eg.uf,
-                node_op: eg.node_op.push(op),
-                node_c0: eg.node_c0.push(c0),
-                node_c1: eg.node_c1.push(c1),
-                node_val: eg.node_val.push(val),
-                node_cls: eg.node_cls.push(nid),
-                ht_cap: eg.ht_cap,
-                ht_slots: eg_set(eg.ht_slots, probe[1], nid),
-                pf_lhs: eg.pf_lhs,
-                pf_rhs: eg.pf_rhs,
-                pf_rule: eg.pf_rule,
-            );
-            (eg2, nid)
-        }
+/// Hash-consing e-node insertion; validates opcode arity and child bounds, returning `(eg, -1)`
+/// when invalid or at capacity.
+eg_add_node(eg: EGraph, op: int, raw_c0: int, raw_c1: int, val: int) -> (EGraph, int) {
+  live = eg.node_op.len;
+  // Reject unknown opcodes, forward/OOB child references, or missing required operands.
+  bad_child = !(op is int[0..=4])
+    || raw_c0 >= live
+    || raw_c1 >= live
+    || op is int[2..=3] && (raw_c0 < 0 || raw_c1 < 0)
+    || op == 4 && raw_c0 < 0;
+  if bad_child { (eg, -1) } else {
+    c0 = if raw_c0 >= 0 { uf_find_root(eg.uf, raw_c0) } else { -1 };
+    c1 = if raw_c1 >= 0 { uf_find_root(eg.uf, raw_c1) } else { -1 };
+    probe = eg_probe_slots(
+      eg.ht_cap,
+      eg.ht_slots,
+      eg.node_op,
+      eg.node_c0,
+      eg.node_c1,
+      eg.node_val,
+      op,
+      c0,
+      c1,
+      val,
+    );
+    if probe[0] >= 0 {
+      // Hash-cons hit: return canonical e-class of the already-interned equivalent e-node.
+      existing_cls = uf_find_root(eg.uf, eg_get(eg.node_cls, probe[0], 0));
+      (eg, existing_cls)
+    } else if live >= eg.uf.parent.len || probe[1] < 0 { (eg, -1) } else {
+      nid = live;
+      eg2 = eg with {
+        node_op = eg.node_op.push(op),
+        node_c0 = eg.node_c0.push(c0),
+        node_c1 = eg.node_c1.push(c1),
+        node_val = eg.node_val.push(val),
+        node_cls = eg.node_cls.push(nid),
+        ht_slots = eg_set(eg.ht_slots, probe[1], nid),
+      };
+      (eg2, nid)
     }
-};
+  }
+}
 
 /// Merges two e-classes and appends a proof-forest edge tagged by `rule_id` (`99` = congruence).
-eg_union(eg: EGraph, a: int, b: int, rule_id: int) -> (EGraph, bool) =
-    if a < 0 || a >= eg.node_op.len || b < 0 || b >= eg.node_op.len {
-        (eg, false)
-    } else {
-        local ra = uf_find_root(eg.uf, a);
-        local rb = uf_find_root(eg.uf, b);
-        if ra == rb {
-            (eg, false)
-        } else {
-            local merged = uf_union(eg.uf, ra, rb);
-            (
-                EGraph(
-                    uf: merged[0],
-                    node_op: eg.node_op,
-                    node_c0: eg.node_c0,
-                    node_c1: eg.node_c1,
-                    node_val: eg.node_val,
-                    node_cls: eg.node_cls,
-                    ht_cap: eg.ht_cap,
-                    ht_slots: eg.ht_slots,
-                    pf_lhs: eg.pf_lhs.push(ra),
-                    pf_rhs: eg.pf_rhs.push(rb),
-                    pf_rule: eg.pf_rule.push(rule_id),
-                ),
-                true,
-            )
-        }
+eg_union(eg: EGraph, a: int, b: int, rule_id: int) -> (EGraph, bool) = if a < 0
+  || a >= eg.node_op.len
+  || b < 0
+  || b >= eg.node_op.len { (eg, false) } else {
+  ra = uf_find_root(eg.uf, a);
+  rb = uf_find_root(eg.uf, b);
+  if ra == rb { (eg, false) } else {
+    merged = uf_union(eg.uf, ra, rb);
+    eg2 = eg with {
+      uf = merged[0],
+      pf_lhs = eg.pf_lhs.push(ra),
+      pf_rhs = eg.pf_rhs.push(rb),
+      pf_rule = eg.pf_rule.push(rule_id),
     };
+    (eg2, true)
+  }
+};
 
-struct EgRebuildStep {
-    uf: UnionFind,
-    sl: [int],
-    pl: [int],
-    pr: [int],
-    pk: [int],
-    ch: bool,
-}
-
-struct EgProofStep {
-    good: bool,
-    l: int,
-    r: int,
-}
+// --- Congruence Closure & Bounded Equality Saturation ---
 
 /// Congruence-closure rebuild: re-canonicalizes children, rebuilds hash-cons slots, and merges
 /// congruent e-classes (logging `rule_id = 99`) until fixpoint or 16 passes.
-eg_rebuild(eg: EGraph) -> EGraph =
-    loop {
-        initial cur = eg;
-        initial merged_any = true;
-        initial guard = 0;
-        while merged_any && guard < 16;
-        local n = cur.node_op.len;
-        local mask = cur.ht_cap - 1;
-        local pass = loop {
-            initial i = 0;
-            initial uf = cur.uf;
-            initial c0s = cur.node_c0;
-            initial c1s = cur.node_c1;
-            initial slots = fill_ints(cur.ht_cap, -1);
-            initial pl = cur.pf_lhs;
-            initial pr = cur.pf_rhs;
-            initial pk = cur.pf_rule;
-            initial ch = false;
-            while i < n;
-            local op = eg_get(cur.node_op, i, 0);
-            local r0 = eg_get(c0s, i, -1);
-            local r1 = eg_get(c1s, i, -1);
-            local nc0 = if r0 >= 0 { uf_find_root(uf, r0) } else { -1 };
-            local nc1 = if r1 >= 0 { uf_find_root(uf, r1) } else { -1 };
-            local val = eg_get(cur.node_val, i, 0);
-            local c0s2 = if nc0 != r0 { eg_set(c0s, i, nc0) } else { c0s };
-            local c1s2 = if nc1 != r1 { eg_set(c1s, i, nc1) } else { c1s };
-            // Insert into fresh hash-cons table, merging if congruent e-node already present.
-            local start = eg_hash_node(op, nc0, nc1, val, mask);
-            local ins = loop {
-                initial off = 0;
-                initial hit = -1;
-                initial empty_s = -1;
-                initial done = false;
-                while off < cur.ht_cap && !done;
-                local s = bitAnd(start + off, mask);
-                local prev = eg_get(slots, s, -1);
-                if prev < 0 {
-                    hit' = -1; empty_s' = s; done' = true; off' = off + 1;
-                } else {
-                    local eq = eg_get(cur.node_op, prev, -1) == op
-                        && eg_get(c0s2, prev, -1) == nc0
-                        && eg_get(c1s2, prev, -1) == nc1
-                        && eg_get(cur.node_val, prev, 0) == val;
-                    hit' = if eq { prev } else { -1 };
-                    empty_s' = empty_s;
-                    done' = eq;
-                    off' = off + 1;
-                }
-            };
-            local upd = if ins.hit >= 0 {
-                local ca = uf_find_root(uf, eg_get(cur.node_cls, ins.hit, 0));
-                local cb = uf_find_root(uf, eg_get(cur.node_cls, i, 0));
-                if ca != cb {
-                    local ures = uf_union(uf, ca, cb);
-                    EgRebuildStep(uf: ures[0], sl: slots, pl: pl.push(ca), pr: pr.push(cb), pk: pk.push(99), ch: true)
-                } else {
-                    EgRebuildStep(uf: uf, sl: slots, pl: pl, pr: pr, pk: pk, ch: false)
-                }
-            } else if ins.empty_s >= 0 {
-                EgRebuildStep(uf: uf, sl: eg_set(slots, ins.empty_s, i), pl: pl, pr: pr, pk: pk, ch: false)
-            } else {
-                EgRebuildStep(uf: uf, sl: slots, pl: pl, pr: pr, pk: pk, ch: false)
-            };
-            uf' = upd.uf;
-            c0s' = c0s2;
-            c1s' = c1s2;
-            slots' = upd.sl;
-            pl' = upd.pl;
-            pr' = upd.pr;
-            pk' = upd.pk;
-            ch' = ch || upd.ch;
-            i' = i + 1;
-        };
-        cur' = EGraph(
-            uf: pass.uf,
-            node_op: cur.node_op,
-            node_c0: pass.c0s,
-            node_c1: pass.c1s,
-            node_val: cur.node_val,
-            node_cls: cur.node_cls,
-            ht_cap: cur.ht_cap,
-            ht_slots: pass.slots,
-            pf_lhs: pass.pl,
-            pf_rhs: pass.pr,
-            pf_rule: pass.pk,
-        );
-        merged_any' = pass.ch;
-        guard' = guard + 1;
-    }.cur;
+eg_rebuild(eg: EGraph) -> EGraph = loop {
+  initial .cur = eg;
+  initial merged_any = true;
+  initial guard = 0;
+  while merged_any && guard < 16;
+  pass = eg_rebuild_pass_raw(
+    cur.uf,
+    cur.node_op,
+    cur.node_c0,
+    cur.node_c1,
+    cur.node_val,
+    cur.node_cls,
+    cur.ht_cap,
+    cur.pf_lhs,
+    cur.pf_rhs,
+    cur.pf_rule,
+  );
+  cur' = cur with {
+    uf = pass[0],
+    node_c0 = pass[1],
+    node_c1 = pass[2],
+    ht_slots = pass[3],
+    pf_lhs = pass[4],
+    pf_rhs = pass[5],
+    pf_rule = pass[6],
+  };
+  merged_any' = pass[7];
+  guard' = guard + 1;
+}.cur;
 
-// Bounded algebraic equality saturation applying standard ring identities:
-//   Rule 1: `x + 0 -> x`, Rule 2: `x * 1 -> x`, Rule 3: `x * 0 -> 0`,
-//   Rule 4: `const(a) + const(b) -> const(a + b)`, Rule 5: `const(a) * const(b) -> const(a * b)`.
-eg_saturate_bounded(eg: EGraph, max_iters: int) -> EGraph =
-    loop {
-        initial iter = 0;
-        initial cur = eg_rebuild(eg);
-        initial changed = true;
-        while iter < max_iters && changed;
-        local n = cur.node_op.len;
-        // Build per-class constant map (`const_has[root] == 1 => const_val[root]`).
-        local cmap = loop {
-            initial i = 0;
-            initial has = fill_ints(cur.uf.parent.len, 0);
-            initial vals = fill_ints(cur.uf.parent.len, 0);
-            while i < n;
-            local op = eg_get(cur.node_op, i, 0);
-            local r = uf_find_root(cur.uf, eg_get(cur.node_cls, i, 0));
-            has' = if op == 0 { eg_set(has, r, 1) } else { has };
-            vals' = if op == 0 { eg_set(vals, r, eg_get(cur.node_val, i, 0)) } else { vals };
-            i' = i + 1;
-        };
-        local sweep = loop {
-            initial i = 0;
-            initial g = cur;
-            initial ch = false;
-            while i < n;
-            local op = eg_get(g.node_op, i, 0);
-            local cls = uf_find_root(g.uf, eg_get(g.node_cls, i, 0));
-            local c0 = eg_get(g.node_c0, i, -1);
-            local c1 = eg_get(g.node_c1, i, -1);
-            local r0 = if c0 >= 0 { uf_find_root(g.uf, c0) } else { -1 };
-            local r1 = if c1 >= 0 { uf_find_root(g.uf, c1) } else { -1 };
-            local h0 = r0 >= 0 && eg_get(cmap.has, r0, 0) == 1;
-            local h1 = r1 >= 0 && eg_get(cmap.has, r1, 0) == 1;
-            local v0 = if h0 { eg_get(cmap.vals, r0, 0) } else { 0 };
-            local v1 = if h1 { eg_get(cmap.vals, r1, 0) } else { 0 };
-            local applied = if op == 2 && h0 && h1 {
-                local a = eg_add_node(g, 0, -1, -1, v0 + v1);
-                if a[1] >= 0 { eg_union(a[0], cls, a[1], 4) } else { (a[0], false) }
-            } else if op == 3 && h0 && h1 {
-                local a = eg_add_node(g, 0, -1, -1, v0 * v1);
-                if a[1] >= 0 { eg_union(a[0], cls, a[1], 5) } else { (a[0], false) }
-            } else if op == 2 && h1 && v1 == 0 {
-                eg_union(g, cls, r0, 1)
-            } else if op == 2 && h0 && v0 == 0 {
-                eg_union(g, cls, r1, 1)
-            } else if op == 3 && h1 && v1 == 1 {
-                eg_union(g, cls, r0, 2)
-            } else if op == 3 && h0 && v0 == 1 {
-                eg_union(g, cls, r1, 2)
-            } else if op == 3 && ((h0 && v0 == 0) || (h1 && v1 == 0)) {
-                local a = eg_add_node(g, 0, -1, -1, 0);
-                if a[1] >= 0 { eg_union(a[0], cls, a[1], 3) } else { (a[0], false) }
-            } else {
-                (g, false)
-            };
-            g' = applied[0];
-            ch' = ch || applied[1];
-            i' = i + 1;
-        };
-        cur' = if sweep.ch { eg_rebuild(sweep.g) } else { sweep.g };
-        changed' = sweep.ch;
-        iter' = iter + 1;
-    }.cur;
+/// Applies standard algebraic ring identities to one e-node `i` using per-class constant tables.
+///
+/// Rules: `1: x+0->x`, `2: x*1->x`, `3: x*0->0`, `4: c(a)+c(b)->c(a+b)`, `5: c(a)*c(b)->c(a*b)`.
+local eg_apply_ring_rules(g: EGraph, i: int, cmap_has: [int], cmap_vals: [int]) -> (EGraph, bool) {
+  op = eg_get(g.node_op, i, 0);
+  cls = uf_find_root(g.uf, eg_get(g.node_cls, i, 0));
+  c0 = eg_get(g.node_c0, i, -1);
+  c1 = eg_get(g.node_c1, i, -1);
+  r0 = if c0 >= 0 { uf_find_root(g.uf, c0) } else { -1 };
+  r1 = if c1 >= 0 { uf_find_root(g.uf, c1) } else { -1 };
+  h0 = r0 >= 0 && eg_get(cmap_has, r0, 0) == 1;
+  h1 = r1 >= 0 && eg_get(cmap_has, r1, 0) == 1;
+  v0 = if h0 { eg_get(cmap_vals, r0, 0) } else { 0 };
+  v1 = if h1 { eg_get(cmap_vals, r1, 0) } else { 0 };
+  match op {
+    // Addition rules: constant folding, right-identity `x + 0`, left-identity `0 + x`.
+    2 -> if h0 && h1 {
+      a = eg_add_node(g, 0, -1, -1, v0 + v1);
+      if a[1] >= 0 { eg_union(a[0], cls, a[1], 4) } else { (a[0], false) }
+    } else if h1 && v1 == 0 { eg_union(g, cls, r0, 1) } else if h0 && v0 == 0 {
+      eg_union(g, cls, r1, 1)
+    } else { (g, false) },
+    // Multiplication rules: constant folding, unit identities `x * 1`/`1 * x`, zero annihilator.
+    3 -> if h0 && h1 {
+      a = eg_add_node(g, 0, -1, -1, v0 * v1);
+      if a[1] >= 0 { eg_union(a[0], cls, a[1], 5) } else { (a[0], false) }
+    } else if h1 && v1 == 1 { eg_union(g, cls, r0, 2) } else if h0 && v0 == 1 {
+      eg_union(g, cls, r1, 2)
+    } else if h0 && v0 == 0 || h1 && v1 == 0 {
+      a = eg_add_node(g, 0, -1, -1, 0);
+      if a[1] >= 0 { eg_union(a[0], cls, a[1], 3) } else { (a[0], false) }
+    } else { (g, false) },
+    _ -> (g, false),
+  }
+}
+
+/// Bounded algebraic equality saturation applying standard ring identities up to `max_iters` rounds.
+eg_saturate_bounded(eg: EGraph, max_iters: int) -> EGraph = loop {
+  initial iter = 0;
+  initial .cur = eg_rebuild(eg);
+  initial changed = true;
+  while iter < max_iters && changed;
+  n = cur.node_op.len;
+  // Index known constant value per canonical e-class root (`has[root] == 1`).
+  cmap = loop {
+    initial i = 0;
+    initial .has = fill_ints(cur.uf.parent.len, 0);
+    initial .vals = fill_ints(cur.uf.parent.len, 0);
+    while i < n;
+    op = eg_get(cur.node_op, i, 0);
+    r = uf_find_root(cur.uf, eg_get(cur.node_cls, i, 0));
+    has' = if op == 0 { eg_set(has, r, 1) } else { has };
+    vals' = if op == 0 { eg_set(vals, r, eg_get(cur.node_val, i, 0)) } else { vals };
+    i' = i + 1;
+  };
+  // Apply ring rewrite rules across all currently materialized e-nodes.
+  sweep = loop {
+    initial i = 0;
+    initial .g = cur;
+    initial .ch = false;
+    while i < n;
+    applied = eg_apply_ring_rules(g, i, cmap.has, cmap.vals);
+    g' = applied[0];
+    ch' = ch || applied[1];
+    i' = i + 1;
+  };
+  cur' = if sweep.ch { eg_rebuild(sweep.g) } else { sweep.g };
+  changed' = sweep.ch;
+  iter' = iter + 1;
+}.cur;
+
+// --- Extraction & Proof Verification Facade ---
 
 /// Knuth-Dijkstra bottom-up acyclic minimum-cost extractor (`#invalidClass` if unextractable).
-eg_extract_acyclic(eg: EGraph, target_cls: int, op_costs: [int]) -> ExtractPlan | #invalidClass = {
-    local n = eg.node_op.len;
-    if target_cls < 0 || target_cls >= n {
-        #invalidClass
-    } else {
-        local inf = 1000000000;
-        local cap = eg.uf.parent.len;
-        local run = loop {
-            initial round = 0;
-            initial best_c = fill_ints(cap, inf);
-            initial best_n = fill_ints(cap, -1);
-            initial changed = true;
-            while round < n + 1 && changed;
-            local pass = loop {
-                initial i = 0;
-                initial bc = best_c;
-                initial bn = best_n;
-                initial ch = false;
-                while i < n;
-                local op = eg_get(eg.node_op, i, 0);
-                local base_cost = eg_get(op_costs, op, 1);
-                local c0 = eg_get(eg.node_c0, i, -1);
-                local c1 = eg_get(eg.node_c1, i, -1);
-                local cost0 = if c0 >= 0 { eg_get(bc, uf_find_root(eg.uf, c0), inf) } else { 0 };
-                local cost1 = if c1 >= 0 { eg_get(bc, uf_find_root(eg.uf, c1), inf) } else { 0 };
-                local total = if cost0 >= inf || cost1 >= inf { inf } else { base_cost + cost0 + cost1 };
-                local root = uf_find_root(eg.uf, eg_get(eg.node_cls, i, 0));
-                local cur_c = eg_get(bc, root, inf);
-                local better = total < cur_c;
-                bc' = if better { eg_set(bc, root, total) } else { bc };
-                bn' = if better { eg_set(bn, root, i) } else { bn };
-                ch' = ch || better;
-                i' = i + 1;
-            };
-            best_c' = pass.bc;
-            best_n' = pass.bn;
-            changed' = pass.ch;
-            round' = round + 1;
-        };
-        local root = uf_find_root(eg.uf, target_cls);
-        local bn = eg_get(run.best_n, root, -1);
-        if bn < 0 {
-            #invalidClass
-        } else {
-            ExtractPlan(
-                best_node: bn,
-                best_cost: eg_get(run.best_c, root, inf),
-                best_op: eg_get(eg.node_op, bn, 0),
-                best_val: eg_get(eg.node_val, bn, 0),
-            )
-        }
-    }
+eg_extract_acyclic(eg: EGraph, target_cls: int, op_costs: [int]) -> ExtractPlan
+  | #invalidClass = if target_cls < 0 || target_cls >= eg.node_op.len { #invalidClass } else {
+  costs = eg_extract_fixpoint_raw(eg.uf, eg.node_op, eg.node_c0, eg.node_c1, eg.node_cls, op_costs);
+  root = uf_find_root(eg.uf, target_cls);
+  bn = eg_get(costs[1], root, -1);
+  if bn < 0 { #invalidClass } else {
+    ExtractPlan(
+      best_node: bn,
+      best_cost: eg_get(costs[0], root, 1000000000),
+      best_op: eg_get(eg.node_op, bn, 0),
+      best_val: eg_get(eg.node_val, bn, 0),
+    )
+  }
 };
 
 /// Independent `O(|cert|)` proof-forest verifier (zero trust in e-graph internals).
-/// Steps: `0=Refl(a==b)`, `1=Rule(a,b,id 1..=99)`, `2=Sym(ref)`, `3=Trans(s1,s2)`.
-eg_verify_proof_cert(cert: ProofForestCert) -> bool = {
-    local m = cert.step_kinds.len;
-    if m < 1 || cert.step_a.len != m || cert.step_b.len != m || cert.step_aux.len != m {
-        false
-    } else {
-        local run = loop {
-            initial i = 0;
-            initial proven_l: [int] = [];
-            initial proven_r: [int] = [];
-            initial ok = true;
-            while i < m && ok;
-            local k = eg_get(cert.step_kinds, i, -1);
-            local a = eg_get(cert.step_a, i, -1);
-            local b = eg_get(cert.step_b, i, -1);
-            local aux = eg_get(cert.step_aux, i, -1);
-            local st = if k == 0 {
-                EgProofStep(good: a == b && a >= 0, l: a, r: b)
-            } else if k == 1 {
-                EgProofStep(good: a >= 0 && b >= 0 && aux >= 1 && aux <= 99, l: a, r: b)
-            } else if k == 2 {
-                if a >= 0 && a < i {
-                    EgProofStep(good: true, l: eg_get(proven_r, a, -1), r: eg_get(proven_l, a, -1))
-                } else {
-                    EgProofStep(good: false, l: -1, r: -1)
-                }
-            } else if k == 3 {
-                if a >= 0 && a < i && b >= 0 && b < i {
-                    local r1 = eg_get(proven_r, a, -1);
-                    local l2 = eg_get(proven_l, b, -2);
-                    EgProofStep(good: r1 == l2, l: eg_get(proven_l, a, -1), r: eg_get(proven_r, b, -1))
-                } else {
-                    EgProofStep(good: false, l: -1, r: -1)
-                }
-            } else {
-                EgProofStep(good: false, l: -1, r: -1)
-            };
-            proven_l' = proven_l.push(st.l);
-            proven_r' = proven_r.push(st.r);
-            ok' = st.good;
-            i' = i + 1;
-        };
-        run.ok
-            && eg_get(run.proven_l, m - 1, -1) == cert.goal_lhs
-            && eg_get(run.proven_r, m - 1, -1) == cert.goal_rhs
-    }
-};
+eg_verify_proof_cert(cert: ProofForestCert) -> bool = eg_verify_proof_raw(
+  cert.step_kinds,
+  cert.step_a,
+  cert.step_b,
+  cert.step_aux,
+  cert.goal_lhs,
+  cert.goal_rhs,
+);

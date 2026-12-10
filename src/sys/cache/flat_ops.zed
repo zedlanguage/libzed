@@ -1,0 +1,103 @@
+// Low-level flat-array helpers and open-addressed hash-table slot scanners for
+// `src.sys.cache` (`src.sys.cache.flat_ops`, `PortCaps = []`).
+//
+// Imported by the public `src.sys.cache` facade. All array updates use
+// `else #outOfBounds -> []` after bounds checks so Perceus maintains unique `RC = 1`
+// in-place buffer reuse.
+
+/// Bounds-checked integer array read returning `def` when `idx` lies outside `0..<xs.len`.
+c_get(xs: [int], idx: int, def: int) -> int = xs[idx] else #outOfBounds -> def;
+
+/// Bounds-checked in-place integer array update preserving Perceus `RC = 1` reuse
+/// via `else #outOfBounds -> []`.
+c_set(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Rounds `n` up to the smallest power of two `>= max(8, n)`.
+c_next_pow2(n: int) -> int = loop {
+  initial .p = 8;
+  while p < n;
+  p' = p * 2;
+}.p;
+
+/// Computes the initial linear-probe slot index in `0..<cap` for a 120-bit `(k_lo, k_hi)`
+/// key pair using power-of-two masking (`cap - 1`) and builtin `abs`.
+flat_slot_start(k_lo: int, k_hi: int, cap: int) -> int {
+  mask = cap - 1;
+  mix = bitXor(k_lo, k_hi * 31 + 17);
+  bitAnd(abs(mix), mask)
+}
+
+/// Scans open-addressed probe chain from `flat_slot_start` to locate either an existing
+/// occupied slot for `(k_lo, k_hi)` or the first reusable tombstone / empty slot.
+/// Returns `(found_slot, target_idx, existed)`: `found_slot` is `false` only if the table
+/// is completely full with zero empty or tombstone entries.
+flat_scan_insert_slot(states: [int], keys_lo: [int], keys_hi: [int], cap: int, k_lo: int, k_hi: int) -> (
+  bool,
+  int,
+  bool,
+) {
+  mask = cap - 1;
+  start = flat_slot_start(k_lo, k_hi, cap);
+  // Track both the chosen destination slot and the earliest tombstone seen on the chain.
+  scan = loop {
+    initial off = 0;
+    initial .has_target = false;
+    initial .target = 0;
+    initial .has_tomb = false;
+    initial .first_tomb = 0;
+    initial .existed = false;
+    initial done = false;
+    while off < cap && !done;
+    s = bitAnd(start + off, mask);
+    st = c_get(states, s, 0);
+    if st == 0 {
+      // Empty slot ends the probe chain; prefer an earlier tombstone if one exists.
+      has_target' = true;
+      target' = if has_tomb { first_tomb } else { s };
+      done' = true;
+    } else if st == 1 && c_get(keys_lo, s, 0) == k_lo && c_get(keys_hi, s, 0) == k_hi {
+      // Existing live entry found: overwrite in place.
+      has_target' = true;
+      target' = s;
+      existed' = true;
+      done' = true;
+    } else if st == 2 && !has_tomb {
+      // Remember the first tombstone encountered in case the key is absent.
+      has_tomb' = true;
+      first_tomb' = s;
+    };
+    off' = off + 1;
+  };
+  if scan.has_target { (true, scan.target, scan.existed) } else if scan.has_tomb {
+    (true, scan.first_tomb, false)
+  } else { (false, 0, false) }
+}
+
+/// Scans the open-addressed probe chain for `(k_lo, k_hi)`, returning its occupied slot
+/// index or `#notFound` if an empty slot terminates the chain first.
+flat_scan_delete_slot(states: [int], keys_lo: [int], keys_hi: [int], cap: int, k_lo: int, k_hi: int) -> int
+  | #notFound {
+  mask = cap - 1;
+  start = flat_slot_start(k_lo, k_hi, cap);
+  st = loop {
+    initial off = 0;
+    initial .found = false;
+    initial .slot = 0;
+    initial done = false;
+    while off < cap && !done;
+    s = bitAnd(start + off, mask);
+    cell = c_get(states, s, 0);
+    if cell == 0 {
+      // Empty slot proves the key is not present anywhere further along the chain.
+      done' = true;
+    } else if cell == 1 && c_get(keys_lo, s, 0) == k_lo && c_get(keys_hi, s, 0) == k_hi {
+      found' = true;
+      slot' = s;
+      done' = true;
+    };
+    off' = off + 1;
+  };
+  if st.found { st.slot } else { #notFound }
+}

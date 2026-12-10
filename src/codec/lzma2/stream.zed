@@ -1,0 +1,209 @@
+// LZMA2 chunk-framing decoder and canonical 64 KiB encoder (`libzed::codec::lzma2::stream`).
+//
+// Parses the LZMA2 control-byte stream (`0x00` EOP, `0x01`/`0x02` uncompressed stored chunks,
+// `0x80..=0xFF` LZMA1 range-coded chunks with modes `0..=3` for state/property/dict resets),
+// and encodes canonical 64 KiB uncompressed LZMA2 chunk streams. Pure (`PortCaps = []`).
+
+import src.codec.crc.{
+  codec_append_slice,
+  codec_empty,
+  codec_fill,
+  codec_get_u8,
+  codec_push_u16_be,
+  codec_u16_be,
+};
+
+import src.codec.lzma2.chunk.{lz_decode_chunk_raw};
+
+/// Decodes the optional LZMA1 properties byte (`0..=224`) into `(lc, lp, pb)` when `need_props`.
+///
+/// Validates `pb_raw < 225` and `lc + lp <= 4` as required by the `.xz` LZMA2 specification.
+local lz2_parse_props(data: [int], prop_pos: int, need_props: bool, cur_props: (int, int, int)) -> (
+  int,
+  int,
+  int,
+)
+  | #badXz = if !need_props {
+  // Modes 0 and 1 reuse the `(lc, lp, pb)` tuple established by a prior chunk.
+  cur_props
+} else {
+  pb_raw = codec_get_u8(data, prop_pos);
+  // Standard LZMA properties encoding: `pb_raw = (pb * 5 + lp) * 9 + lc`.
+  n_pb = pb_raw div 45;
+  rem_p = pb_raw mod 45;
+  n_lp = rem_p div 9;
+  n_lc = rem_p mod 9;
+  // Reject out-of-range bytes or literal-context exponents exceeding 4 (`768 << 4`).
+  if pb_raw >= 225 || n_lc + n_lp > 4 { #badXz } else { (n_lc, n_lp, n_pb) }
+};
+
+/// Decodes one LZMA1 compressed LZMA2 chunk (`ctrl` in `0x80..=0xFF`, `mode` in `0..=3`).
+///
+/// `lz_st` bundles persistent LZMA1 state `(props, has_props, probs, lstate, reps)`.
+/// Modes: `0` continue, `1` reset state/probs, `2` reset + new props, `3` reset + props + dict.
+/// Returns `(next_pos, next_out, next_dict_start, next_lz_st)` or `#badXz` / `#limitExceeded`.
+local lz2_step_lzma(
+  data: [int],
+  pos: int,
+  out: [int],
+  dict_start: int,
+  need_dict_reset: bool,
+  lz_st: ((int, int, int), bool, [int], int, (int, int, int, int)),
+  ctrl: int,
+  max_out: int,
+) -> (int, [int], int, ((int, int, int), bool, [int], int, (int, int, int, int))) | #badXz | #limitExceeded {
+  // Bits 5..6 of `ctrl` encode the reset mode (`0..=3`); modes 2 and 3 carry a properties byte.
+  mode = bitAnd(shr(ctrl, 5), 3);
+  need_props = mode >= 2;
+  hdr_len = if need_props { 6 } else { 5 };
+  if pos + hdr_len > data.len || !need_props && !lz_st[1] || need_dict_reset && mode < 3 { #badXz } else {
+    // Uncompressed size is 21 bits (`(ctrl & 31) << 16 | ulen16`) + 1; compressed is `clen16 + 1`.
+    ulen = bitOr(shl(bitAnd(ctrl, 31), 16), codec_u16_be(data, pos + 1)) + 1;
+    clen = codec_u16_be(data, pos + 3) + 1;
+    if pos + hdr_len + clen > data.len { #badXz } else if out.len + ulen > max_out {
+      // Enforce fail-closed output budget before running the range decoder.
+      #limitExceeded
+    } else {
+      match lz2_parse_props(data, pos + 5, need_props, lz_st[0]) {
+        #badXz -> #badXz,
+        np -> {
+          n_ds = if mode == 3 { out.len } else { dict_start };
+          reset_st = mode >= 1;
+          // Allocate/reset flat probability table (`1847 + (768 << (lc + lp))` at 1024).
+          n_probs = if reset_st { codec_fill(1847 + shl(768, max(0, np[0] + np[1])), 1024) } else {
+            lz_st[2]
+          };
+          c_pos = pos + hdr_len;
+          cp0 = if c_pos >= 0 { c_pos } else { 0 };
+          cl0 = if clen >= 0 { clen } else { 0 };
+          ul0 = if ulen >= 0 { ulen } else { 0 };
+          st0 = if reset_st { 0 } else { lz_st[3] };
+          reps0 = if reset_st { (0, 0, 0, 0) } else { lz_st[4] };
+          match lz_decode_chunk_raw(
+            data,
+            cp0,
+            cl0,
+            ul0,
+            np[0],
+            np[1],
+            np[2],
+            n_probs,
+            out,
+            n_ds,
+            st0,
+            reps0,
+          ) {
+            #badXz -> #badXz,
+            res -> (pos + hdr_len + clen, res[1], n_ds, (np, true, res[0], res[2], res[3])),
+          }
+        },
+      }
+    }
+  }
+}
+
+/// Decodes one uncompressed LZMA2 stored chunk (`ctrl == 0x01` dict reset or `0x02` continue).
+///
+/// Reads the 16-bit big-endian `ulen - 1` length, validates `max_out`, and appends literal bytes.
+local lz2_step_stored(
+  data: [int],
+  pos: int,
+  out: [int],
+  dict_start: int,
+  need_dict_reset: bool,
+  ctrl: int,
+  max_out: int,
+) -> (int, [int], int) | #badXz | #limitExceeded = if pos + 3 > data.len || ctrl == 2 && need_dict_reset {
+  // Control byte `0x02` is illegal before an initial dictionary reset (`0x01` or `mode 3`).
+  #badXz
+} else {
+  ulen = codec_u16_be(data, pos + 1) + 1;
+  if pos + 3 + ulen > data.len { #badXz } else if out.len + ulen > max_out { #limitExceeded } else {
+    // `ctrl == 1` starts a fresh dictionary at `out.len`; `ctrl == 2` keeps `dict_start`.
+    ds = if ctrl == 1 { out.len } else { dict_start };
+    (pos + 3 + ulen, codec_append_slice(out, data, pos + 3, ulen), ds)
+  }
+};
+
+/// Decodes an LZMA2 stream (`0x01`/`0x02` stored and `0x80..=0xFF` LZMA1 chunks) up to `max_out`.
+///
+/// Returns `(decoded_bytes, next_pos_after_0x00_eop)` on success, `#badXz` on malformed control
+/// bytes or range-coding errors, and `#limitExceeded` if output exceeds `max_out`.
+lzma2_decode_raw(data: [int], start_pos: int, max_out: int) -> ([int], int) | #badXz | #limitExceeded {
+  // Error codes inside loop state: `0 = ok`, `1 = #badXz`, `2 = #limitExceeded`.
+  init_lz = ((3, 0, 2), false, codec_empty(), 0, (0, 0, 0, 0));
+  fin = loop {
+    initial .pos = start_pos;
+    initial .out = codec_empty();
+    initial dict_start = 0;
+    initial need_dict_reset = true;
+    initial lz_st = init_lz;
+    initial done = false;
+    initial .err = 0;
+    while !done && err == 0;
+    if pos >= data.len {
+      // Truncated stream: missing mandatory `0x00` EOP control byte.
+      err' = 1;
+    } else {
+      ctrl = codec_get_u8(data, pos);
+      if ctrl == 0 {
+        // `0x00`: LZMA2 end-of-payload marker terminates the stream cleanly.
+        pos' = pos + 1;
+        done' = true;
+      } else if ctrl is int[1..=2] {
+        // `0x01` (dict reset) or `0x02` (continue): uncompressed stored chunk (`<= 64 KiB`).
+        match lz2_step_stored(data, pos, out, dict_start, need_dict_reset, ctrl, max_out) {
+          #badXz -> {
+            err' = 1;
+          },
+          #limitExceeded -> {
+            err' = 2;
+          },
+          st -> {
+            pos' = st[0];
+            out' = st[1];
+            dict_start' = st[2];
+            need_dict_reset' = false;
+          },
+        }
+      } else if ctrl >= 128 {
+        // `0x80..=0xFF`: LZMA1 range-coded chunk with optional state/prop/dict resets.
+        match lz2_step_lzma(data, pos, out, dict_start, need_dict_reset, lz_st, ctrl, max_out) {
+          #badXz -> {
+            err' = 1;
+          },
+          #limitExceeded -> {
+            err' = 2;
+          },
+          st -> {
+            pos' = st[0];
+            out' = st[1];
+            dict_start' = st[2];
+            need_dict_reset' = false;
+            lz_st' = st[3];
+          },
+        }
+      } else {
+        // Reserved control bytes `0x03..=0x7F` fail closed.
+        err' = 1;
+      }
+    }
+  };
+  // Map loop error code back to the typed LZMA2 error union.
+  match fin.err { 1 -> #badXz, 2 -> #limitExceeded, _ -> (fin.out, fin.pos) }
+}
+
+/// Canonical `O(N)` LZMA2 encoder emitting 64 KiB uncompressed chunks (`0x01`/`0x02`) + `0x00` EOP.
+///
+/// First chunk carries `0x01` (dictionary reset); subsequent chunks carry `0x02` (continue).
+lzma2_encode_chunks_raw(data: [int]) -> [int] = loop {
+  initial p = 0;
+  initial .out = codec_empty();
+  while p < data.len;
+  // Each LZMA2 uncompressed chunk carries `1..=65536` bytes (`clen - 1` stored as u16 BE).
+  clen = min(data.len - p, 65536);
+  ctrl = if p == 0 { 1 } else { 2 };
+  hdr = codec_push_u16_be(out.push(ctrl), clen - 1);
+  out' = codec_append_slice(hdr, data, p, clen);
+  p' = p + clen;
+}.out.push(0);

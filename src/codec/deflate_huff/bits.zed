@@ -1,0 +1,100 @@
+// LSB-first RFC 1951 bit-stream primitives (`libzed::codec::deflate_huff::bits`, `PortCaps = []`).
+//
+// Operates on raw `(data, pos, buf, cnt)` reader tuples and `(out, buf, cnt)` writer tuples so
+// higher-level DEFLATE Huffman decoders can consume and emit arbitrary-width LSB-first bitfields
+// without depending on the public facade structs in `src.codec.deflate_huff`.
+
+import src.codec.crc.{codec_get_u8};
+
+/// Refills an LSB-first bit-reader state until at least `need` bits reside in `buf`.
+///
+/// Bytes are shifted into the high end of `buf` at offset `cnt`, incrementing `cnt` by `8` per
+/// byte read. Returns `(next_pos, next_buf, next_cnt)` on success or `#badDeflate` on premature EOF.
+def_br_fill_raw(data: [int], pos: int, buf: int, cnt: int, need: int) -> (int, int, int) | #badDeflate {
+  // Pull whole bytes from `data` while fewer than `need` bits are buffered and no EOF occurred.
+  st = loop {
+    initial .p = pos;
+    initial .b = buf;
+    initial .c = cnt;
+    initial .err = false;
+    while c < need && !err;
+    if p >= data.len {
+      // Stream ended before supplying `need` bits; abort refill cleanly.
+      err' = true;
+    } else {
+      // Clamp shift distance to non-negative before merging the next byte above existing bits.
+      s = max(0, c);
+      b' = bitOr(b, shl(codec_get_u8(data, p), s));
+      p' = p + 1;
+      c' = c + 8;
+    };
+  };
+  if st.err { #badDeflate } else { (st.p, st.b, st.c) }
+}
+
+/// Reads `k` LSB-first bits from `(data, pos, buf, cnt)`, returning `(next_pos, next_buf, next_cnt, val)`.
+///
+/// Returns `(pos, buf, cnt, 0)` immediately when `k <= 0`, or `#badDeflate` if `data` runs short.
+def_br_bits_raw(data: [int], pos: int, buf: int, cnt: int, k: int) -> (int, int, int, int)
+  | #badDeflate = if k <= 0 { (pos, buf, cnt, 0) } else {
+  match def_br_fill_raw(data, pos, buf, cnt, k) {
+    #badDeflate -> #badDeflate,
+    r -> {
+      // Mask out the low `k` bits and shift the bit reservoir right to consume them.
+      mask = shl(1, k) - 1;
+      val = bitAnd(r[1], mask);
+      (r[0], shr(r[1], k), r[2] - k, val)
+    },
+  }
+};
+
+/// Drops `cnt mod 8` residual bits to advance the reader to the next byte boundary.
+///
+/// Used before reading uncompressed stored-block headers and when computing the stream end offset.
+def_br_align_raw(buf: int, cnt: int) -> (int, int) {
+  drop = max(0, cnt mod 8);
+  (shr(buf, drop), cnt - drop)
+}
+
+/// Computes the exact logical byte cursor corresponding to `(pos, cnt)`.
+///
+/// Subtracts whole unconsumed bytes still parked inside the bit buffer from the raw byte cursor.
+def_br_byte_pos_raw(pos: int, cnt: int) -> int = pos - cnt div 8;
+
+/// Appends the low `k` bits of `bits` into the LSB-first writer accumulator `(out, buf, cnt)`.
+///
+/// Emits complete 8-bit octets in LSB-first order whenever `cnt >= 8`, returning `(out, buf, cnt)`.
+def_bw_put_raw(out_in: [int], buf_in: int, cnt_in: int, bits: int, k: int) -> ([int], int, int) {
+  // Shift incoming bits above existing buffered bits, then drain every full byte to `out`.
+  c0 = max(0, cnt_in);
+  st = loop {
+    initial .out = out_in;
+    initial .b = bitOr(buf_in, shl(bits, c0));
+    initial .c = cnt_in + k;
+    while c >= 8;
+    out' = out.push(bitAnd(b, 255));
+    b' = shr(b, 8);
+    c' = c - 8;
+  };
+  (st.out, st.b, st.c)
+}
+
+/// Flushes any remaining partial byte (`cnt > 0`) zero-padded in the high bits to `out`.
+def_bw_flush_raw(out: [int], buf: int, cnt: int) -> [int] = if cnt > 0 { out.push(bitAnd(buf, 255)) } else {
+  out
+};
+
+/// Reverses the low `k` bits of `code`.
+///
+/// RFC 1951 Huffman codes are packed MSB-first onto an otherwise LSB-first bitstream, so encoders
+/// bit-reverse each canonical codeword before calling `def_bw_put_raw`.
+def_bit_rev_raw(code: int, k: int) -> int = loop {
+  initial i = 0;
+  initial src = code;
+  initial .dst = 0;
+  while i < k;
+  // Shift the lowest bit of `src` into the accumulating reversed result `dst`.
+  dst' = bitOr(shl(dst, 1), bitAnd(src, 1));
+  src' = shr(src, 1);
+  i' = i + 1;
+}.dst;

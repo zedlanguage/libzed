@@ -1,0 +1,175 @@
+// Pure `O(K + E)` non-overlapping edit conflict solver and 8-bit LSD radix permutation
+// (`src.text.diag.fix_plan`, `PortCaps = []`).
+//
+// Operates strictly on flat parallel arrays `(e_files, e_starts, e_ends, e_cands)`
+// passed from `src.text.diag` so zero module cycles exist. Every in-place `.set(...)`
+// uses `else #outOfBounds -> []` so Perceus preserves unique `RC = 1` buffer reuse.
+
+/// Tests whether two half-open edit intervals `[a0, a1)` and `[b0, b1)` in the same file
+/// conflict, catching both overlapping ranges and identical zero-width insertions `[p, p)`.
+interval_conflicts(a0: int, a1: int, b0: int, b1: int) -> bool {
+  a_pt = a0 == a1;
+  b_pt = b0 == b1;
+  if a_pt && b_pt {
+    // Two zero-width point insertions conflict iff they target the exact same offset.
+    a0 == b0
+  } else if a_pt {
+    // A point insertion conflicts with a non-empty edit when inside `[b0, b1)`.
+    a0 >= b0 && a0 < b1
+  } else if b_pt {
+    // Symmetric case: point insertion `b0` inside `[a0, a1)`.
+    b0 >= a0 && b0 < a1
+  } else {
+    // Standard half-open interval intersection test.
+    a0 < b1 && b0 < a1
+  }
+}
+
+/// Allocates an `[int]` array of length `n` filled with `val` (`[]` when `n <= 0`).
+diag_fill_ints(n: int, val: int) -> [int] = loop {
+  initial i = 0;
+  initial .out: [int] = [];
+  while i < n;
+  out' = out.push(val);
+  i' = i + 1;
+}.out;
+
+/// Allocates a `[bool]` array of length `n` filled with `val` (`[]` when `n <= 0`).
+diag_fill_bools(n: int, val: bool) -> [bool] = loop {
+  initial i = 0;
+  initial .out: [bool] = [];
+  while i < n;
+  out' = out.push(val);
+  i' = i + 1;
+}.out;
+
+/// Executes one stable 8-bit LSD counting-sort pass on permutation `ord` using byte
+/// digit `(keys[eid] >> shift) & 0xFF` (`O(N + 256)` time, Perceus `RC = 1` updates).
+local diag_radix_pass(keys: [int], ord: [int], shift: int[0..]) -> [int] {
+  n = ord.len;
+  // Phase 1: histogram of the 256 possible byte buckets for this shift position.
+  counts = loop {
+    initial i = 0;
+    initial .c = diag_fill_ints(256, 0);
+    while i < n;
+    k = keys[ord[i] else #outOfBounds -> 0] else #outOfBounds -> 0;
+    b = bitAnd(shr(k, shift), 255);
+    cur = c[b] else #outOfBounds -> 0;
+    c' = c.set(b, cur + 1) else #outOfBounds -> [];
+    i' = i + 1;
+  }.c;
+  // Phase 2: exclusive prefix sums converting bucket counts into output start offsets.
+  starts = loop {
+    initial b = 0;
+    initial sum = 0;
+    initial .pos = diag_fill_ints(256, 0);
+    while b < 256;
+    cnt = counts[b] else #outOfBounds -> 0;
+    pos' = pos.set(b, sum) else #outOfBounds -> [];
+    sum' = sum + cnt;
+    b' = b + 1;
+  }.pos;
+  // Phase 3: stable scatter into `out` preserving relative order within each bucket.
+  loop {
+    initial i = 0;
+    initial pos = starts;
+    initial .out = diag_fill_ints(n, 0);
+    while i < n;
+    eid = ord[i] else #outOfBounds -> 0;
+    k = keys[eid] else #outOfBounds -> 0;
+    b = bitAnd(shr(k, shift), 255);
+    dst = pos[b] else #outOfBounds -> 0;
+    out' = out.set(dst, eid) else #outOfBounds -> [];
+    pos' = pos.set(b, dst + 1) else #outOfBounds -> [];
+    i' = i + 1;
+  }.out
+}
+
+/// Stably sorts index permutation `order` by non-negative `keys[order[i]]` using an
+/// 8-bit LSD radix sort across as many byte passes as required by `max(keys)` (`O(E)`).
+diag_radix_sort_order(keys: [int], order: [int]) -> [int] {
+  n = order.len;
+  if n <= 1 { order } else {
+    // Determine the maximum key so we stop as soon as all higher bytes are zero.
+    hi = loop {
+      initial i = 0;
+      initial .mx = 0;
+      while i < n;
+      k = keys[order[i] else #outOfBounds -> 0] else #outOfBounds -> 0;
+      mx' = max(mx, k);
+      i' = i + 1;
+    }.mx;
+    // Run one stable 8-bit pass per significant byte (always at least pass 0).
+    loop {
+      initial shift: int[0..] = 0;
+      initial rem = hi;
+      initial .ord = order;
+      while rem > 0 || shift == 0;
+      ord' = diag_radix_pass(keys, ord, shift);
+      rem' = shr(rem, 8);
+      shift' = shift + 8;
+    }.ord
+  }
+}
+
+/// Runs the two-pass `(file, start)` stable radix sort followed by a single `O(E)`
+/// sweep over flattened candidate edits, returning a boolean mask `cand_ok[0..<num_cands]`
+/// where `true` means the candidate repair has zero cross-repair or self-overlap conflicts.
+diag_sweep_conflicts(
+  num_cands: int,
+  e_files: [int],
+  e_starts: [int],
+  e_ends: [int],
+  e_cands: [int],
+) -> [bool] {
+  num_edits = e_files.len;
+  // Build identity edit permutation `[0, 1, ..., num_edits - 1]`.
+  init_ord = loop {
+    initial i = 0;
+    initial .out: [int] = [];
+    while i < num_edits;
+    out' = out.push(i);
+    i' = i + 1;
+  }.out;
+  // Stable two-pass radix sort: secondary key `start`, then primary key `file`.
+  by_start = diag_radix_sort_order(e_starts, init_ord);
+  sorted_ord = diag_radix_sort_order(e_files, by_start);
+  // Linear sweep tracking the current surviving active interval per file.
+  loop {
+    initial idx = 0;
+    initial .cand_ok = diag_fill_bools(num_cands, true);
+    initial act_active = false;
+    initial act_file = 0;
+    initial act_s = 0;
+    initial act_e = 0;
+    initial act_cand = 0;
+    while idx < num_edits;
+    eid = sorted_ord[idx] else #outOfBounds -> 0;
+    c = e_cands[eid] else #outOfBounds -> 0;
+    alive = c >= 0 && c < num_cands && (cand_ok[c] else #outOfBounds -> false);
+    f = e_files[eid] else #outOfBounds -> 0;
+    s = e_starts[eid] else #outOfBounds -> 0;
+    e = e_ends[eid] else #outOfBounds -> 0;
+    same_f = alive && act_active && f == act_file;
+    clash = same_f && interval_conflicts(act_s, act_e, s, e);
+    self_clash = clash && c == act_cand;
+    if clash {
+      // Reject conflicting candidate in place (`alive` guarantees `0 <= c < num_cands`).
+      cand_ok' = cand_ok.set(c, false) else #outOfBounds -> [];
+    };
+    if alive {
+      if self_clash {
+        // Disqualifying the active candidate itself clears the active interval.
+        act_active' = false;
+      } else if !clash {
+        // Non-clashing edit advances the active interval frontier.
+        act_active' = true;
+        act_file' = f;
+        act_s' = s;
+        act_e' = e;
+        act_cand' = c;
+      };
+    };
+    idx' = idx + 1;
+  }.cand_ok
+}

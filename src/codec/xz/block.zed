@@ -1,0 +1,212 @@
+// `.xz` v1.0.4 block, index, and stream-footer decoder (`libzed::codec::xz::block`, `PortCaps = []`).
+//
+// Parses `.xz` block headers (CRC-32, optional compressed/uncompressed VLIs, single LZMA2 filter
+// `0x21` with validated dictionary property `<= 40`, zero header padding), decodes LZMA2 payloads,
+// verifies block padding and integrity checks, and validates the stream index, footer CRC-32,
+// backward size, stream flags, `"YZ"` magic, and trailing 4-byte zero stream padding. Zero cycles.
+
+import src.codec.crc.{codec_get_u8, codec_u32_le, crc32_ieee_slice};
+
+import src.codec.lzma2.{lzma2_decode};
+
+import src.codec.xz.vli_check.{xz_check_size, xz_read_vli, xz_verify_block_check, xz_verify_pad_zeros};
+
+/// Reads an optional block-header VLI when `present` is `true`, or returns `(pos, #none)`.
+local xz_read_opt_vli(data: [int], pos: int[0..], h_lim: int[0..], present: bool) -> (
+  int[0..],
+  int[0..] | #none,
+)
+  | #badXz = if !present { (pos, #none) } else {
+  match xz_read_vli(data, pos, h_lim) { #badXz -> #badXz, r -> (r[0], r[1]) }
+};
+
+/// Parses and validates an `.xz` block header of length `hdr_len` starting at `pos`.
+///
+/// Checks header CRC-32, single-filter LZMA2 descriptor (`id = 0x21`, `prop_size = 1`,
+/// `dict_prop <= 40`), zero reserved flags, and zero header padding. Returns
+/// `(opt_decl_comp, opt_decl_uncomp)` or `#badXz` / `#corruptChecksum`.
+local xz_parse_block_header(data: [int], pos: int[0..], hdr_len: int[0..]) -> (
+  int[0..] | #none,
+  int[0..] | #none,
+)
+  | #badXz
+  | #corruptChecksum = if pos + hdr_len > data.len { #badXz } else if crc32_ieee_slice(data, pos, hdr_len - 4)
+  != codec_u32_le(data, pos + hdr_len - 4) {
+  // Last 4 bytes of every block header hold its little-endian IEEE CRC-32.
+  #corruptChecksum
+} else {
+  bflags = codec_get_u8(data, pos + 1);
+  n_filters = bitAnd(bflags, 3) + 1;
+  // Reject reserved bits `2..=5` (`0x3C`) or filter chains other than a single LZMA2 filter.
+  if bitAnd(bflags, 60) != 0 || n_filters != 1 { #badXz } else {
+    h_lim = pos + hdr_len - 4;
+    h_lim_nn = if h_lim >= 0 { h_lim } else { 0 };
+    // Read optional compressed size (bit 6 = 0x40) and uncompressed size (bit 7 = 0x80).
+    match xz_read_opt_vli(data, pos + 2, h_lim_nn, bitAnd(bflags, 64) != 0) {
+      #badXz -> #badXz,
+      cv -> match xz_read_opt_vli(data, cv[0], h_lim_nn, bitAnd(bflags, 128) != 0) {
+        #badXz -> #badXz,
+        uv -> {
+          p2 = uv[0];
+          // Expect LZMA2 filter ID `0x21` (33), prop_size=1, dict_prop <= 40, 0-pad.
+          if p2 + 3 > h_lim_nn
+            || codec_get_u8(data, p2) != 33
+            || codec_get_u8(data, p2 + 1) != 1
+            || codec_get_u8(data, p2 + 2) > 40
+            || !xz_verify_pad_zeros(data, p2 + 3, h_lim_nn - (p2 + 3)) { #badXz } else { (cv[1], uv[1]) }
+        },
+      },
+    }
+  }
+};
+
+/// Checks decoded `(comp_len, uncomp_len)` against optional block-header declarations.
+local xz_sizes_match(
+  decl_comp: int[0..] | #none,
+  decl_uncomp: int[0..] | #none,
+  comp_len: int,
+  uncomp_len: int,
+) -> bool {
+  c_ok = match decl_comp { #none -> true, dc -> comp_len == dc };
+  u_ok = match decl_uncomp { #none -> true, du -> uncomp_len == du };
+  c_ok && u_ok
+}
+
+/// Decodes one `.xz` block starting at `pos` under `max_out` and verifies its integrity check.
+///
+/// Returns `(next_pos, payload_bytes, unpadded_block_size)` where `unpadded_block_size` equals
+/// `hdr_len + comp_len + check_size` for subsequent stream-index verification.
+xz_decode_block(data: [int], pos: int[0..], check_type: int, max_out: int) -> (int[0..], [int], int[0..])
+  | #badXz
+  | #corruptChecksum
+  | #limitExceeded {
+  // Byte 0 of a block header encodes `(hdr_len / 4) - 1` (`hdr_len` is 8..=1024 bytes).
+  hdr_len = (codec_get_u8(data, pos) + 1) * 4;
+  match xz_parse_block_header(data, pos, hdr_len) {
+    #badXz -> #badXz,
+    #corruptChecksum -> #corruptChecksum,
+    decls -> {
+      decl_comp = decls[0];
+      decl_uncomp = decls[1];
+      // Fail closed early if the header declares an uncompressed size above `max_out`.
+      over_decl = match decl_uncomp { #none -> false, du -> du > max_out };
+      if over_decl { #limitExceeded } else {
+        dec_cap = match decl_uncomp { #none -> max_out, du -> min(du, max_out) };
+        match lzma2_decode(data, pos + hdr_len, dec_cap) {
+          #badXz -> #badXz,
+          #limitExceeded -> #limitExceeded,
+          lz -> {
+            comp_len = lz.next_pos - (pos + hdr_len);
+            pad = (4 - comp_len mod 4) mod 4;
+            if !xz_sizes_match(decl_comp, decl_uncomp, comp_len, lz.bytes.len)
+              || !xz_verify_pad_zeros(data, lz.next_pos, pad) { #badXz } else {
+              chk_pos = lz.next_pos + pad;
+              cp0 = if chk_pos >= 0 { chk_pos } else { 0 };
+              match xz_verify_block_check(data, cp0, check_type, lz.bytes) {
+                #badXz -> #badXz,
+                #corruptChecksum -> #corruptChecksum,
+                next_p -> match xz_check_size(check_type) {
+                  #badXz -> #badXz,
+                  csz -> {
+                    unpadded = hdr_len + comp_len + csz;
+                    if unpadded >= 0 { (next_p, lz.bytes, unpadded) } else { #badXz }
+                  },
+                },
+              }
+            }
+          },
+        }
+      }
+    },
+  }
+}
+
+/// Verifies every `(unpadded_size, uncompressed_size)` record pair in the `.xz` stream index.
+///
+/// Returns the byte offset immediately past the final index record, or `#badXz` on any mismatch.
+local xz_verify_index_records(data: [int], start: int[0..], unpads: [int], uncomps: [int]) -> int[0..]
+  | #badXz {
+  st = loop {
+    initial i = 0;
+    initial .p = start;
+    initial .bad = false;
+    while i < unpads.len && !bad;
+    p0 = if p >= 0 { p } else { 0 };
+    match xz_read_vli(data, p0, data.len) {
+      #badXz -> {
+        bad' = true;
+      },
+      ru -> match xz_read_vli(data, ru[0], data.len) {
+        #badXz -> {
+          bad' = true;
+        },
+        rc -> {
+          // Index records must match the exact decoded unpadded and uncompressed lengths.
+          ok = i < uncomps.len
+            && ru[1] == (unpads[i] else #outOfBounds -> 0)
+            && rc[1] == (uncomps[i] else #outOfBounds -> 0);
+          bad' = !ok;
+          p' = rc[0];
+        },
+      },
+    };
+    i' = i + 1;
+  };
+  if st.bad { #badXz } else {
+    end_p = st.p;
+    if end_p >= 0 { end_p } else { #badXz }
+  }
+}
+
+/// Validates the `.xz` stream index, 12-byte stream footer, and trailing 4-byte zero padding.
+///
+/// Checks record count, every `(unpadded, uncompressed)` pair, index zero-padding + CRC-32,
+/// footer CRC-32 + backward size + stream flags + `"YZ"` (`89, 90`) magic, and returns the byte
+/// offset of the next concatenated `.xz` stream (or `data.len`).
+xz_verify_index_and_footer(
+  data: [int],
+  idx_start: int[0..],
+  flags_b1: int,
+  unpads: [int],
+  uncomps: [int],
+) -> int[0..]
+  | #badXz
+  | #corruptChecksum = // Index starts with `0x00` indicator followed by VLI `number_of_records`.
+match xz_read_vli(data, idx_start + 1, data.len) {
+  #badXz -> #badXz,
+  rn -> if rn[1] != unpads.len { #badXz } else {
+    match xz_verify_index_records(data, rn[0], unpads, uncomps) {
+      #badXz -> #badXz,
+      rec_end -> {
+        // Index payload is zero-padded to a 4-byte multiple, followed by 4-byte CRC-32.
+        raw_len = rec_end - idx_start;
+        pad = (4 - raw_len mod 4) mod 4;
+        crc_pos = rec_end + pad;
+        idx_total = crc_pos + 4 - idx_start;
+        if !xz_verify_pad_zeros(data, rec_end, pad) || crc_pos + 16 > data.len {
+          #badXz
+        } else if crc32_ieee_slice(data, idx_start, crc_pos - idx_start) != codec_u32_le(data, crc_pos) {
+          #corruptChecksum
+        } else {
+          // Stream footer (12 B): CRC32(4) + BackwardSize(4) + Flags(2) + "YZ"(2).
+          fpos = crc_pos + 4;
+          fcrc = codec_u32_le(data, fpos);
+          bsize = (codec_u32_le(data, fpos + 4) + 1) * 4;
+          if crc32_ieee_slice(data, fpos + 4, 6) != fcrc { #corruptChecksum } else if bsize != idx_total
+            || codec_get_u8(data, fpos + 8) != 0
+            || codec_get_u8(data, fpos + 9) != flags_b1
+            || codec_get_u8(data, fpos + 10) != 89
+            || codec_get_u8(data, fpos + 11) != 90 { #badXz } else {
+            // Skip optional 4-byte zero stream padding between concatenated streams.
+            next_s = loop {
+              initial .p = fpos + 12;
+              while p + 4 <= data.len && xz_verify_pad_zeros(data, p, 4);
+              p' = p + 4;
+            }.p;
+            if next_s >= 0 { next_s } else { #badXz }
+          }
+        }
+      },
+    }
+  },
+};

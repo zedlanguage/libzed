@@ -1,0 +1,80 @@
+// Auxiliary CLI token-splitting, SymSpell typo-suggestion, and `--help` formatting
+// helpers (`src.sys.cli.helpers`, `PortCaps = []`).
+//
+// Imported by the public `src.sys.cli` facade. Uses only `src.core.{brand,intern}` and
+// `src.text.text` with primitive/array parameters so zero module cycles exist.
+
+import src.core.brand.{sym_idx, sym_raw};
+
+import src.core.intern.{
+  Suggestion,
+  interner_intern,
+  interner_new,
+  interner_resolve,
+  spelling_insert,
+  spelling_new,
+  spelling_suggest,
+};
+
+import src.text.text.{ascii_u8_to_str, join_str, u8_index_of, u8_starts_with};
+
+/// Builds a fast lookup `Set(Utf8String)` from the list of allowed subcommand names.
+cli_build_subcmd_set(subs: [Utf8String]) -> Set(Utf8String) = loop {
+  initial i = 0;
+  initial .s: Set(Utf8String) = Set();
+  while i < subs.len;
+  name = subs[i] else #outOfBounds -> "";
+  s' = s.insert(name);
+  i' = i + 1;
+}.s;
+
+/// Returns `true` when `tok` starts with `"-"` (ASCII `45`, immediately below `"."` `46`),
+/// classifying an unrecognized token as a mistyped flag rather than a positional argument.
+cli_looks_like_flag(tok: Utf8String) -> bool = tok == "-" || len(tok) > 1 && tok < "." && tok >= "-";
+
+/// Splits a byte-encoded `--flag=value` token into `(flag_str, value_str)` or `#noEq`.
+cli_split_flag_eq_u8(tok: [int]) -> (Utf8String, Utf8String) | #noEq = if !u8_starts_with(tok, [45, 45]) {
+  #noEq
+} else {
+  match u8_index_of(tok, 61) {
+    #notFound -> #noEq,
+    eq_pos -> (ascii_u8_to_str(tok.slice(0, eq_pos)), ascii_u8_to_str(tok.slice(eq_pos + 1, tok.len))),
+  }
+};
+
+/// Indexes `known_u8` into a fresh `SpellingIndex` and returns the closest candidate
+/// within edit distance `<= 2` of `unknown_u8`, or `""` when no close match exists.
+cli_suggest_flag_u8(known_u8: [[int]], unknown_u8: [int]) -> Utf8String {
+  built = loop {
+    initial i = 0;
+    initial .it = interner_new();
+    initial .sp = spelling_new();
+    while i < known_u8.len;
+    w = known_u8[i] else #outOfBounds -> [];
+    s = ascii_u8_to_str(w);
+    res = interner_intern(it, s);
+    it' = res[0];
+    sp' = spelling_insert(sp, res[1], w);
+    i' = i + 1;
+  };
+  sugs = spelling_suggest(built.sp, unknown_u8, 2, 1);
+  if sugs.len == 0 { "" } else {
+    best = sugs[0] else #outOfBounds -> Suggestion(sym: sym_idx(-1), dist: 9);
+    if sym_raw(best.sym) < 0 { "" } else { interner_resolve(built.it, best.sym) else #outOfBounds -> "" }
+  }
+}
+
+/// Formats the header lines (`Usage:`, summary, and optional `Commands:` list) for `--help`.
+cli_usage_header_lines(name: Utf8String, summary: Utf8String, subcommands: [Utf8String]) -> [Utf8String] {
+  cmd_part = if subcommands.len > 0 { " <command>" } else { "" };
+  head = "Usage: " ++ name ++ cmd_part ++ " [options]";
+  if subcommands.len > 0 { [head, summary, "Commands: " ++ join_str(subcommands, ", ")] } else {
+    [head, summary]
+  }
+}
+
+/// Formats one aligned option line (`  -s, --long  help`) for deterministic `--help` output.
+cli_format_flag_line(short_name: Utf8String, long_name: Utf8String, help: Utf8String) -> Utf8String {
+  short_part = if len(short_name) > 0 { "-" ++ short_name ++ ", " } else { "    " };
+  "  " ++ short_part ++ "--" ++ long_name ++ "  " ++ help
+}

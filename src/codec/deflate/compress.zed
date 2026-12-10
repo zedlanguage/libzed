@@ -1,0 +1,159 @@
+// Pure-Zed RFC 1951 DEFLATE encoder (`libzed::codec::deflate::compress`, `PortCaps = []`).
+//
+// Implements a linear-time `O(N)` single-slot 3-byte hash-table LZ77 matcher paired with RFC 1951
+// fixed Huffman coding, automatically selecting stored type-0 blocks whenever raw framing is
+// shorter. Zero I/O, zero cycle with `src.codec.deflate`.
+
+import src.codec.crc.{
+  codec_append_slice,
+  codec_empty,
+  codec_get_u8,
+  codec_push_u16_le,
+  codec_set_i,
+  codec_zeros,
+};
+
+import src.codec.deflate_huff.{
+  DefBitW,
+  def_bit_rev,
+  def_bw_flush,
+  def_bw_put,
+  def_dist_base,
+  def_dist_extra,
+  def_len_base,
+  def_len_extra,
+};
+
+/// Emits one RFC 1951 §3.2.6 fixed-Huffman literal or length codeword (`0..=287`) into `bw`.
+///
+/// Codewords are reversed from canonical MSB-first bit order to match the LSB-first bitstream.
+local def_emit_lit(bw: DefBitW, sym: int) -> DefBitW = if sym <= 143 {
+  // Symbols `0..=143`: 8-bit codes `00110000..=10111111` (`48 + sym`).
+  def_bw_put(bw, def_bit_rev(48 + sym, 8), 8)
+} else if sym <= 255 {
+  // Symbols `144..=255`: 9-bit codes `110010000..=111111111` (`400 + sym - 144`).
+  def_bw_put(bw, def_bit_rev(400 + (sym - 144), 9), 9)
+} else if sym <= 279 {
+  // Symbols `256..=279`: 7-bit codes `0000000..=0010111` (`sym - 256`).
+  def_bw_put(bw, def_bit_rev(sym - 256, 7), 7)
+} else {
+  // Symbols `280..=287`: 8-bit codes `11000000..=11000111` (`192 + sym - 280`).
+  def_bw_put(bw, def_bit_rev(192 + (sym - 280), 8), 8)
+};
+
+/// Finds the largest RFC 1951 length code index `k` (`0..=28`) whose base length is `<= mlen`.
+local def_find_len_code(mlen: int) -> int = loop {
+  initial .k = 0;
+  while k < 28 && def_len_base(k + 1) <= mlen;
+  k' = k + 1;
+}.k;
+
+/// Finds the largest RFC 1951 distance code index `k` (`0..=29`) whose base distance is `<= dist`.
+local def_find_dist_code(dist: int) -> int = loop {
+  initial .k = 0;
+  while k < 29 && def_dist_base(k + 1) <= dist;
+  k' = k + 1;
+}.k;
+
+/// Counts consecutive matching bytes between `data[prev..]` and `data[cur..]` up to `max_m`.
+local def_match_len(data: [int], prev: int, cur: int, max_m: int) -> int = loop {
+  initial .k = 0;
+  while k < max_m && codec_get_u8(data, prev + k) == codec_get_u8(data, cur + k);
+  k' = k + 1;
+}.k;
+
+/// Emits an LZ77 `(mlen, dist)` back-reference using fixed Huffman length/distance codes.
+local def_emit_match(bw: DefBitW, mlen: int, dist: int) -> DefBitW {
+  lk = def_find_len_code(mlen);
+  dk = def_find_dist_code(dist);
+  // Emit length symbol (`257 + lk`) + extra bits, then 5-bit reversed distance code + extra bits.
+  bw1 = def_emit_lit(bw, 257 + lk);
+  bw2 = def_bw_put(bw1, mlen - def_len_base(lk), def_len_extra(lk));
+  bw3 = def_bw_put(bw2, def_bit_rev(dk, 5), 5);
+  def_bw_put(bw3, dist - def_dist_base(dk), def_dist_extra(dk))
+}
+
+/// Encodes `data` as one or more RFC 1951 type-0 uncompressed stored blocks (`<= 65535` B each).
+///
+/// Empty input emits the canonical 5-byte final empty stored block `[0x01, 0, 0, 0xFF, 0xFF]`.
+local def_compress_stored(data: [int]) -> [int] = if data.len == 0 { [1, 0, 0, 255, 255] } else {
+  loop {
+    initial p = 0;
+    initial .out = codec_empty();
+    while p < data.len;
+    chunk = min(data.len - p, 65535);
+    // Set `BFINAL = 1` on the final chunk, `0` on preceding stored chunks (`BTYPE = 00`).
+    is_final = p + chunk >= data.len;
+    hdr = if is_final { 1 } else { 0 };
+    // Write header byte, 16-bit LE `LEN`, 16-bit LE `~LEN`, and the literal chunk bytes.
+    o1 = codec_push_u16_le(codec_push_u16_le(out.push(hdr), chunk), bitXor(chunk, 65535));
+    out' = codec_append_slice(o1, data, p, chunk);
+    p' = p + chunk;
+  }.out
+};
+
+/// Encodes non-empty `data` as a single final fixed-Huffman block using a 256-slot 3-byte hash.
+///
+/// Hash table `head` stores `pos + 1` (`0` means empty slot) to avoid signed sentinel values while
+/// keeping `O(1)` lookup and update per byte.
+local def_compress_fixed_huff(data: [int]) -> [int] {
+  // Emit 3-bit final fixed-Huffman block header: `BFINAL = 1`, `BTYPE = 01` -> bits `0b011 = 3`.
+  bw_init = def_bw_put(DefBitW(out: codec_empty(), buf: 0, cnt: 0), 3, 3);
+  st = loop {
+    initial i = 0;
+    initial head = codec_zeros(256);
+    initial .bw = bw_init;
+    while i < data.len;
+    if i + 3 <= data.len {
+      // Hash the 3-byte window `[b0, b1, b2]` into `0..=255` and update the table entry.
+      b0 = codec_get_u8(data, i);
+      b1 = codec_get_u8(data, i + 1);
+      b2 = codec_get_u8(data, i + 2);
+      h = bitAnd(bitXor(bitXor(shl(b0, 4), shl(b1, 2)), b2) * 31 + b0, 255);
+      prev_plus1 = head[h] else #outOfBounds -> 0;
+      nh = codec_set_i(head, h, i + 1);
+      if prev_plus1 > 0 {
+        prev = prev_plus1 - 1;
+        dist = i - prev;
+        // Only back-references within the 32 KiB sliding window are valid in DEFLATE.
+        if dist >= 1 && dist <= 32768 {
+          max_m = min(data.len - i, 258);
+          mlen = def_match_len(data, prev, i, max_m);
+          if mlen >= 3 {
+            bw' = def_emit_match(bw, mlen, dist);
+            head' = nh;
+            i' = i + mlen;
+          } else {
+            bw' = def_emit_lit(bw, b0);
+            head' = nh;
+            i' = i + 1;
+          }
+        } else {
+          bw' = def_emit_lit(bw, b0);
+          head' = nh;
+          i' = i + 1;
+        }
+      } else {
+        bw' = def_emit_lit(bw, b0);
+        head' = nh;
+        i' = i + 1;
+      }
+    } else {
+      // Fewer than 3 trailing bytes remain: emit each remaining byte as a literal.
+      bw' = def_emit_lit(bw, codec_get_u8(data, i));
+      i' = i + 1;
+    }
+  };
+  // Terminate the block with symbol `256` (EOB) and flush the final partial byte.
+  def_bw_flush(def_emit_lit(st.bw, 256))
+}
+
+/// Compresses `data` into an RFC 1951 DEFLATE stream using fixed Huffman or stored framing.
+///
+/// Empty input returns the canonical 2-byte fixed empty block `[3, 0]`; non-empty inputs compare
+/// fixed-Huffman output against stored output and emit whichever byte sequence is strictly shorter.
+def_compress_raw(data: [int]) -> [int] = if data.len == 0 { [3, 0] } else {
+  huff_bytes = def_compress_fixed_huff(data);
+  stored_bytes = def_compress_stored(data);
+  if stored_bytes.len < huff_bytes.len { stored_bytes } else { huff_bytes }
+};

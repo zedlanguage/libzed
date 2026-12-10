@@ -1,0 +1,102 @@
+// Shared RAR4 / RAR5 signature sniffers, unsigned LEB128 vint codec, and RAR5
+// CRC-32 block framer (`libzed::codec::rar::vint`, `PortCaps = []`).
+//
+// Zero-cycle foundation submodule imported by `src.codec.rar`, `src.codec.rar.rar4`,
+// and `src.codec.rar.rar5_dec`:
+// - Exact 7-byte RAR4 (`Rar!\x1a\x07\x00`) and 8-byte RAR5 (`Rar!\x1a\x07\x01\x00`)
+//   magic matchers (`rar_is_v4_sig`, `rar_is_v5_sig`).
+// - Fail-closed bounded unsigned 7-bit vint reader rejecting truncation and 63-bit
+//   shift overflow (`rar_read_vint`), plus canonical vint encoder (`rar_push_vint`).
+// - Canonical RAR5 block framing (`[crc32_le || vint(body.len) || body]`,
+//   `rar5_frame_block`).
+
+import src.codec.crc.{codec_append, codec_empty, codec_get_u8, codec_push_u32_le, crc32_ieee};
+
+/// Returns `true` when `data` begins with the 7-byte RAR4 signature
+/// `52 61 72 21 1A 07 00` (`"Rar!\x1a\x07\x00"`).
+rar_is_v4_sig(data: [int]) -> bool = // Verify full 7-byte length before probing each fixed signature byte.
+data.len >= 7
+  && codec_get_u8(data, 0) == 82
+  && codec_get_u8(data, 1) == 97
+  && codec_get_u8(data, 2) == 114
+  && codec_get_u8(data, 3) == 33
+  && codec_get_u8(data, 4) == 26
+  && codec_get_u8(data, 5) == 7
+  && codec_get_u8(data, 6) == 0;
+
+/// Returns `true` when `data` begins with the 8-byte RAR5 signature
+/// `52 61 72 21 1A 07 01 00` (`"Rar!\x1a\x07\x01\x00"`).
+rar_is_v5_sig(
+  data: [int],
+) -> bool = // RAR5 extends the RAR4 magic by inserting format byte `0x01` before the trailing NUL.
+data.len >= 8
+  && codec_get_u8(data, 0) == 82
+  && codec_get_u8(data, 1) == 97
+  && codec_get_u8(data, 2) == 114
+  && codec_get_u8(data, 3) == 33
+  && codec_get_u8(data, 4) == 26
+  && codec_get_u8(data, 5) == 7
+  && codec_get_u8(data, 6) == 1
+  && codec_get_u8(data, 7) == 0;
+
+/// Reads an unsigned RAR5 LEB128 vint starting at `pos` bounded strictly by `limit`.
+/// Returns `(next_pos, value)` or `#badRar` on truncation or overflow past 63 bits.
+rar_read_vint(data: [int], pos: int, limit: int) -> (int, int) | #badRar {
+  // Accumulate 7-bit little-endian groups until a byte with bit 7 cleared terminates it.
+  st = loop {
+    initial .p = pos;
+    initial sh = 0;
+    initial .acc = 0;
+    initial done = false;
+    initial .err = false;
+    while !done && !err;
+    // Reject truncated streams (`p >= limit`) or >9 continuation bytes (`sh >= 63`).
+    if p >= limit || sh >= 63 {
+      err' = true;
+    } else {
+      b = codec_get_u8(data, p);
+      // Guard shift amount non-negative for exact bit-shift safety.
+      s = max(sh, 0);
+      // Low 7 bits carry payload; bit 7 (`0x80`) indicates another byte follows.
+      acc' = bitOr(acc, shl(bitAnd(b, 127), s));
+      done' = bitAnd(b, 128) == 0;
+      p' = p + 1;
+      sh' = sh + 7;
+    }
+  };
+  // Surface any truncation or 63-bit shift overflow as `#badRar`.
+  if st.err { #badRar } else { (st.p, st.acc) }
+}
+
+/// Appends non-negative integer `v` as a canonical RAR5 unsigned 7-bit vint to `buf`.
+rar_push_vint(buf: [int], v: int) -> [int] = if v <= 0 {
+  // Non-positive values serialize canonically as a single `0x00` byte.
+  buf.push(0)
+} else {
+  // Emit 7 bits per byte LSB-first with continuation bit `0x80` on all non-final bytes.
+  loop {
+    initial rem = v;
+    initial .out = buf;
+    initial done = false;
+    while !done;
+    if rem < 128 {
+      // Final 7-bit group clears bit 7 and terminates encoding.
+      out' = out.push(rem);
+      rem' = 0;
+      done' = true;
+    } else {
+      // Set continuation bit 7 (`128`) and shift remaining magnitude down by 7 bits.
+      out' = out.push(bitOr(bitAnd(rem, 127), 128));
+      rem' = shr(rem, 7);
+    }
+  }.out
+};
+
+/// Wraps a RAR5 header `body` with its length vint and leading little-endian IEEE CRC-32
+/// computed over `[vint(body.len) || body]`.
+rar5_frame_block(body: [int]) -> [int] {
+  // Prefix header body with its own vint byte length.
+  sized = codec_append(rar_push_vint(codec_empty(), body.len), body);
+  // Prepend 4-byte little-endian IEEE CRC-32 covering both the size vint and body.
+  codec_append(codec_push_u32_le(codec_empty(), crc32_ieee(sized)), sized)
+}

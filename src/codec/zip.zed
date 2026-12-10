@@ -1,483 +1,418 @@
 // Pure-Zed PKZIP reader, `O(1)` hash-indexed extractor, and canonical builder
 // (`libzed::codec::zip`, `PortCaps = []`). Supports Stored (0), DEFLATE (8), data
-// descriptors, UTF-8, ZIP64 EOCD/extra fields, CRC-32, and anti-bomb/traversal checks.
+// descriptors (bit 3), UTF-8, ZIP64 EOCD/extra fields, IEEE CRC-32, and fail-closed
+// anti-zip-bomb / traversal / encryption checks.
+//
+// Public facade defining `ZipEntryMeta` and `ZipIndex` directly (zero-cycle Pattern A)
+// and delegating header/ZIP64 parsing to `src.codec.zip.headers` and archive packing
+// to `src.codec.zip.pack`.
 
 import src.codec.archive_base.{
-    ArchiveEntry,
-    ArchiveLimits,
-    archive_empty_entries,
-    archive_hash_path,
-    archive_limits_default,
-    archive_ratio_ok,
-    archive_validate_path,
+  ArchiveEntry,
+  ArchiveLimits,
+  archive_empty_entries,
+  archive_hash_path,
+  archive_limits_default,
+  archive_ratio_ok,
+  archive_validate_path,
 };
+
 import src.codec.crc.{
-    codec_append,
-    codec_bytes_eq,
-    codec_empty,
-    codec_get_u8,
-    codec_push_u16_le,
-    codec_push_u32_le,
-    codec_set_i,
-    codec_slice_bytes,
-    codec_u16_le,
-    codec_u32_le,
-    codec_zeros,
-    crc32_ieee,
+  codec_bytes_eq,
+  codec_empty,
+  codec_get_u8,
+  codec_set_i,
+  codec_slice_bytes,
+  codec_u16_le,
+  codec_u32_le,
+  codec_zeros,
+  crc32_ieee,
 };
-import src.codec.deflate.{DeflateOut, def_compress, def_inflate};
 
-/// Parsed Central Directory entry metadata (with ZIP64 fields already resolved).
+import src.codec.deflate.{def_inflate};
+
+import src.codec.zip.headers.{zip_apply_zip64_extra, zip_find_eocd, zip_resolve_cd};
+
+import src.codec.zip.pack.{zip_pack_entries};
+
+/// Parsed Central Directory entry metadata with any ZIP64 extra fields already resolved.
+/// Holds normalized path bytes, cached 31-bit FNV-1a path hash, method (`0` or `8`),
+/// general purpose bit flags, IEEE CRC-32, exact compressed/uncompressed sizes, and LFH offset.
 struct ZipEntryMeta {
-    path: [int],
-    path_hash: int,
-    method: int,
-    flags: int,
-    crc32: int,
-    comp_size: int,
-    uncomp_size: int,
-    local_off: int,
-    is_dir: bool,
+  path: [int],
+  path_hash: int,
+  method: int,
+  flags: int,
+  crc32: int,
+  comp_size: int,
+  uncomp_size: int,
+  local_off: int,
+  is_dir: bool,
 }
 
-/// Opened ZIP archive with open-addressed power-of-2 bucket index for `O(1)` path lookup.
-struct ZipIndex {
-    data: [int],
-    metas: [ZipEntryMeta],
-    buckets: [int],
-    mask: int,
+/// Opened ZIP archive backed by an open-addressed power-of-2 linear-probing bucket table
+/// (`<= 50%` load factor) supporting strictly `O(1)`, zero-allocation path lookup.
+struct ZipIndex { data: [int], metas: [ZipEntryMeta], buckets: [int], mask: int }
+
+/// Constructs an empty placeholder `ZipEntryMeta` for total index-read handlers.
+local zip_empty_meta() -> ZipEntryMeta = ZipEntryMeta(
+  path: codec_empty(),
+  path_hash: 0,
+  method: 0,
+  flags: 0,
+  crc32: 0,
+  comp_size: 0,
+  uncomp_size: 0,
+  local_off: 0,
+  is_dir: false,
+);
+
+/// Builds an open-addressed power-of-2 bucket table (`cap >= max(16, 2 * metas.len)`)
+/// storing `1`-based entry indices (`0` = empty slot) so `zip_lookup_index` runs in
+/// expected `O(1)` time with zero heap allocations.
+local zip_build_hash_buckets(metas: [ZipEntryMeta]) -> ([int], int) {
+  // Double bucket capacity starting at 16 until load factor is strictly <= 50%.
+  cap = loop {
+    initial .c = 16;
+    while c < metas.len * 2;
+    c' = c * 2;
+  }.c;
+  // Bitmask `cap - 1` replaces modulo division on power-of-2 table lengths.
+  mask = cap - 1;
+  buckets = loop {
+    initial i = 0;
+    initial .b = codec_zeros(cap);
+    while i < metas.len;
+    m = metas[i] else #outOfBounds -> zip_empty_meta();
+    // Linear probe to the first empty slot (`0`) wrapped modulo `cap` via `mask`.
+    slot = loop {
+      initial .s = bitAnd(m.path_hash, mask);
+      while (b[s] else #outOfBounds -> 0) != 0;
+      s' = bitAnd(s + 1, mask);
+    }.s;
+    // Store `i + 1` so `0` uniquely denotes an unoccupied bucket slot.
+    b' = codec_set_i(b, slot, i + 1);
+    i' = i + 1;
+  }.b;
+  (buckets, mask)
 }
 
-// Non-negative checked 63-bit little-endian ZIP64 integer reader (rejects bit-63 wrap).
-local zip_u64_checked(data: [int], pos: int) -> int | #badZip =
-    if pos < 0 || pos + 8 > data.len {
-        #badZip
-    } else {
-        local hi = codec_u32_le(data, pos + 4);
-        if hi >= 2147483648 {
-            #badZip
+/// Parses one 46-byte Central Directory Header (`PK\x01\x02` = `33639248`) at offset `p`
+/// bounded by `cd_end`, resolving ZIP64 extra records and enforcing encryption, method,
+/// path-traversal, total-byte, and compression-ratio guards.
+local zip_parse_cd_entry(data: [int], p: int, cd_end: int, tot_u: int, limits: ArchiveLimits) -> (
+  ZipEntryMeta,
+  int,
+)
+  | #badZip
+  | #encryptedArchive
+  | #unsupportedMethod
+  | #unsafeArchivePath
+  | #limitExceeded = if p + 46 > cd_end || codec_u32_le(data, p) != 33639248 { #badZip } else {
+  // Fixed PKZIP Central Directory offsets relative to `p`:
+  // +8 flags, +10 method, +16 crc32, +20 comp_size, +24 uncomp_size,
+  // +28 name_len, +30 extra_len, +32 comment_len, +42 local_header_offset.
+  flags = codec_u16_le(data, p + 8);
+  method = codec_u16_le(data, p + 10);
+  crc = codec_u32_le(data, p + 16);
+  csz0 = codec_u32_le(data, p + 20);
+  usz0 = codec_u32_le(data, p + 24);
+  nlen = codec_u16_le(data, p + 28);
+  elen = codec_u16_le(data, p + 30);
+  clen = codec_u16_le(data, p + 32);
+  loff0 = codec_u32_le(data, p + 42);
+  next_p = p + 46 + nlen + elen + clen;
+  if next_p > cd_end {
+    // Reject Central Directory entries extending past the EOCD-declared CD span.
+    #badZip
+  } else if bitAnd(flags, 65) != 0 {
+    // Reject traditional PKWARE encryption (bit 0 = 1) and strong encryption (bit 6 = 64).
+    #encryptedArchive
+  } else if !(method is int[0, 8]) {
+    // Support Stored (0) and DEFLATE (8) only; fail closed on any other method.
+    #unsupportedMethod
+  } else {
+    // Resolve any `0xFFFFFFFF` 32-bit sentinels via the ZIP64 (`0x0001`) extra field.
+    match zip_apply_zip64_extra(data, p + 46 + nlen, elen, usz0, csz0, loff0) {
+      #badZip -> #badZip,
+      z64 -> {
+        raw_p = codec_slice_bytes(data, p + 46, nlen);
+        // Trailing `'/'` (47) identifies a directory entry; strip trailing `'/'` for lookup.
+        is_dir = raw_p.len > 0 && codec_get_u8(raw_p, raw_p.len - 1) == 47;
+        clean_p = if is_dir && raw_p.len > 1 { raw_p.slice(0, raw_p.len - 1) } else { raw_p };
+        if !archive_validate_path(clean_p) { #unsafeArchivePath } else if tot_u + z64[0]
+          > limits.max_uncompressed_bytes
+          || !archive_ratio_ok(z64[1], z64[0], limits.max_compression_ratio) {
+          // Reject aggregate byte-limit and compression-ratio zip-bombs up front.
+          #limitExceeded
         } else {
-            bitOr(codec_u32_le(data, pos), shl(hi, 32))
+          (
+            ZipEntryMeta(
+              path: clean_p,
+              path_hash: archive_hash_path(clean_p),
+              method:,
+              flags:,
+              crc32: crc,
+              comp_size: z64[1],
+              uncomp_size: z64[0],
+              local_off: z64[2],
+              is_dir:,
+            ),
+            next_p,
+          )
         }
-    };
-
-// Locate End of Central Directory (0x06054b50 = 101010256) scanning backwards.
-local zip_find_eocd(data: [int]) -> int =
-    if data.len < 22 {
-        -1
-    } else {
-        local min_pos = if data.len > 65557 { data.len - 65557 } else { 0 };
-        loop {
-            initial p = data.len - 22;
-            initial found = -1;
-            while p >= min_pos && found < 0;
-            if codec_u32_le(data, p) == 101010256 {
-                local clen = codec_u16_le(data, p + 20);
-                found' = if p + 22 + clen == data.len { p } else { -1 };
-            } else {
-                found' = -1;
-            };
-            p' = p - 1;
-        }.found
-    };
-
-// Parse ZIP64 extra field (header_id == 0x0001), failing closed on unresolved sentinels or truncation.
-local zip_parse_z64_record(
-    data: [int],
-    body: int,
-    bend: int,
-    uncomp: int,
-    comp: int,
-    loff: int,
-) -> (int, int, int) | #badZip = {
-    local need_u = uncomp == 4294967295;
-    local need_c = comp == 4294967295;
-    local need_o = loff == 4294967295;
-    local need_bytes = (if need_u { 8 } else { 0 }) + (if need_c { 8 } else { 0 }) + (if need_o { 8 } else { 0 });
-    if body + need_bytes > bend {
-        #badZip
-    } else {
-        local ru = if need_u { zip_u64_checked(data, body) } else { uncomp };
-        local q1 = if need_u { body + 8 } else { body };
-        match ru {
-            #badZip -> #badZip,
-            nu -> {
-                local rc = if need_c { zip_u64_checked(data, q1) } else { comp };
-                local q2 = if need_c { q1 + 8 } else { q1 };
-                match rc {
-                    #badZip -> #badZip,
-                    nc -> {
-                        local ro = if need_o { zip_u64_checked(data, q2) } else { loff };
-                        match ro { #badZip -> #badZip, no -> (nu, nc, no) }
-                    },
-                }
-            },
-        }
+      },
     }
+  }
 };
 
-local zip_apply_zip64_extra(
-    data: [int],
-    ex_start: int,
-    ex_len: int,
-    uncomp: int,
-    comp: int,
-    loff: int,
-) -> (int, int, int) | #badZip = {
-    local end = ex_start + ex_len;
-    local need_any = uncomp == 4294967295 || comp == 4294967295 || loff == 4294967295;
-    if !need_any {
-        (uncomp, comp, loff)
+/// Parses the EOCD + Central Directory (including ZIP64) and constructs an `O(1)`
+/// hash-indexed `ZipIndex` under `limits`. Fails closed if declared `cd_size` does
+/// not match the exact end of parsed Central Directory entries.
+zip_open(data: [int], limits: ArchiveLimits) -> ZipIndex
+  | #badZip
+  | #encryptedArchive
+  | #unsupportedMethod
+  | #unsafeArchivePath
+  | #limitExceeded = match zip_find_eocd(data) {
+  #notFound -> #badZip,
+  eocd -> match zip_resolve_cd(data, eocd) {
+    #badZip -> #badZip,
+    cd -> if cd[2] < 0 { #badZip } else if cd[2] > limits.max_entry_count {
+      // Enforce entry-count cap before allocating metadata or hash buckets.
+      #limitExceeded
     } else {
-        local st = loop {
-            initial p = ex_start; initial u = uncomp; initial c = comp; initial o = loff;
-            initial resolved = false; initial bad = false;
-            while p + 4 <= end && !bad && !resolved;
-            local hid = codec_u16_le(data, p);
-            local hsz = codec_u16_le(data, p + 2);
-            local body = p + 4;
-            if body + hsz > end {
-                bad' = true; resolved' = false; u' = u; c' = c; o' = o; p' = end;
-            } else if hid == 1 {
-                match zip_parse_z64_record(data, body, body + hsz, u, c, o) {
-                    #badZip -> { bad' = true; resolved' = false; u' = u; c' = c; o' = o; p' = end; },
-                    r -> { bad' = false; resolved' = true; u' = r[0]; c' = r[1]; o' = r[2]; p' = body + hsz; },
-                }
-            } else {
-                bad' = false; resolved' = false; u' = u; c' = c; o' = o; p' = body + hsz;
-            }
+      cd_end = cd[0] + cd[1];
+      empty_m: [ZipEntryMeta] = [];
+      // Parse all `cd[2]` Central Directory entries sequentially while tracking total bytes.
+      st = loop {
+        initial i = 0;
+        initial .p = cd[0];
+        initial .metas = empty_m;
+        initial tot_u = 0;
+        initial .err = 0;
+        while i < cd[2] && err == 0;
+        match zip_parse_cd_entry(data, p, cd_end, tot_u, limits) {
+          #badZip -> {
+            err' = 1;
+          },
+          #encryptedArchive -> {
+            err' = 2;
+          },
+          #unsupportedMethod -> {
+            err' = 3;
+          },
+          #unsafeArchivePath -> {
+            err' = 4;
+          },
+          #limitExceeded -> {
+            err' = 5;
+          },
+          res -> {
+            p' = res[1];
+            metas' = metas.push(res[0]);
+            tot_u' = tot_u + res[0].uncomp_size;
+          },
         };
-        if st.bad || !st.resolved || st.u < 0 || st.c < 0 || st.o < 0 { #badZip } else { (st.u, st.c, st.o) }
-    }
-};
-
-// Resolve Central Directory `(cd_offset, cd_size, cd_entries)` with ZIP64 bounds validation.
-local zip_resolve_cd(data: [int], eocd: int) -> (int, int, int) | #badZip = {
-    local count32 = codec_u16_le(data, eocd + 10);
-    local sz32 = codec_u32_le(data, eocd + 12);
-    local off32 = codec_u32_le(data, eocd + 16);
-    if count32 != 65535 && sz32 != 4294967295 && off32 != 4294967295 {
-        if off32 < 0 || sz32 < 0 || off32 + sz32 > eocd { #badZip } else { (off32, sz32, count32) }
-    } else if eocd < 20 || codec_u32_le(data, eocd - 20) != 117853008 {
-        #badZip
-    } else {
-        match zip_u64_checked(data, eocd - 12) {
-            #badZip -> #badZip,
-            z64_off -> if z64_off < 0 || z64_off + 56 > eocd || codec_u32_le(data, z64_off) != 101075792 {
-                #badZip
-            } else {
-                match zip_u64_checked(data, z64_off + 32) {
-                    #badZip -> #badZip,
-                    z_cnt -> match zip_u64_checked(data, z64_off + 40) {
-                        #badZip -> #badZip,
-                        z_sz -> match zip_u64_checked(data, z64_off + 48) {
-                            #badZip -> #badZip,
-                            z_off -> {
-                                local cnt = if count32 == 65535 { z_cnt } else { count32 };
-                                local sz = if sz32 == 4294967295 { z_sz } else { sz32 };
-                                local off = if off32 == 4294967295 { z_off } else { off32 };
-                                if off < 0 || sz < 0 || cnt < 0 || off + sz > eocd { #badZip } else { (off, sz, cnt) }
-                            },
-                        },
-                    },
-                }
-            },
-        }
-    }
-};
-
-local zip_empty_meta() -> ZipEntryMeta =
-    ZipEntryMeta(
-        path: codec_empty(), path_hash: 0, method: 0, flags: 0, crc32: 0,
-        comp_size: 0, uncomp_size: 0, local_off: 0, is_dir: false,
-    );
-
-local zip_build_hash_buckets(metas: [ZipEntryMeta]) -> ([int], int) = {
-    local cap = loop {
-        initial c = 16;
-        while c < metas.len * 2;
-        c' = c * 2;
-    }.c;
-    local mask = cap - 1;
-    local buckets = loop {
-        initial i = 0; initial b = codec_zeros(cap);
-        while i < metas.len;
-        local m = metas[i] else #outOfBounds -> zip_empty_meta();
-        local slot = loop {
-            initial s = bitAnd(m.path_hash, mask);
-            while (b[s] else #outOfBounds -> 0) != 0;
-            s' = bitAnd(s + 1, mask);
-        }.s;
-        b' = codec_set_i(b, slot, i + 1);
         i' = i + 1;
-    }.b;
-    (buckets, mask)
-};
-
-local zip_parse_cd_entry(
-    data: [int],
-    p: int,
-    cd_end: int,
-    tot_u: int,
-    limits: ArchiveLimits,
-) -> (ZipEntryMeta, int) | #badZip | #encryptedArchive | #unsupportedMethod | #unsafeArchivePath | #limitExceeded =
-    if p + 46 > cd_end || codec_u32_le(data, p) != 33639248 {
-        #badZip
-    } else {
-        local flags = codec_u16_le(data, p + 8);
-        local method = codec_u16_le(data, p + 10);
-        local crc = codec_u32_le(data, p + 16);
-        local csz0 = codec_u32_le(data, p + 20);
-        local usz0 = codec_u32_le(data, p + 24);
-        local nlen = codec_u16_le(data, p + 28);
-        local elen = codec_u16_le(data, p + 30);
-        local clen = codec_u16_le(data, p + 32);
-        local loff0 = codec_u32_le(data, p + 42);
-        local next_p = p + 46 + nlen + elen + clen;
-        if next_p > cd_end {
-            #badZip
-        } else if bitAnd(flags, 65) != 0 {
-            #encryptedArchive
-        } else if method != 0 && method != 8 {
-            #unsupportedMethod
-        } else {
-            match zip_apply_zip64_extra(data, p + 46 + nlen, elen, usz0, csz0, loff0) {
-                #badZip -> #badZip,
-                z64 -> {
-                    local raw_p = codec_slice_bytes(data, p + 46, nlen);
-                    local is_dir = raw_p.len > 0 && codec_get_u8(raw_p, raw_p.len - 1) == 47;
-                    local clean_p = if is_dir && raw_p.len > 1 { raw_p.slice(0, raw_p.len - 1) } else { raw_p };
-                    if !archive_validate_path(clean_p) {
-                        #unsafeArchivePath
-                    } else if tot_u + z64[0] > limits.max_uncompressed_bytes
-                        || !archive_ratio_ok(z64[1], z64[0], limits.max_compression_ratio)
-                    {
-                        #limitExceeded
-                    } else {
-                        (
-                            ZipEntryMeta(
-                                path: clean_p, path_hash: archive_hash_path(clean_p), method: method,
-                                flags: flags, crc32: crc, comp_size: z64[1], uncomp_size: z64[0],
-                                local_off: z64[2], is_dir: is_dir,
-                            ),
-                            next_p,
-                        )
-                    }
-                },
-            }
-        }
-    };
-
-/// Parses EOCD + Central Directory (incl. ZIP64) and builds an `O(1)` `ZipIndex` under `limits`.
-zip_open(
-    data: [int],
-    limits: ArchiveLimits,
-) -> ZipIndex | #badZip | #encryptedArchive | #unsupportedMethod | #unsafeArchivePath | #limitExceeded = {
-    local eocd = zip_find_eocd(data);
-    if eocd < 0 {
-        #badZip
-    } else {
-        match zip_resolve_cd(data, eocd) {
-            #badZip -> #badZip,
-            cd -> if cd[2] < 0 {
-                #badZip
-            } else if cd[2] > limits.max_entry_count {
-                #limitExceeded
-            } else {
-                local cd_end = cd[0] + cd[1];
-                local empty_m: [ZipEntryMeta] = [];
-                local st = loop {
-                    initial i = 0; initial p = cd[0]; initial metas = empty_m;
-                    initial tot_u = 0; initial err = 0;
-                    while i < cd[2] && err == 0;
-                    match zip_parse_cd_entry(data, p, cd_end, tot_u, limits) {
-                        #badZip -> { err' = 1; p' = p; metas' = metas; tot_u' = tot_u; i' = i + 1; },
-                        #encryptedArchive -> { err' = 2; p' = p; metas' = metas; tot_u' = tot_u; i' = i + 1; },
-                        #unsupportedMethod -> { err' = 3; p' = p; metas' = metas; tot_u' = tot_u; i' = i + 1; },
-                        #unsafeArchivePath -> { err' = 4; p' = p; metas' = metas; tot_u' = tot_u; i' = i + 1; },
-                        #limitExceeded -> { err' = 5; p' = p; metas' = metas; tot_u' = tot_u; i' = i + 1; },
-                        res -> {
-                            err' = 0; p' = res[1]; metas' = metas.push(res[0]);
-                            tot_u' = tot_u + res[0].uncomp_size; i' = i + 1;
-                        },
-                    }
-                };
-                if st.err == 1 || (st.err == 0 && st.p != cd_end) { #badZip }
-                else if st.err == 2 { #encryptedArchive }
-                else if st.err == 3 { #unsupportedMethod }
-                else if st.err == 4 { #unsafeArchivePath }
-                else if st.err == 5 { #limitExceeded }
-                else {
-                    local hm = zip_build_hash_buckets(st.metas);
-                    ZipIndex(data: data, metas: st.metas, buckets: hm[0], mask: hm[1])
-                }
-            },
-        }
-    }
-};
-
-// Strictly O(1) zero-allocation hash-index probe over a `ZipIndex` verifying hash & full path.
-local zip_probe_rec(buckets: [int], mask: int, metas: [ZipEntryMeta], slot: int, h: int, path: [int], steps: int) -> int =
-    if steps > mask {
-        -1
-    } else {
-        local b = buckets[slot] else #outOfBounds -> 0;
-        if b == 0 {
-            -1
-        } else {
-            local idx = b - 1;
-            local m = metas[idx] else #outOfBounds -> zip_empty_meta();
-            if m.path_hash == h && codec_bytes_eq(m.path, path) {
-                idx
-            } else {
-                zip_probe_rec(buckets, mask, metas, bitAnd(slot + 1, mask), h, path, steps + 1)
-            }
-        }
-    };
-
-/// Constant-time `O(1)` zero-alloc path lookup in `zi`; returns entry index or `-1` if absent.
-zip_lookup_index(zi: ZipIndex, path: [int]) -> int = {
-    local h = archive_hash_path(path);
-    zip_probe_rec(zi.buckets, zi.mask, zi.metas, bitAnd(h, zi.mask), h, path, 0)
-};
-
-/// Extracts entry `idx` from `zi`, enforcing LFH flags, exact compressed/uncompressed bounds, and CRC-32.
-zip_extract_at(
-    zi: ZipIndex,
-    idx: int,
-    limits: ArchiveLimits,
-) -> [int] | #badZip | #encryptedArchive | #corruptChecksum | #limitExceeded =
-    if idx < 0 || idx >= zi.metas.len {
-        #badZip
-    } else {
-        local m = zi.metas[idx] else #outOfBounds -> zip_empty_meta();
-        if m.is_dir {
-            codec_empty()
-        } else if m.local_off < 0 || m.local_off + 30 > zi.data.len || codec_u32_le(zi.data, m.local_off) != 67324752 {
-            #badZip
-        } else {
-            local lfh_flags = codec_u16_le(zi.data, m.local_off + 6);
-            if bitAnd(lfh_flags, 65) != 0 {
-                #encryptedArchive
-            } else if bitAnd(m.flags, 8) == 0 && codec_u32_le(zi.data, m.local_off + 14) != m.crc32 {
-                #corruptChecksum
-            } else {
-                local ln = codec_u16_le(zi.data, m.local_off + 26);
-                local le = codec_u16_le(zi.data, m.local_off + 28);
-                local dstart = m.local_off + 30 + ln + le;
-                if m.comp_size < 0 || m.uncomp_size < 0 || dstart + m.comp_size > zi.data.len {
-                    #badZip
-                } else if m.uncomp_size > limits.max_uncompressed_bytes {
-                    #limitExceeded
-                } else if m.method == 0 {
-                    local raw = codec_slice_bytes(zi.data, dstart, m.comp_size);
-                    if raw.len != m.uncomp_size || crc32_ieee(raw) != m.crc32 { #corruptChecksum } else { raw }
-                } else {
-                    local cap = if m.uncomp_size < limits.max_uncompressed_bytes { m.uncomp_size } else { limits.max_uncompressed_bytes };
-                    local comp_slice = codec_slice_bytes(zi.data, dstart, m.comp_size);
-                    match def_inflate(comp_slice, 0, cap) {
-                        #badDeflate -> #badZip,
-                        #limitExceeded -> if m.uncomp_size < limits.max_uncompressed_bytes { #badZip } else { #limitExceeded },
-                        inf -> if inf.next_pos != m.comp_size { #badZip }
-                        else if inf.bytes.len != m.uncomp_size || crc32_ieee(inf.bytes) != m.crc32 { #corruptChecksum }
-                        else if !archive_ratio_ok(m.comp_size, inf.bytes.len, limits.max_compression_ratio) { #limitExceeded }
-                        else { inf.bytes },
-                    }
-                }
-            }
-        }
-    };
-
-zip_unpack(
-    data: [int],
-    limits: ArchiveLimits,
-) -> [ArchiveEntry] | #badZip | #encryptedArchive | #unsupportedMethod | #unsafeArchivePath | #corruptChecksum | #limitExceeded =
-    match zip_open(data, limits) {
-        #badZip -> #badZip,
-        #encryptedArchive -> #encryptedArchive,
-        #unsupportedMethod -> #unsupportedMethod,
-        #unsafeArchivePath -> #unsafeArchivePath,
-        #limitExceeded -> #limitExceeded,
-        zi -> {
-            local st = loop {
-                initial i = 0; initial out = archive_empty_entries(); initial tot_out = 0; initial err = 0;
-                while i < zi.metas.len && err == 0;
-                local m = zi.metas[i] else #outOfBounds -> zip_empty_meta();
-                local rem = limits.max_uncompressed_bytes - tot_out;
-                local sub_lim = ArchiveLimits(
-                    max_uncompressed_bytes: rem,
-                    max_compression_ratio: limits.max_compression_ratio,
-                    max_entry_count: limits.max_entry_count,
-                );
-                match zip_extract_at(zi, i, sub_lim) {
-                    #badZip -> { err' = 1; out' = out; tot_out' = tot_out; i' = i + 1; },
-                    #corruptChecksum -> { err' = 2; out' = out; tot_out' = tot_out; i' = i + 1; },
-                    #limitExceeded -> { err' = 3; out' = out; tot_out' = tot_out; i' = i + 1; },
-                    #encryptedArchive -> { err' = 4; out' = out; tot_out' = tot_out; i' = i + 1; },
-                    body -> if tot_out + body.len > limits.max_uncompressed_bytes {
-                        err' = 3; out' = out; tot_out' = tot_out; i' = i + 1;
-                    } else {
-                        err' = 0; tot_out' = tot_out + body.len;
-                        out' = out.push(ArchiveEntry(path: m.path, data: body, is_dir: m.is_dir));
-                        i' = i + 1;
-                    },
-                }
-            };
-            if st.err == 1 { #badZip } else if st.err == 2 { #corruptChecksum }
-            else if st.err == 3 { #limitExceeded } else if st.err == 4 { #encryptedArchive }
-            else { st.out }
+      };
+      match st.err {
+        1 -> #badZip,
+        2 -> #encryptedArchive,
+        3 -> #unsupportedMethod,
+        4 -> #unsafeArchivePath,
+        5 -> #limitExceeded,
+        // Exact Central Directory byte-span match rejects truncated or padded CDs.
+        _ -> if st.p != cd_end { #badZip } else {
+          hm = zip_build_hash_buckets(st.metas);
+          ZipIndex(data:, metas: st.metas, buckets: hm[0], mask: hm[1])
         },
+      }
+    },
+  },
+};
+
+/// Strictly `O(1)` zero-allocation tail-recursive linear probe over `ZipIndex.buckets`,
+/// verifying both the 31-bit FNV-1a `path_hash` and full byte-for-byte `path` equality.
+/// Returns the `0`-based entry index or `-1` if absent.
+local zip_probe_rec(
+  buckets: [int],
+  mask: int,
+  metas: [ZipEntryMeta],
+  slot: int,
+  h: int,
+  path: [int],
+  steps: int,
+) -> int = if steps > mask {
+  // Bound probe steps by table capacity so even malformed tables terminate.
+  -1
+} else {
+  b = buckets[slot] else #outOfBounds -> 0;
+  // Empty bucket (`0`) terminates linear probing immediately on miss.
+  if b == 0 { -1 } else {
+    idx = b - 1;
+    m = metas[idx] else #outOfBounds -> zip_empty_meta();
+    // Compare cached 31-bit FNV-1a hash first before full byte-slice comparison.
+    if m.path_hash == h && codec_bytes_eq(m.path, path) { idx } else {
+      zip_probe_rec(buckets, mask, metas, bitAnd(slot + 1, mask), h, path, steps + 1)
+    }
+  }
+};
+
+/// Constant-time `O(1)` zero-allocation path lookup in `zi`; returns the `0`-based
+/// entry index in `zi.metas` or `-1` when `path` is not present in the archive.
+zip_lookup_index(zi: ZipIndex, path: [int]) -> int {
+  // Compute zero-allocation 31-bit FNV-1a hash and probe from `h & mask`.
+  h = archive_hash_path(path);
+  zip_probe_rec(zi.buckets, zi.mask, zi.metas, bitAnd(h, zi.mask), h, path, 0)
+}
+
+/// Inflates a DEFLATE (method 8) ZIP entry payload from `zi.data[dstart..dstart+m.comp_size]`,
+/// rejecting trailing garbage bytes, uncompressed-length mismatch, CRC-32 mismatch, and
+/// anti-zip-bomb ratio violations.
+local zip_extract_deflate(data: [int], dstart: int, m: ZipEntryMeta, limits: ArchiveLimits) -> [int]
+  | #badZip
+  | #corruptChecksum
+  | #limitExceeded {
+  // Bound inflation at the tighter of declared `uncomp_size` and caller's remaining byte cap.
+  cap = min(m.uncomp_size, limits.max_uncompressed_bytes);
+  comp_slice = codec_slice_bytes(data, dstart, m.comp_size);
+  match def_inflate(comp_slice, 0, cap) {
+    #badDeflate -> #badZip,
+    // If declared size was below `max_uncompressed_bytes`, overrun means forged header size.
+    #limitExceeded -> if m.uncomp_size < limits.max_uncompressed_bytes { #badZip } else { #limitExceeded },
+    inf -> if inf.next_pos != m.comp_size {
+      // Reject trailing unconsumed bytes inside the compressed entry slice.
+      #badZip
+    } else if inf.bytes.len != m.uncomp_size || crc32_ieee(inf.bytes) != m.crc32 {
+      // Verify exact uncompressed length and IEEE CRC-32 against Central Directory metadata.
+      #corruptChecksum
+    } else if !archive_ratio_ok(m.comp_size, inf.bytes.len, limits.max_compression_ratio) {
+      #limitExceeded
+    } else { inf.bytes },
+  }
+}
+
+/// Extracts entry `idx` from opened `zi`, validating the Local File Header (`PK\x03\x04`),
+/// LFH encryption flags (bits 0 and 6), non-streaming LFH CRC consistency, exact byte
+/// bounds, Stored/DEFLATE decompression, and full payload IEEE CRC-32.
+zip_extract_at(zi: ZipIndex, idx: int, limits: ArchiveLimits) -> [int]
+  | #badZip
+  | #encryptedArchive
+  | #corruptChecksum
+  | #limitExceeded = if idx < 0 || idx >= zi.metas.len { #badZip } else {
+  m = zi.metas[idx] else #outOfBounds -> zip_empty_meta();
+  if m.is_dir {
+    // Directories carry no file bytes and do not require reading a payload slice.
+    codec_empty()
+  } else if m.local_off < 0
+    || m.local_off + 30 > zi.data.len
+    || codec_u32_le(zi.data, m.local_off) != 67324752 {
+    // Every non-directory entry must point to a valid 30-byte `PK\x03\x04` Local File Header.
+    #badZip
+  } else {
+    // Re-check encryption flags on the Local File Header (bits 0 and 6 = mask 65).
+    lfh_flags = codec_u16_le(zi.data, m.local_off + 6);
+    if bitAnd(lfh_flags, 65) != 0 { #encryptedArchive } else if bitAnd(m.flags, 8) == 0
+      && codec_u32_le(zi.data, m.local_off + 14) != m.crc32 {
+      // When streaming data-descriptor bit 3 is clear, LFH CRC-32 must match CD CRC-32.
+      #corruptChecksum
+    } else {
+      // Payload starts immediately after 30-byte LFH + LFH filename (+26) + LFH extra (+28).
+      ln = codec_u16_le(zi.data, m.local_off + 26);
+      le = codec_u16_le(zi.data, m.local_off + 28);
+      dstart = m.local_off + 30 + ln + le;
+      if m.comp_size < 0 || m.uncomp_size < 0 || dstart + m.comp_size > zi.data.len {
+        #badZip
+      } else if m.uncomp_size > limits.max_uncompressed_bytes { #limitExceeded } else if m.method == 0 {
+        // Stored (method 0): verify exact uncompressed length and IEEE CRC-32 directly.
+        raw = codec_slice_bytes(zi.data, dstart, m.comp_size);
+        if raw.len != m.uncomp_size || crc32_ieee(raw) != m.crc32 { #corruptChecksum } else { raw }
+      } else {
+        // DEFLATE (method 8): inflate under tight bounds and verify CRC-32 + ratio.
+        zip_extract_deflate(zi.data, dstart, m, limits)
+      }
+    }
+  }
+};
+
+/// Opens and extracts every member of a PKZIP archive under `limits`, tracking cumulative
+/// uncompressed bytes across entries so aggregate zip-bombs fail closed with `#limitExceeded`.
+zip_unpack(data: [int], limits: ArchiveLimits) -> [ArchiveEntry]
+  | #badZip
+  | #encryptedArchive
+  | #unsupportedMethod
+  | #unsafeArchivePath
+  | #corruptChecksum
+  | #limitExceeded = match zip_open(data, limits) {
+  #badZip -> #badZip,
+  #encryptedArchive -> #encryptedArchive,
+  #unsupportedMethod -> #unsupportedMethod,
+  #unsafeArchivePath -> #unsafeArchivePath,
+  #limitExceeded -> #limitExceeded,
+  zi -> {
+    // Extract entries in Central Directory order with a shrinking remaining-byte budget.
+    st = loop {
+      initial i = 0;
+      initial .out = archive_empty_entries();
+      initial tot_out = 0;
+      initial .err = 0;
+      while i < zi.metas.len && err == 0;
+      m = zi.metas[i] else #outOfBounds -> zip_empty_meta();
+      // Pass remaining uncompressed byte budget (`max_uncompressed_bytes - tot_out`) per entry.
+      sub_lim = ArchiveLimits(
+        max_uncompressed_bytes: limits.max_uncompressed_bytes - tot_out,
+        max_compression_ratio: limits.max_compression_ratio,
+        max_entry_count: limits.max_entry_count,
+      );
+      match zip_extract_at(zi, i, sub_lim) {
+        #badZip -> {
+          err' = 1;
+        },
+        #corruptChecksum -> {
+          err' = 2;
+        },
+        #limitExceeded -> {
+          err' = 3;
+        },
+        #encryptedArchive -> {
+          err' = 4;
+        },
+        body -> if tot_out + body.len > limits.max_uncompressed_bytes {
+          err' = 3;
+        } else {
+          tot_out' = tot_out + body.len;
+          out' = out.push(ArchiveEntry(path: m.path, data: body, is_dir: m.is_dir));
+        },
+      };
+      i' = i + 1;
     };
+    // Map internal error tag (`1..=4`) back to the public fail-closed union atom.
+    match st.err {
+      1 -> #badZip,
+      2 -> #corruptChecksum,
+      3 -> #limitExceeded,
+      4 -> #encryptedArchive,
+      _ -> st.out,
+    }
+  },
+};
 
 /// Canonical PKZIP builder (UTF-8 bit 11, Stored 0 or DEFLATE 8; rejects u16/u32 overflows).
-zip_pack(entries: [ArchiveEntry], use_deflate: bool) -> [int] | #unsafeArchivePath | #limitExceeded =
-    if entries.len > 65535 {
-        #limitExceeded
-    } else {
-        local st = loop {
-            initial i = 0; initial local_buf = codec_empty(); initial cd_buf = codec_empty(); initial err = 0;
-            while i < entries.len && err == 0;
-            local e = entries[i] else #outOfBounds -> ArchiveEntry(path: codec_empty(), data: codec_empty(), is_dir: false);
-            if !archive_validate_path(e.path) {
-                err' = 1; local_buf' = local_buf; cd_buf' = cd_buf; i' = i + 1;
-            } else {
-                local name = if e.is_dir { e.path.push(47) } else { e.path };
-                local raw = if e.is_dir { codec_empty() } else { e.data };
-                local method = if !e.is_dir && use_deflate { 8 } else { 0 };
-                local comp = if method == 8 { def_compress(raw) } else { raw };
-                local loff = local_buf.len;
-                if name.len > 65535 || raw.len > 4294967295 || comp.len > 4294967295 || loff > 4294967295 {
-                    err' = 2; local_buf' = local_buf; cd_buf' = cd_buf; i' = i + 1;
-                } else {
-                    local crc = crc32_ieee(raw);
-                    local lh0 = codec_push_u16_le(codec_push_u16_le(codec_push_u16_le(codec_push_u32_le(local_buf, 67324752), 20), 2048), method);
-                    local lh1 = codec_push_u32_le(codec_push_u16_le(codec_push_u16_le(lh0, 0), 33), crc);
-                    local lh2 = codec_push_u16_le(codec_push_u16_le(codec_push_u32_le(codec_push_u32_le(lh1, comp.len), raw.len), name.len), 0);
-                    local_buf' = codec_append(codec_append(lh2, name), comp);
-                    local ch0 = codec_push_u16_le(codec_push_u16_le(codec_push_u16_le(codec_push_u32_le(cd_buf, 33639248), 20), 20), 2048);
-                    local ch1 = codec_push_u32_le(codec_push_u16_le(codec_push_u16_le(codec_push_u16_le(ch0, method), 0), 33), crc);
-                    local ch2 = codec_push_u16_le(codec_push_u16_le(codec_push_u32_le(codec_push_u32_le(ch1, comp.len), raw.len), name.len), 0);
-                    local ch3 = codec_push_u32_le(codec_push_u32_le(codec_push_u16_le(codec_push_u16_le(codec_push_u16_le(ch2, 0), 0), 0), 0), loff);
-                    cd_buf' = codec_append(ch3, name);
-                    err' = 0; i' = i + 1;
-                }
-            }
-        };
-        if st.err == 1 {
-            #unsafeArchivePath
-        } else if st.err == 2 || st.local_buf.len > 4294967295 || st.cd_buf.len > 4294967295 {
-            #limitExceeded
-        } else {
-            local eocd0 = codec_push_u16_le(codec_push_u16_le(codec_push_u16_le(codec_push_u32_le(codec_empty(), 101010256), 0), 0), entries.len);
-            local eocd = codec_push_u16_le(codec_push_u32_le(codec_push_u32_le(codec_push_u16_le(eocd0, entries.len), st.cd_buf.len), st.local_buf.len), 0);
-            codec_append(codec_append(st.local_buf, st.cd_buf), eocd)
-        }
-    };
+zip_pack(entries: [ArchiveEntry], use_deflate: bool) -> [int]
+  | #unsafeArchivePath
+  | #limitExceeded = zip_pack_entries(entries, use_deflate);
 
-zip_pack_single(path: [int], data: [int], use_deflate: bool) -> [int] | #unsafeArchivePath | #limitExceeded =
-    zip_pack([ArchiveEntry(path: path, data: data, is_dir: false)], use_deflate);
+/// Convenience helper packing a single regular file `(path, data)` into a PKZIP archive.
+zip_pack_single(path: [int], data: [int], use_deflate: bool) -> [int]
+  | #unsafeArchivePath
+  | #limitExceeded = zip_pack([ArchiveEntry(path:, data:, is_dir: false)], use_deflate);
 
-zip_unpack_default(
-    data: [int],
-) -> [ArchiveEntry] | #badZip | #encryptedArchive | #unsupportedMethod | #unsafeArchivePath | #corruptChecksum | #limitExceeded =
-    zip_unpack(data, archive_limits_default());
+/// Convenience helper unpacking a PKZIP archive with `archive_limits_default()`.
+zip_unpack_default(data: [int]) -> [ArchiveEntry]
+  | #badZip
+  | #encryptedArchive
+  | #unsupportedMethod
+  | #unsafeArchivePath
+  | #corruptChecksum
+  | #limitExceeded = zip_unpack(data, archive_limits_default());

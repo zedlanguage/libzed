@@ -1,0 +1,207 @@
+// MSB-first bzip2 bit reader and canonical Huffman codec (`libzed::codec::bzip2_dec::bits`).
+//
+// Provides MSB-first bitstream refill and bitfield extraction over raw `(data, pos, buf, cnt)`
+// tuples, plus canonical 1..=20-bit Huffman table construction (with Kraft-inequality checks)
+// and single-symbol decoding. Pure (`PortCaps = []`), zero I/O, zero cycle with `bzip2_dec`.
+
+import src.codec.crc.{codec_get_u8, codec_set_i, codec_zeros};
+
+/// Refills an MSB-first bit-reader state until at least `need` bits reside in the low bits of `buf`.
+///
+/// Shifts `buf` left by 8 and ORs in the next unsigned byte on each step. Returns `(pos, buf, cnt)`
+/// on success or `#badBzip2` when the input slice ends before supplying `need` bits.
+bz_br_fill_raw(data: [int], pos: int, buf: int, cnt: int, need: int) -> (int, int, int) | #badBzip2 {
+  // Loop invariant: `c` tracks the exact number of valid buffered bits in the low bits of `b`.
+  st = loop {
+    initial .p = pos;
+    initial .b = buf;
+    initial .c = cnt;
+    initial .err = false;
+    while c < need && !err;
+    if p >= data.len {
+      // Stream ended before supplying `need` bits; abort refill cleanly.
+      err' = true;
+    } else {
+      // Append the next octet to the low 8 bits of the MSB-first accumulator.
+      b' = bitOr(shl(b, 8), codec_get_u8(data, p));
+      p' = p + 1;
+      c' = c + 8;
+    };
+  };
+  if st.err { #badBzip2 } else { (st.p, st.b, st.c) }
+}
+
+/// Reads `k` MSB-first bits from `(data, pos, buf, cnt)`, returning `(pos, buf, cnt, val)`.
+///
+/// Returns `(pos, buf, cnt, 0)` immediately when `k <= 0`, or `#badBzip2` on premature EOF.
+bz_br_bits_raw(data: [int], pos: int, buf: int, cnt: int, k: int) -> (int, int, int, int) | #badBzip2 = if k
+  <= 0 { (pos, buf, cnt, 0) } else {
+  match bz_br_fill_raw(data, pos, buf, cnt, k) {
+    #badBzip2 -> #badBzip2,
+    r -> {
+      // `rem` is the number of unread bits remaining below the `k` bits just extracted.
+      rem = r[2] - k;
+      s = max(0, rem);
+      // Shift down by `s` and mask to isolate the `k`-bit big-endian field.
+      mask = shl(1, k) - 1;
+      val = bitAnd(shr(r[1], s), mask);
+      // Mask off the consumed top `k` bits so `buf` holds only the `rem` unread low bits.
+      keep_mask = if s == 0 { 0 } else { shl(1, s) - 1 };
+      (r[0], bitAnd(r[1], keep_mask), rem, val)
+    },
+  }
+};
+
+/// Reads an unsigned 32-bit big-endian integer from the MSB-first bitstream as two 16-bit halves.
+///
+/// Reading 16 bits at a time keeps intermediate bit-reservoir widths safely within 32-bit bounds.
+bz_br_u32_raw(data: [int], pos: int, buf: int, cnt: int) -> (int, int, int, int)
+  | #badBzip2 = match bz_br_bits_raw(data, pos, buf, cnt, 16) {
+  #badBzip2 -> #badBzip2,
+  hi -> match bz_br_bits_raw(data, hi[0], hi[1], hi[2], 16) {
+    #badBzip2 -> #badBzip2,
+    lo -> (lo[0], lo[1], lo[2], bitOr(shl(hi[3], 16), lo[3])),
+  },
+};
+
+/// Returns the byte-aligned stream position after discarding any fractional trailing bits.
+///
+/// Used at the end of a bzip2 stream (after the EOS combined CRC) to locate concatenated streams.
+bz_br_align_byte_pos_raw(pos: int, cnt: int) -> int = pos - cnt div 8;
+
+/// Counts occurrences of bzip2 Huffman code lengths (`1..=20`) in `lens`.
+///
+/// Rejects any code length outside `1..=20` with `#badBzip2` and returns `(counts, max_bits)`.
+local bz_count_lens(lens: [int]) -> ([int], int[0..=20]) | #badBzip2 {
+  // Accumulate per-length symbol counts in `counts[1..=20]` and track the longest code depth.
+  cs = loop {
+    initial i = 0;
+    initial .counts = codec_zeros(21);
+    initial .max_b = 0;
+    initial .bad = false;
+    while i < lens.len && !bad;
+    l = lens[i] else #outOfBounds -> 0;
+    if l < 1 || l > 20 {
+      // bzip2 requires every symbol in a Huffman table to have length `1..=20`.
+      bad' = true;
+    } else {
+      // Increment length-`l` histogram bucket and update the maximum observed length.
+      prev = counts[l] else #outOfBounds -> 0;
+      counts' = codec_set_i(counts, l, prev + 1);
+      max_b' = max(l, max_b);
+    };
+    i' = i + 1;
+  };
+  if cs.bad { #badBzip2 } else {
+    // Narrow `max_b` explicitly to `int[0..=20]` for canonical table callers.
+    raw_max = cs.max_b;
+    mb = if raw_max is int[0..=20] { raw_max } else { 0 };
+    (cs.counts, mb)
+  }
+}
+
+/// Verifies that the bit-length histogram `counts[1..=20]` satisfies the Kraft inequality.
+///
+/// Starts with 1 root slot, doubles available leaves at each bit depth, and subtracts assigned codes.
+local bz_kraft_ok(counts: [int]) -> bool {
+  kraft = loop {
+    initial l = 1;
+    initial .left = 1;
+    while l <= 20 && left >= 0;
+    left' = left * 2 - (counts[l] else #outOfBounds -> 0);
+    l' = l + 1;
+  }.left;
+  kraft >= 0
+}
+
+/// Builds a canonical bzip2 Huffman table (`counts[1..=20]`, sorted `syms`, `max_bits`).
+///
+/// Validates both per-symbol code-length bounds (`1..=20`) and the Kraft inequality, failing
+/// closed with `#badBzip2` on oversubscribed trees.
+bz_build_huff_raw(lens: [int]) -> ([int], [int], int[0..=20]) | #badBzip2 = match bz_count_lens(lens) {
+  #badBzip2 -> #badBzip2,
+  cs -> if !bz_kraft_ok(cs[0]) { #badBzip2 } else {
+    // Phase 1: compute exclusive starting write offset in `syms` for each code length.
+    offs = loop {
+      initial l = 1;
+      initial .cur = 0;
+      initial .arr = codec_zeros(21);
+      while l <= 20;
+      arr' = codec_set_i(arr, l, cur);
+      cur' = cur + (cs[0][l] else #outOfBounds -> 0);
+      l' = l + 1;
+    };
+    // Phase 2: scatter symbols in canonical `(length, symbol_index)` ascending order.
+    syms = loop {
+      initial i = 0;
+      initial pa = offs.arr;
+      initial .out = codec_zeros(offs.cur);
+      while i < lens.len;
+      l = lens[i] else #outOfBounds -> 0;
+      p = pa[l] else #outOfBounds -> 0;
+      out' = codec_set_i(out, p, i);
+      pa' = codec_set_i(pa, l, p + 1);
+      i' = i + 1;
+    }.out;
+    (cs[0], syms, cs[1])
+  },
+};
+
+/// Decodes one canonical Huffman symbol from MSB-first `(data, pos, buf, cnt)`.
+///
+/// Consumes one bit per code length `1..=max_bits` until the candidate code falls inside the
+/// canonical range for length `l`, returning `(next_pos, next_buf, next_cnt, sym)` or `#badBzip2`.
+bz_decode_sym_raw(data: [int], pos: int, buf: int, cnt: int, counts: [int], syms: [int], max_bits: int) -> (
+  int,
+  int,
+  int,
+  int,
+)
+  | #badBzip2 {
+  // Walk bit lengths `1..=max_bits`; `first` tracks the smallest canonical code at length `l`.
+  st = loop {
+    initial .p = pos;
+    initial .b = buf;
+    initial .c = cnt;
+    initial l = 1;
+    initial code = 0;
+    initial first = 0;
+    initial idx = 0;
+    initial .found_ok = false;
+    initial .found = 0;
+    initial .err = false;
+    while l <= max_bits && !found_ok && !err;
+    match bz_br_bits_raw(data, p, b, c, 1) {
+      #badBzip2 -> {
+        // Bitstream truncated mid-codeword.
+        err' = true;
+        l' = l + 1;
+      },
+      pr -> {
+        // Shift incoming bit into candidate codeword and test length-`l` symbol count.
+        nc = code * 2 + pr[3];
+        lc = counts[l] else #outOfBounds -> 0;
+        p' = pr[0];
+        b' = pr[1];
+        c' = pr[2];
+        code' = nc;
+        l' = l + 1;
+        if nc - lc < first {
+          // Canonical match: resolve symbol from `syms[idx + (nc - first)]`.
+          slot = idx + (nc - first);
+          if slot >= 0 && slot < syms.len {
+            found' = syms[slot] else #outOfBounds -> 0;
+            found_ok' = true;
+          } else {
+            err' = true;
+          }
+        } else {
+          // Advance canonical base code and symbol table offset to length `l + 1`.
+          first' = (first + lc) * 2;
+          idx' = idx + lc;
+        }
+      },
+    }
+  };
+  if st.err || !st.found_ok { #badBzip2 } else { (st.p, st.b, st.c, st.found) }
+}

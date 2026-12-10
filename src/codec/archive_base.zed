@@ -1,97 +1,125 @@
 // Shared container archive limits, entry types, anti-path-traversal validator, and
-// `O(1)` path hashing (`libzed::codec::archive_base`, `PortCaps = []`). Pure, zero I/O.
+// `O(1)`-overhead path hashing (`libzed::codec::archive_base`, `PortCaps = []`).
+//
+// Centralizes the fail-closed security contracts shared by TAR, ZIP, and RAR unpackers:
+// - `ArchiveLimits`: anti-zip-bomb caps on output bytes, expansion ratio, and entry count.
+// - `ArchiveEntry`: normalized path/payload record (`is_dir == true` carries empty `data`).
+// - `archive_validate_path`: rejects traversal (`..`), absolute roots, backslashes, NUL, and `:`.
+// - `archive_ratio_ok`: enforces expansion bounds while exempting tiny files (`<= 256 B`).
+// - `archive_hash_path` & `archive_trim_nul`: deterministic FNV-1a hashing and header trimming.
 
 import src.codec.crc.{codec_empty, codec_get_u8};
 
-/// Anti-zip-bomb caps enforced across all archive unpackers (bytes, ratio, entry count).
+/// Anti-zip-bomb resource caps enforced across all archive unpackers (bytes, ratio, entry count).
 struct ArchiveLimits {
-    max_uncompressed_bytes: int,
-    max_compression_ratio: int,
-    max_entry_count: int,
+  /// Maximum cumulative uncompressed payload bytes permitted across an archive.
+  max_uncompressed_bytes: int,
+  /// Maximum `uncompressed / max(1, compressed)` expansion ratio (`<= 0` disables ratio cap).
+  max_compression_ratio: int,
+  /// Maximum number of archive members allowed in a single unpack call.
+  max_entry_count: int,
 }
 
-/// Single normalized archive member (`is_dir == true` carries empty `data`).
+/// Single normalized archive member (`is_dir == true` carries an empty `data` byte array).
 struct ArchiveEntry {
-    path: [int],
-    data: [int],
-    is_dir: bool,
+  /// Relative POSIX-normalized UTF-8 entry path bytes (never empty, never leading `/`).
+  path: [int],
+  /// Extracted file payload bytes (empty for directories and 0-byte regular files).
+  data: [int],
+  /// `true` when this entry represents a directory rather than a regular file.
+  is_dir: bool,
 }
 
-archive_limits_default() -> ArchiveLimits =
-    ArchiveLimits(
-        max_uncompressed_bytes: 67108864,
-        max_compression_ratio: 100,
-        max_entry_count: 4096,
-    );
+/// Returns conservative default archive limits (64 MiB output, 100x ratio, 4,096 entries).
+archive_limits_default() -> ArchiveLimits = ArchiveLimits(
+  max_uncompressed_bytes: 67108864,
+  max_compression_ratio: 100,
+  max_entry_count: 4096,
+);
 
+/// Returns an empty typed `[ArchiveEntry]` list for initializing unpacker accumulators.
 archive_empty_entries() -> [ArchiveEntry] = [];
 
-/// Fail-closed anti-path-traversal validator: rejects empty paths, leading `/` or `\`,
-/// NUL, drive colons `:`, backslashes `\`, and any `..` segment (`#unsafeArchivePath`).
-archive_validate_path(path: [int]) -> bool =
-    if path.len == 0 {
-        false
-    } else {
-        local b0 = codec_get_u8(path, 0);
-        if b0 == 47 || b0 == 92 {
-            false
-        } else {
-            local st = loop {
-                initial i = 0;
-                initial seg_len = 0;
-                initial dot_count = 0;
-                initial bad = false;
-                while i < path.len && !bad;
-                local b = codec_get_u8(path, i);
-                if b == 0 || b == 92 || b == 58 {
-                    bad' = true; seg_len' = seg_len; dot_count' = dot_count;
-                } else if b == 47 {
-                    bad' = seg_len == 2 && dot_count == 2;
-                    seg_len' = 0;
-                    dot_count' = 0;
-                } else {
-                    bad' = false;
-                    seg_len' = seg_len + 1;
-                    dot_count' = if b == 46 { dot_count + 1 } else { dot_count };
-                };
-                i' = i + 1;
-            };
-            !st.bad && !(st.seg_len == 2 && st.dot_count == 2)
-        }
+/// Fail-closed anti-path-traversal validator (`#unsafeArchivePath` predicate).
+///
+/// Rejects empty paths, leading `/` (47) or `\` (92), embedded NUL (0), Windows backslashes
+/// (92), drive colons `:` (58), and any `..` parent-directory segment (`seg_len == 2 &&
+/// dot_count == 2`) either before `/` or at the end of the path.
+archive_validate_path(path: [int]) -> bool = if path.len == 0 {
+  // Reject empty paths immediately.
+  false
+} else {
+  b0 = codec_get_u8(path, 0);
+  if b0 == 47 || b0 == 92 {
+    // Reject absolute POSIX (`/`) or Windows (`\`) paths.
+    false
+  } else {
+    st = loop {
+      initial i = 0;
+      // Length of the current `/`-delimited path component.
+      initial .seg_len = 0;
+      // Number of ASCII `.` (46) bytes seen in the current component.
+      initial .dot_count = 0;
+      // Latched fail-closed rejection flag.
+      initial .bad = false;
+      while i < path.len && !bad;
+      b = codec_get_u8(path, i);
+      if b == 0 || b == 92 || b == 58 {
+        // Reject NUL, backslash, or drive-letter colon anywhere in the path.
+        bad' = true;
+      } else if b == 47 {
+        // On `/`, reject if the just-finished segment was `..`, then reset counters.
+        bad' = seg_len == 2 && dot_count == 2;
+        seg_len' = 0;
+        dot_count' = 0;
+      } else {
+        // Accumulate ordinary segment bytes and track consecutive dot count.
+        bad' = false;
+        seg_len' = seg_len + 1;
+        dot_count' = if b == 46 { dot_count + 1 } else { dot_count };
+      };
+      i' = i + 1;
     };
+    // Also check the trailing segment in case the path ends with `..` without a final `/`.
+    !st.bad && !(st.seg_len == 2 && st.dot_count == 2)
+  }
+};
 
-/// Anti-zip-bomb ratio guard (`out_len <= comp_len * max_ratio` when `max_ratio > 0` and `out_len > 256`).
-archive_ratio_ok(comp_len: int, out_len: int, max_ratio: int) -> bool =
-    if max_ratio <= 0 || out_len <= 256 {
-        true
-    } else {
-        local base = if comp_len <= 0 { 1 } else { comp_len };
-        out_len <= base * max_ratio
-    };
+/// Anti-zip-bomb ratio check: allows `out_len <= max(1, comp_len) * max_ratio`.
+///
+/// Always permits tiny payloads (`out_len <= 256`) and callers that disable ratio checks
+/// (`max_ratio <= 0`).
+archive_ratio_ok(comp_len: int, out_len: int, max_ratio: int) -> bool = if max_ratio <= 0 || out_len <= 256 {
+  true
+} else {
+  // Clamp non-positive compressed sizes to `1` so zero-length inputs cannot bypass the bound.
+  base = max(comp_len, 1);
+  out_len <= base * max_ratio
+};
 
-// Deterministic 31-bit FNV-1a path hash (strictly zero-allocation O(|path|)).
-local archive_hash_rec(path: [int], i: int, h: int) -> int =
-    if i >= path.len {
-        h
-    } else {
-        archive_hash_rec(path, i + 1, bitAnd(bitXor(h, codec_get_u8(path, i)) * 16777619, 2147483647))
-    };
+/// Tail-recursive 31-bit FNV-1a mixer (strictly zero-allocation `O(|path|)`).
+local archive_hash_rec(path: [int], i: int[0..], h: int) -> int = if i >= path.len { h } else {
+  // Mix byte `i` with FNV prime `16777619` and mask to positive 31-bit hash space.
+  next_h = bitAnd(bitXor(h, codec_get_u8(path, i)) * 16777619, 2147483647);
+  archive_hash_rec(path, i + 1, next_h)
+};
 
-archive_hash_path(path: [int]) -> int =
-    archive_hash_rec(path, 0, 2166136261);
+/// Deterministic 31-bit FNV-1a hash of a path byte slice (offset basis `2166136261`).
+archive_hash_path(path: [int]) -> int = archive_hash_rec(path, 0, 2166136261);
 
-// Strip trailing NUL bytes from a fixed-width header byte slice.
-archive_trim_nul(src: [int], start: int, max_len: int) -> [int] =
-    loop {
-        initial i = 0;
-        initial out = codec_empty();
-        initial done = false;
-        while i < max_len && !done;
-        local b = codec_get_u8(src, start + i);
-        if b == 0 {
-            done' = true; out' = out;
-        } else {
-            done' = false; out' = out.push(b);
-        };
-        i' = i + 1;
-    }.out;
+/// Copies bytes from `src[start..start+max_len]` up to (and excluding) the first NUL (`0`) byte.
+archive_trim_nul(src: [int], start: int, max_len: int) -> [int] = loop {
+  initial i = 0;
+  initial .out = codec_empty();
+  initial done = false;
+  while i < max_len && !done;
+  b = codec_get_u8(src, start + i);
+  if b == 0 {
+    // Stop at the first NUL terminator; `out` carries forward unchanged.
+    done' = true;
+  } else {
+    done' = false;
+    out' = out.push(b);
+  };
+  i' = i + 1;
+}.out;

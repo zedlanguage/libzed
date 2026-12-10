@@ -1,554 +1,396 @@
 // Structured immutable diagnostics, closed repair menus, non-overlapping fix plans,
 // control/bidi sanitization, and deterministic plain / ANSI / JSON renderers
-// (`libzed::text::diag`, `PortCaps = []`). Pure, zero global state, zero Unicode sentinels.
+// (`libzed::text::diag`, `PortCaps = []`).
+//
+// Public facade defining all diagnostic model structs/unions (`Severity`, `RepairSafety`,
+// `TextEdit`, `RepairOption`, `DiagLabel`, `DiagDoc`, `DiagBag`, `FixPlanEntry`, `FixPlan`)
+// and delegating radix conflict resolution and text/JSON formatting to
+// `src.text.diag.{fix_plan,render}`. Pure, zero global state, zero Unicode sentinels.
+
+import src.codec.base.{
+  JsonWriter,
+  json_begin_arr,
+  json_begin_obj,
+  json_end_arr,
+  json_end_obj,
+  json_field_key,
+  json_field_str,
+  json_finish,
+  json_new,
+};
 
 import src.core.brand.{byte_off_raw, file_idx, file_raw};
-import src.codec.base.{
-    JsonWriter,
-    json_begin_arr,
-    json_begin_obj,
-    json_end_arr,
-    json_end_obj,
-    json_field_int,
-    json_field_key,
-    json_field_str,
-    json_finish,
-    json_new,
-    json_val_str,
+
+import src.text.diag.fix_plan.{diag_sweep_conflicts};
+
+import src.text.diag.render.{
+  diag_format_header,
+  diag_sanitize_u8,
+  diag_span_location_str,
+  diag_write_fields_json,
 };
-import src.text.text.{
-    LineCol,
-    SourceMap,
-    Span,
-    ascii_byte_str,
-    int_to_dec,
-    int_to_hex_padded,
-    join_str,
-    source_map_get,
-    source_map_line_col,
-    span_new,
-};
+
+import src.text.text.{SourceMap, Span, int_to_dec, join_str, span_new};
 
 // --- Core Diagnostic & Closed Repair-Menu Data Model ---
 
 /// Diagnostic severity; `#remark` never triggers `--deny-warnings` in `diag_bag_has_fatal`.
 type Severity = #error | #warning | #note | #remark;
+
+/// Safety tier of a closed repair option (strictly ordered from safest to most invasive).
 type RepairSafety = #machineSafe | #behaviorChanging | #apiChanging;
 
+/// Maps a `Severity` atom to its canonical lowercase diagnostic header label.
 severity_label(s: Severity) -> Utf8String = match s {
-    #error -> "error",
-    #warning -> "warning",
-    #note -> "note",
-    #remark -> "remark",
+  #error -> "error",
+  #warning -> "warning",
+  #note -> "note",
+  #remark -> "remark",
 };
 
-severity_rank(s: Severity) -> int = match s {
-    #error -> 3,
-    #warning -> 2,
-    #note -> 1,
-    #remark -> 0,
-};
+/// Maps a `Severity` atom to its monotonic numeric rank (`0=remark .. 3=error`).
+severity_rank(s: Severity) -> int[0..=3] = match s { #error -> 3, #warning -> 2, #note -> 1, #remark -> 0 };
 
+/// Maps a `RepairSafety` atom to its human-readable hyphenated label.
 repair_safety_label(s: RepairSafety) -> Utf8String = match s {
-    #machineSafe -> "machine-safe",
-    #behaviorChanging -> "behavior-changing",
-    #apiChanging -> "api-changing",
+  #machineSafe -> "machine-safe",
+  #behaviorChanging -> "behavior-changing",
+  #apiChanging -> "api-changing",
 };
 
-repair_safety_rank(s: RepairSafety) -> int = match s {
-    #machineSafe -> 0,
-    #behaviorChanging -> 1,
-    #apiChanging -> 2,
+/// Maps a `RepairSafety` atom to its monotonic safety threshold rank (`0..=2`).
+repair_safety_rank(s: RepairSafety) -> int[0..=2] = match s {
+  #machineSafe -> 0,
+  #behaviorChanging -> 1,
+  #apiChanging -> 2,
 };
 
-struct TextEdit {
-    span: Span,
-    replacement: Utf8String,
-}
+/// Single byte-span replacement edit inside a `RepairOption`.
+struct TextEdit { span: Span, replacement: Utf8String }
 
-struct RepairOption {
-    title: Utf8String,
-    safety: RepairSafety,
-    edits: [TextEdit],
-}
+/// One candidate structured repair in a diagnostic's closed repair menu.
+struct RepairOption { title: Utf8String, safety: RepairSafety, edits: [TextEdit] }
 
-struct DiagLabel {
-    span: Span,
-    message: Utf8String,
-    primary: bool,
-}
+/// Primary or secondary source-span annotation attached to a `DiagDoc`.
+struct DiagLabel { span: Span, message: Utf8String, primary: bool }
 
+/// Complete immutable diagnostic document with code, severity, span, labels, notes, and repairs.
 struct DiagDoc {
-    code: Utf8String,
-    severity: Severity,
-    title: Utf8String,
-    primary_span: Span,
-    labels: [DiagLabel],
-    notes: [Utf8String],
-    repairs: [RepairOption],
+  code: Utf8String,
+  severity: Severity,
+  title: Utf8String,
+  primary_span: Span,
+  labels: [DiagLabel],
+  notes: [Utf8String],
+  repairs: [RepairOption],
 }
 
-struct DiagBag {
-    local _tag: #diagBag = #diagBag,
-    docs: [DiagDoc],
-}
+/// Ordered append-only collection of emitted `DiagDoc` values.
+struct DiagBag { local _tag: #diagBag = #diagBag, docs: [DiagDoc] }
 
+/// Creates an empty `DiagBag`.
 diag_bag_new() -> DiagBag = DiagBag(docs: []);
+
+/// Returns the total number of diagnostics in `b`.
 diag_bag_len(b: DiagBag) -> int = b.docs.len;
 
-diag_bag_push(b: DiagBag, doc: DiagDoc) -> DiagBag =
-    b with { docs = b.docs.push(doc) };
+/// Appends `doc` to `b`, returning the updated `DiagBag`.
+diag_bag_push(b: DiagBag, doc: DiagDoc) -> DiagBag = b with { docs = b.docs.push(doc) };
 
+/// Sentinel empty `DiagDoc` used as a default value and lightweight record template.
 local empty_doc() -> DiagDoc = DiagDoc(
-    code: "",
-    severity: #note,
-    title: "",
-    primary_span: span_new(file_idx(0), 0, 0),
-    labels: [],
-    notes: [],
-    repairs: [],
+  code: "",
+  severity: #note,
+  title: "",
+  primary_span: span_new(file_idx(0), 0, 0),
+  labels: [],
+  notes: [],
+  repairs: [],
 );
 
-local empty_repair() -> RepairOption = RepairOption(
-    title: "",
-    safety: #apiChanging,
-    edits: [],
-);
+/// Sentinel empty `RepairOption` used for unreachable out-of-bounds array fallbacks.
+local empty_repair() -> RepairOption = RepairOption(title: "", safety: #apiChanging, edits: []);
 
+/// Counts diagnostics in `b` whose severity is `#error`.
 diag_bag_error_count(b: DiagBag) -> int = loop {
-    initial i = 0;
-    initial cnt = 0;
-    while i < b.docs.len;
-    local d = b.docs[i] else #outOfBounds -> empty_doc();
-    local is_err_sev = match d.severity { #error -> true, _ -> false };
-    cnt' = if is_err_sev { cnt + 1 } else { cnt };
-    i' = i + 1;
+  initial i = 0;
+  initial .cnt = 0;
+  while i < b.docs.len;
+  // Exhaustive match over closed `Severity` avoids wildcard defaults.
+  d = b.docs[i] else #outOfBounds -> empty_doc();
+  is_err_sev = match d.severity { #error -> true, #warning -> false, #note -> false, #remark -> false };
+  cnt' = if is_err_sev { cnt + 1 } else { cnt };
+  i' = i + 1;
 }.cnt;
 
+/// Counts diagnostics in `b` whose severity is `#warning`.
 diag_bag_warning_count(b: DiagBag) -> int = loop {
-    initial i = 0;
-    initial cnt = 0;
-    while i < b.docs.len;
-    local d = b.docs[i] else #outOfBounds -> empty_doc();
-    local is_warn = match d.severity { #warning -> true, _ -> false };
-    cnt' = if is_warn { cnt + 1 } else { cnt };
-    i' = i + 1;
+  initial i = 0;
+  initial .cnt = 0;
+  while i < b.docs.len;
+  // `#remark` and `#note` diagnostics are intentionally excluded from warning counts.
+  d = b.docs[i] else #outOfBounds -> empty_doc();
+  is_warn = match d.severity { #warning -> true, #error -> false, #note -> false, #remark -> false };
+  cnt' = if is_warn { cnt + 1 } else { cnt };
+  i' = i + 1;
 }.cnt;
 
+/// Returns `true` iff `b` contains at least one `#error` diagnostic.
 diag_bag_has_errors(b: DiagBag) -> bool = diag_bag_error_count(b) > 0;
 
-// Notice `Severity::Remark` NEVER trips `--deny-warnings`.
-diag_bag_has_fatal(b: DiagBag, deny_warnings: bool) -> bool =
-    diag_bag_error_count(b) > 0 || (deny_warnings && diag_bag_warning_count(b) > 0);
+/// Returns `true` when `b` has errors, or warnings under `deny_warnings` (`#remark` never trips).
+diag_bag_has_fatal(b: DiagBag, deny_warnings: bool) -> bool = diag_bag_error_count(b) > 0
+  || deny_warnings && diag_bag_warning_count(b) > 0;
 
-// --- Control-Character & Bidi Sanitizer (Reuses Prelude `text_escape_needed`) ---
+// --- Control-Character & Bidi Sanitizer ---
 
-/// Replaces invalid surrogates with `\u{fffd}` and escapes control/bidi scalars via `text_escape_needed`.
-sanitize_u8(bs: [int]) -> Utf8String = loop {
-    initial i = 0;
-    initial out = "";
-    while i < bs.len;
-    local b = bs[i] else #outOfBounds -> 0;
-    local frag = if b < 0 || b > 1114111 || (b >= 55296 && b <= 57343) {
-        "\\u{fffd}"
-    } else if b == 9 || b == 10 {
-        ascii_byte_str(b)
-    } else if b >= 127 || text_escape_needed(b) {
-        "\\u{" ++ int_to_hex_padded(b, 4) ++ "}"
-    } else {
-        ascii_byte_str(b)
-    };
-    out' = out ++ frag;
-    i' = i + 1;
-}.out;
+/// Replaces invalid surrogates with `\u{fffd}` and escapes control/bidi scalars via
+/// prelude `text_escape_needed`.
+sanitize_u8(bs: [int]) -> Utf8String = diag_sanitize_u8(bs) test {
+  [97, 7, 98] -> "a\\u{0007}b",
+  [65, 27, 66] -> "A\\u{001b}B",
+}
 
 // --- Non-Overlapping Verified FixPlan Builder ---
 
+/// One admitted non-overlapping repair entry selected by `build_fix_plan`.
 struct FixPlanEntry {
-    diag_code: Utf8String,
-    option_title: Utf8String,
-    safety: RepairSafety,
-    edits: [TextEdit],
+  diag_code: Utf8String,
+  option_title: Utf8String,
+  safety: RepairSafety,
+  edits: [TextEdit],
 }
 
-struct FixPlan {
-    entries: [FixPlanEntry],
-    skipped_overlapping: int,
+/// Verified non-overlapping repair plan plus count of skipped conflicting candidates.
+struct FixPlan { entries: [FixPlanEntry], skipped_overlapping: int }
+
+/// Filters `doc.repairs` to non-empty options whose safety rank does not exceed `cap`.
+local collect_eligible_repairs(doc: DiagDoc, cap: int[0..=2]) -> [RepairOption] = loop {
+  initial r = 0;
+  initial .acc: [RepairOption] = [];
+  while r < doc.repairs.len;
+  opt = doc.repairs[r] else #outOfBounds -> empty_repair();
+  // Require at least one edit and safety rank at or below the caller's threshold.
+  acc' = if repair_safety_rank(opt.safety) <= cap && opt.edits.len > 0 { acc.push(opt) } else { acc };
+  r' = r + 1;
+}.acc;
+
+/// Appends normalized edit coordinates `(file, start, end, cid)` from `edits` onto flat arrays.
+local append_candidate_edits(
+  edits: [TextEdit],
+  cid: int,
+  e_files: [int],
+  e_starts: [int],
+  e_ends: [int],
+  e_cands: [int],
+) -> ([int], [int], [int], [int]) {
+  st = loop {
+    initial k = 0;
+    initial .ef = e_files;
+    initial .es = e_starts;
+    initial .ee = e_ends;
+    initial .ec = e_cands;
+    while k < edits.len;
+    ed = edits[k] else #outOfBounds -> TextEdit(span: span_new(file_idx(0), 0, 0), replacement: "");
+    // Clamp span coordinates non-negative so LSD radix keys are non-negative.
+    e_lo = max(0, byte_off_raw(ed.span.start));
+    e_hi = max(e_lo, byte_off_raw(ed.span.end));
+    ef' = ef.push(max(0, file_raw(ed.span.file)));
+    es' = es.push(e_lo);
+    ee' = ee.push(e_hi);
+    ec' = ec.push(cid);
+    k' = k + 1;
+  };
+  (st.ef, st.es, st.ee, st.ec)
 }
 
-// Edit-level overlap predicate: catches half-open interval overlap AND identical
-// zero-width point insertions `[p, p)` in the same file.
-local interval_conflicts(a0: int, a1: int, b0: int, b1: int) -> bool =
-    if a0 == a1 && b0 == b1 {
-        a0 == b0
-    } else if a0 == a1 {
-        a0 >= b0 && a0 < b1
-    } else if b0 == b1 {
-        b0 >= a0 && b0 < a1
-    } else {
-        a0 < b1 && b0 < a1
+/// Collects unambiguous single-option candidates and flattens all their edits into parallel arrays.
+local collect_fix_candidates(bag: DiagBag, cap: int[0..=2]) -> ([FixPlanEntry], [int], [int], [int], [int]) {
+  st = loop {
+    initial i = 0;
+    initial .cands: [FixPlanEntry] = [];
+    initial .ef: [int] = [];
+    initial .es: [int] = [];
+    initial .ee: [int] = [];
+    initial .ec: [int] = [];
+    while i < bag.docs.len;
+    doc = bag.docs[i] else #outOfBounds -> empty_doc();
+    eligible = collect_eligible_repairs(doc, cap);
+    if eligible.len == 1 {
+      // Only unambiguous single-option diagnostics participate in automated fix plans.
+      winner = eligible[0] else #outOfBounds -> empty_repair();
+      cid = cands.len;
+      app = append_candidate_edits(winner.edits, cid, ef, es, ee, ec);
+      cands' = cands.push(
+        FixPlanEntry(
+          diag_code: doc.code,
+          option_title: winner.title,
+          safety: winner.safety,
+          edits: winner.edits,
+        ),
+      );
+      ef' = app[0];
+      es' = app[1];
+      ee' = app[2];
+      ec' = app[3];
     };
-
-local diag_fill_ints(n: int, val: int) -> [int] = loop {
-    initial i = 0;
-    initial out = [];
-    while i < n;
-    out' = out.push(val);
     i' = i + 1;
-}.out;
+  };
+  (st.cands, st.ef, st.es, st.ee, st.ec)
+}
 
-local diag_fill_bools(n: int, val: bool) -> [bool] = loop {
-    initial i = 0;
-    initial out = [];
-    while i < n;
-    out' = out.push(val);
-    i' = i + 1;
-}.out;
-
-// Stable 8-bit LSD radix permutation of `order` keyed by non-negative `keys[order[i]]` (`O(E)`).
-local diag_radix_sort_order(keys: [int], order: [int]) -> [int] = {
-    local n = order.len;
-    if n <= 1 {
-        order
-    } else {
-        local hi = loop {
-            initial i = 0;
-            initial mx = 0;
-            while i < n;
-            local k = keys[order[i] else #outOfBounds -> 0] else #outOfBounds -> 0;
-            mx' = if k > mx { k } else { mx };
-            i' = i + 1;
-        }.mx;
-        loop {
-            initial shift = 0;
-            initial rem = hi;
-            initial ord = order;
-            while rem > 0 || shift == 0;
-            local s = if shift < 0 { 0 } else { shift };
-            local counts = loop {
-                initial i = 0;
-                initial c = diag_fill_ints(256, 0);
-                while i < n;
-                local k = keys[ord[i] else #outOfBounds -> 0] else #outOfBounds -> 0;
-                local b = bitAnd(shr(k, s), 255);
-                local cur = c[b] else #outOfBounds -> 0;
-                c' = c.set(b, cur + 1) else #outOfBounds -> c;
-                i' = i + 1;
-            }.c;
-            local starts = loop {
-                initial b = 0;
-                initial sum = 0;
-                initial pos = diag_fill_ints(256, 0);
-                while b < 256;
-                local cnt = counts[b] else #outOfBounds -> 0;
-                pos' = pos.set(b, sum) else #outOfBounds -> pos;
-                sum' = sum + cnt;
-                b' = b + 1;
-            }.pos;
-            local next_ord = loop {
-                initial i = 0;
-                initial pos = starts;
-                initial out = diag_fill_ints(n, 0);
-                while i < n;
-                local eid = ord[i] else #outOfBounds -> 0;
-                local k = keys[eid] else #outOfBounds -> 0;
-                local b = bitAnd(shr(k, s), 255);
-                local dst = pos[b] else #outOfBounds -> 0;
-                out' = out.set(dst, eid) else #outOfBounds -> out;
-                pos' = pos.set(b, dst + 1) else #outOfBounds -> pos;
-                i' = i + 1;
-            }.out;
-            ord' = next_ord;
-            rem' = shr(rem, 8);
-            shift' = shift + 8;
-        }.ord
-    }
-};
+/// Builds the final `FixPlan` by preserving surviving candidates in deterministic order.
+local build_surviving_plan(cands: [FixPlanEntry], cand_ok: [bool]) -> FixPlan {
+  fin = loop {
+    initial c = 0;
+    initial .entries: [FixPlanEntry] = [];
+    initial .skipped = 0;
+    while c < cands.len;
+    // Partition candidates into admitted entries vs skipped conflict count.
+    keep = cand_ok[c] else #outOfBounds -> false;
+    entry = cands[c]
+      else #outOfBounds -> FixPlanEntry(diag_code: "", option_title: "", safety: #apiChanging, edits: []);
+    entries' = if keep { entries.push(entry) } else { entries };
+    skipped' = if keep { skipped } else { skipped + 1 };
+    c' = c + 1;
+  };
+  FixPlan(entries: fin.entries, skipped_overlapping: fin.skipped)
+}
 
 /// Admits unambiguous single-option repairs with `safety <= max_safety` via an `O(K + E)`
 /// radix-sorted per-file sweep rejecting cross-repair, self-overlapping, and point-edit clashes.
-build_fix_plan(bag: DiagBag, max_safety: RepairSafety) -> FixPlan = {
-    local cap = repair_safety_rank(max_safety);
-    // 1. Collect eligible single-option candidate repairs and flatten all their edits.
-    local prep = loop {
-        initial i = 0;
-        initial cands = [];
-        initial e_files = [];
-        initial e_starts = [];
-        initial e_ends = [];
-        initial e_cands = [];
-        while i < bag.docs.len;
-        local doc = bag.docs[i] else #outOfBounds -> empty_doc();
-        local eligible = loop {
-            initial r = 0;
-            initial acc = [];
-            while r < doc.repairs.len;
-            local opt = doc.repairs[r] else #outOfBounds -> empty_repair();
-            acc' = if repair_safety_rank(opt.safety) <= cap && opt.edits.len > 0 {
-                acc.push(opt)
-            } else {
-                acc
-            };
-            r' = r + 1;
-        }.acc;
-        local can_apply = eligible.len == 1;
-        local winner = eligible[0] else #outOfBounds -> empty_repair();
-        local cid = cands.len;
-        local added = if can_apply {
-            loop {
-                initial k = 0;
-                initial ef = e_files;
-                initial es = e_starts;
-                initial ee = e_ends;
-                initial ec = e_cands;
-                while k < winner.edits.len;
-                local ed = winner.edits[k] else #outOfBounds -> TextEdit(
-                    span: span_new(file_idx(0), 0, 0),
-                    replacement: "",
-                );
-                local e_lo = max(0, byte_off_raw(ed.span.start));
-                local e_hi = max(e_lo, byte_off_raw(ed.span.end));
-                ef' = ef.push(max(0, file_raw(ed.span.file)));
-                es' = es.push(e_lo);
-                ee' = ee.push(e_hi);
-                ec' = ec.push(cid);
-                k' = k + 1;
-            }
-        } else {
-            ({ k: 0, ef: e_files, es: e_starts, ee: e_ends, ec: e_cands })
-        };
-        cands' = if can_apply {
-            cands.push(FixPlanEntry(
-                diag_code: doc.code,
-                option_title: winner.title,
-                safety: winner.safety,
-                edits: winner.edits,
-            ))
-        } else {
-            cands
-        };
-        e_files' = added.ef;
-        e_starts' = added.es;
-        e_ends' = added.ee;
-        e_cands' = added.ec;
-        i' = i + 1;
-    };
-    local num_cands = prep.cands.len;
-    local num_edits = prep.e_files.len;
-    if num_cands == 0 {
-        FixPlan(entries: [], skipped_overlapping: 0)
-    } else {
-        // 2. Two-pass stable LSD radix sort by `(file, start)` (no 30-bit truncation).
-        local init_ord = loop {
-            initial i = 0;
-            initial out = [];
-            while i < num_edits;
-            out' = out.push(i);
-            i' = i + 1;
-        }.out;
-        local by_start = diag_radix_sort_order(prep.e_starts, init_ord);
-        local sorted_ord = diag_radix_sort_order(prep.e_files, by_start);
-
-        // 3. Single linear conflict sweep over `(file, start)`-sorted edits.
-        local swept = loop {
-            initial idx = 0;
-            initial cand_ok = diag_fill_bools(num_cands, true);
-            initial act_file = -1;
-            initial act_s = 0;
-            initial act_e = 0;
-            initial act_cand = -1;
-            while idx < num_edits;
-            local eid = sorted_ord[idx] else #outOfBounds -> 0;
-            local c = prep.e_cands[eid] else #outOfBounds -> -1;
-            local alive = c >= 0 && (cand_ok[c] else #outOfBounds -> false);
-            local f = prep.e_files[eid] else #outOfBounds -> 0;
-            local s = prep.e_starts[eid] else #outOfBounds -> 0;
-            local e = prep.e_ends[eid] else #outOfBounds -> 0;
-            local same_f = alive && f == act_file;
-            local clash = same_f && interval_conflicts(act_s, act_e, s, e);
-            local self_clash = clash && c == act_cand;
-            cand_ok' = if clash {
-                cand_ok.set(c, false) else #outOfBounds -> cand_ok
-            } else {
-                cand_ok
-            };
-            act_file' = if !alive {
-                act_file
-            } else if self_clash {
-                -1
-            } else if clash {
-                act_file
-            } else {
-                f
-            };
-            act_s' = if alive && !clash { s } else { act_s };
-            act_e' = if alive && !clash { e } else { act_e };
-            act_cand' = if alive && !clash { c } else if self_clash { -1 } else { act_cand };
-            idx' = idx + 1;
-        };
-
-        // 4. Emit surviving candidates in deterministic diagnostic order.
-        local fin = loop {
-            initial c = 0;
-            initial entries = [];
-            initial skipped = 0;
-            while c < num_cands;
-            local keep = swept.cand_ok[c] else #outOfBounds -> false;
-            local entry = prep.cands[c] else #outOfBounds -> FixPlanEntry(
-                diag_code: "",
-                option_title: "",
-                safety: #apiChanging,
-                edits: [],
-            );
-            entries' = if keep { entries.push(entry) } else { entries };
-            skipped' = if keep { skipped } else { skipped + 1 };
-            c' = c + 1;
-        };
-        FixPlan(entries: fin.entries, skipped_overlapping: fin.skipped)
-    }
-};
+build_fix_plan(bag: DiagBag, max_safety: RepairSafety) -> FixPlan {
+  // Phase 1: filter eligible single-option candidates and flatten their edit spans.
+  cap = repair_safety_rank(max_safety);
+  prep = collect_fix_candidates(bag, cap);
+  cands = prep[0];
+  if cands.len == 0 { FixPlan(entries: [], skipped_overlapping: 0) } else {
+    // Phase 2: radix-sort all edits by `(file, start)` and mark conflicting candidates.
+    cand_ok = diag_sweep_conflicts(cands.len, prep[1], prep[2], prep[3], prep[4]);
+    // Phase 3: collect surviving non-overlapping candidates in original diagnostic order.
+    build_surviving_plan(cands, cand_ok)
+  }
+}
 
 // --- Deterministic Plain, ANSI, and JSON Renderers ---
 
-local span_location_str(sm: SourceMap, sp: Span) -> Utf8String = {
-    local fname = match source_map_get(sm, sp.file) {
-        #outOfBounds -> "<unknown>",
-        sf -> sf.name,
-    };
-    local lc = source_map_line_col(sm, sp.file, sp.start) else #outOfBounds -> LineCol(line: 1, col: 1);
-    fname ++ ":" ++ int_to_dec(lc.line) ++ ":" ++ int_to_dec(lc.col)
-};
+/// Formats all diagnostic labels (`^` primary, `-` secondary), notes, and repairs into lines.
+local render_doc_body_lines(doc: DiagDoc, sm: SourceMap) -> [Utf8String] {
+  // Section 1: source span annotations marked `^` (primary) or `-` (secondary).
+  label_lines = loop {
+    initial i = 0;
+    initial .out: [Utf8String] = [];
+    while i < doc.labels.len;
+    lb = doc.labels[i] else #outOfBounds -> DiagLabel(span: doc.primary_span, message: "", primary: false);
+    marker = if lb.primary { "^ " } else { "- " };
+    out' = out.push("  " ++ marker ++ diag_span_location_str(sm, lb.span) ++ ": " ++ lb.message);
+    i' = i + 1;
+  }.out;
+  // Section 2: supplemental human-readable diagnostic notes.
+  note_lines = loop {
+    initial i = 0;
+    initial .out: [Utf8String] = [];
+    while i < doc.notes.len;
+    nt = doc.notes[i] else #outOfBounds -> "";
+    out' = out.push("  note: " ++ nt);
+    i' = i + 1;
+  }.out;
+  // Section 3: 1-based closed repair menu entries with safety tier tags.
+  repair_lines = loop {
+    initial i = 0;
+    initial .out: [Utf8String] = [];
+    while i < doc.repairs.len;
+    rp = doc.repairs[i] else #outOfBounds -> empty_repair();
+    line = "  try ["
+      ++ int_to_dec(i + 1)
+      ++ "]: "
+      ++ rp.title
+      ++ " ["
+      ++ repair_safety_label(rp.safety)
+      ++ "]";
+    out' = out.push(line);
+    i' = i + 1;
+  }.out;
+  label_lines.concat(note_lines).concat(repair_lines)
+}
 
-local render_doc_text(doc: DiagDoc, sm: SourceMap, use_ansi: bool) -> Utf8String = {
-    local sev = severity_label(doc.severity);
-    local header = if use_ansi {
-        local color = match doc.severity {
-            #error -> "\u{1b}[1;31m",
-            #warning -> "\u{1b}[1;33m",
-            #note -> "\u{1b}[1;36m",
-            #remark -> "\u{1b}[1;34m",
-        };
-        color ++ sev ++ "[" ++ doc.code ++ "]\u{1b}[0m: " ++ doc.title
-    } else {
-        sev ++ "[" ++ doc.code ++ "]: " ++ doc.title
-    };
-    local loc = "  --> " ++ span_location_str(sm, doc.primary_span);
-    local label_lines = loop {
-        initial i = 0;
-        initial out = [];
-        while i < doc.labels.len;
-        local lb = doc.labels[i] else #outOfBounds -> DiagLabel(
-            span: doc.primary_span,
-            message: "",
-            primary: false,
-        );
-        local marker = if lb.primary { "^ " } else { "- " };
-        out' = out.push("  " ++ marker ++ span_location_str(sm, lb.span) ++ ": " ++ lb.message);
-        i' = i + 1;
-    }.out;
-    local note_lines = loop {
-        initial i = 0;
-        initial out = [];
-        while i < doc.notes.len;
-        local nt = doc.notes[i] else #outOfBounds -> "";
-        out' = out.push("  note: " ++ nt);
-        i' = i + 1;
-    }.out;
-    local repair_lines = loop {
-        initial i = 0;
-        initial out = [];
-        while i < doc.repairs.len;
-        local rp = doc.repairs[i] else #outOfBounds -> RepairOption(
-            title: "",
-            safety: #apiChanging,
-            edits: [],
-        );
-        out' = out.push(
-            "  try [" ++ int_to_dec(i + 1) ++ "]: " ++ rp.title ++ " [" ++ repair_safety_label(rp.safety) ++ "]"
-        );
-        i' = i + 1;
-    }.out;
-    local all = [header, loc].concat(label_lines).concat(note_lines).concat(repair_lines);
-    join_str(all, "\n")
-};
+/// Shared plain/ANSI diagnostic renderer assembling header, primary location, and body lines.
+local render_doc_text(doc: DiagDoc, sm: SourceMap, use_ansi: bool) -> Utf8String {
+  header = diag_format_header(
+    severity_label(doc.severity),
+    severity_rank(doc.severity),
+    doc.code,
+    doc.title,
+    use_ansi,
+  );
+  loc = "  --> " ++ diag_span_location_str(sm, doc.primary_span);
+  body = render_doc_body_lines(doc, sm);
+  join_str([header, loc].concat(body), "\n")
+}
 
+/// Renders `doc` as plain deterministic multi-line text without ANSI escape codes.
 render_diag_plain(doc: DiagDoc, sm: SourceMap) -> Utf8String = render_doc_text(doc, sm, false);
+
+/// Renders `doc` with bold ANSI severity colors for interactive terminals.
 render_diag_ansi(doc: DiagDoc, sm: SourceMap) -> Utf8String = render_doc_text(doc, sm, true);
 
-local write_span_json(w: JsonWriter, sm: SourceMap, sp: Span) -> JsonWriter = {
-    local lc = source_map_line_col(sm, sp.file, sp.start) else #outOfBounds -> LineCol(line: 1, col: 1);
-    local w1 = json_begin_obj(w);
-    local w2 = json_field_int(w1, "file", file_raw(sp.file));
-    local w3 = json_field_int(w2, "start", byte_off_raw(sp.start));
-    local w4 = json_field_int(w3, "end", byte_off_raw(sp.end));
-    local w5 = json_field_int(w4, "line", lc.line);
-    local w6 = json_field_int(w5, "col", lc.col);
-    json_end_obj(w6)
-};
+/// Writes a single `DiagDoc` into an open `JsonWriter` stream.
+local write_doc_json(w: JsonWriter, doc: DiagDoc, sm: SourceMap) -> JsonWriter {
+  // Extract parallel repair titles & safety labels so `render.zed` stays struct-free.
+  rep = loop {
+    initial i = 0;
+    initial .titles: [Utf8String] = [];
+    initial .safeties: [Utf8String] = [];
+    while i < doc.repairs.len;
+    rp = doc.repairs[i] else #outOfBounds -> empty_repair();
+    titles' = titles.push(rp.title);
+    safeties' = safeties.push(repair_safety_label(rp.safety));
+    i' = i + 1;
+  };
+  diag_write_fields_json(
+    w,
+    doc.code,
+    severity_label(doc.severity),
+    doc.title,
+    doc.primary_span,
+    doc.notes,
+    rep.titles,
+    rep.safeties,
+    sm,
+  )
+}
 
-local write_doc_json(w: JsonWriter, doc: DiagDoc, sm: SourceMap) -> JsonWriter = {
-    local w1 = json_begin_obj(w);
-    local w2 = json_field_str(w1, "code", doc.code);
-    local w3 = json_field_str(w2, "severity", severity_label(doc.severity));
-    local w4 = json_field_str(w3, "title", doc.title);
-    local w5 = write_span_json(json_field_key(w4, "span"), sm, doc.primary_span);
-    local w6 = json_begin_arr(json_field_key(w5, "notes"));
-    local w7 = loop {
-        initial i = 0;
-        initial cur = w6;
-        while i < doc.notes.len;
-        cur' = json_val_str(cur, doc.notes[i] else #outOfBounds -> "");
-        i' = i + 1;
-    }.cur;
-    local w8 = json_begin_arr(json_field_key(json_end_arr(w7), "repairs"));
-    local w9 = loop {
-        initial i = 0;
-        initial cur = w8;
-        while i < doc.repairs.len;
-        local rp = doc.repairs[i] else #outOfBounds -> RepairOption(
-            title: "",
-            safety: #apiChanging,
-            edits: [],
-        );
-        local r1 = json_field_str(json_begin_obj(cur), "title", rp.title);
-        local r2 = json_field_str(r1, "safety", repair_safety_label(rp.safety));
-        cur' = json_end_obj(r2);
-        i' = i + 1;
-    }.cur;
-    json_end_obj(json_end_arr(w9))
-};
+/// Renders a single `DiagDoc` as a deterministic JSON object string.
+render_diag_json(doc: DiagDoc, sm: SourceMap) -> Utf8String = json_finish(
+  write_doc_json(json_new(), doc, sm),
+);
 
-render_diag_json(doc: DiagDoc, sm: SourceMap) -> Utf8String =
-    json_finish(write_doc_json(json_new(), doc, sm));
+/// Renders every diagnostic in `bag` in plain text separated by blank lines.
+render_bag_plain(bag: DiagBag, sm: SourceMap) -> Utf8String {
+  // Collect rendered diagnostic blocks and join once with blank-line separators.
+  rendered = loop {
+    initial i = 0;
+    initial .out: [Utf8String] = [];
+    while i < bag.docs.len;
+    d = bag.docs[i] else #outOfBounds -> empty_doc();
+    out' = out.push(render_diag_plain(d, sm));
+    i' = i + 1;
+  }.out;
+  join_str(rendered, "\n\n")
+}
 
-render_bag_plain(bag: DiagBag, sm: SourceMap) -> Utf8String = {
-    local rendered = loop {
-        initial i = 0;
-        initial out = [];
-        while i < bag.docs.len;
-        local d = bag.docs[i] else #outOfBounds -> empty_doc();
-        out' = out.push(render_diag_plain(d, sm));
-        i' = i + 1;
-    }.out;
-    join_str(rendered, "\n\n")
-};
-
-render_bag_json(bag: DiagBag, sm: SourceMap) -> Utf8String = {
-    local w0 = json_begin_arr(json_field_key(json_field_str(json_begin_obj(json_new()), "schema", "libzed.diag.v1"), "diagnostics"));
-    local w1 = loop {
-        initial i = 0;
-        initial cur = w0;
-        while i < bag.docs.len;
-        local d = bag.docs[i] else #outOfBounds -> empty_doc();
-        cur' = write_doc_json(cur, d, sm);
-        i' = i + 1;
-    }.cur;
-    json_finish(json_end_obj(json_end_arr(w1)))
-};
-
-// Control-character diagnostic sanitizer smoke table.
-local _diag_san_smoke(bs: [int]) -> Utf8String = sanitize_u8(bs)
-test {
-    [97, 7, 98] -> "a\\u{0007}b",
-    [65, 27, 66] -> "A\\u{001b}B",
+/// Renders `bag` as a versioned `libzed.diag.v1` JSON envelope containing all diagnostics.
+render_bag_json(bag: DiagBag, sm: SourceMap) -> Utf8String {
+  // Open root `{ "schema": "libzed.diag.v1", "diagnostics": [ ... ] }` envelope.
+  w_hdr = json_field_str(json_begin_obj(json_new()), "schema", "libzed.diag.v1");
+  w0 = json_begin_arr(json_field_key(w_hdr, "diagnostics"));
+  w1 = loop {
+    initial i = 0;
+    initial .cur = w0;
+    while i < bag.docs.len;
+    d = bag.docs[i] else #outOfBounds -> empty_doc();
+    cur' = write_doc_json(cur, d, sm);
+    i' = i + 1;
+  }.cur;
+  json_finish(json_end_obj(json_end_arr(w1)))
 }

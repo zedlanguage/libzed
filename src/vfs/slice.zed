@@ -1,242 +1,259 @@
 // Zero-copy `VfsSlice` byte windows, fail-closed relative path normalization, and `!/`
-// nested container chain splitting (`libzed::vfs::slice`, `PortCaps = []`). Pure, zero I/O.
+// nested container chain splitting (`libzed::vfs::slice`, `PortCaps = []`).
+//
+// Provides the foundational zero-copy slice abstraction shared by every VFS view and container
+// resolver:
+// - `VfsSlice`: immutable `[offset, offset + len)` window over a shared `[int]` backing buffer.
+// - `vfs_slice_subslice` & `vfs_slice_read_*`: strictly `O(1)`, zero-allocation child views/reads.
+// - `vfs_normalize_vfs_path` & `vfs_normalize_entry_path`: fail-closed POSIX/Windows path guards.
+// - `vfs_split_chain`: splits `outer.zip!/inner.tar!/leaf.txt` chains without empty segments.
 
 import src.codec.archive_base.{archive_hash_path};
-import src.codec.crc.{
-    codec_empty,
-    codec_get_u8,
-    codec_slice_bytes,
-    codec_u16_le,
-    codec_u32_le,
-};
 
+import src.codec.crc.{codec_empty, codec_get_u8, codec_slice_bytes, codec_u16_le, codec_u32_le};
+
+/// Backing-kind tag for in-memory byte arrays (`0`).
 SLICE_BACKING_BYTES() -> int = 0;
+
+/// Backing-kind tag for read-only backing files (`1`).
 SLICE_BACKING_FILE() -> int = 1;
+
+/// Backing-kind tag for managed temporary spill files (`2`).
 SLICE_BACKING_SPILL() -> int = 2;
 
 /// Zero-copy `[offset, offset + len)` byte view over a backing buffer (`0=Bytes, 1=File, 2=Spill`).
 struct VfsSlice {
-    data: [int],
-    offset: int,
-    len: int,
-    backing_kind: int,
-    backing_id: int,
-    content_hash: int,
+  /// Shared backing byte buffer (never copied by `vfs_slice_subslice`).
+  data: [int],
+  /// Zero-based start offset of this view inside `data`.
+  offset: int,
+  /// Length of this view in bytes (`offset + len <= data.len`).
+  len: int,
+  /// Backing storage discriminator (`SLICE_BACKING_{BYTES,FILE,SPILL}`).
+  backing_kind: int,
+  /// Stable identifier distinguishing backing resources (e.g., spill handle ID).
+  backing_id: int,
+  /// Precomputed FNV-1a fingerprint over the root backing buffer bytes.
+  content_hash: int,
 }
 
-local vfs_mix_u64(acc: int, v: int) -> int =
-    bitAnd(bitXor(acc, v) * 16777619 + 2166136261, 2305843009213693951);
+/// Mixes `v` into a 61-bit positive FNV-1a-derived hash accumulator.
+local vfs_mix_u64(acc: int, v: int) -> int = bitAnd(
+  bitXor(acc, v) * 16777619 + 2166136261,
+  2305843009213693951,
+);
 
-local vfs_hash_slice_bytes(data: [int], off: int, len: int) -> int =
-    loop {
-        initial i = 0;
-        initial h = 2166136261;
-        while i < len;
-        h' = bitAnd(bitXor(h, codec_get_u8(data, off + i)) * 16777619, 2305843009213693951);
-        i' = i + 1;
-    }.h;
+/// Computes a 61-bit FNV-1a content fingerprint over `data[off..off+len]`.
+local vfs_hash_slice_bytes(data: [int], off: int, len: int) -> int = loop {
+  initial i = 0;
+  initial .h = 2166136261;
+  while i < len;
+  // Fold byte `off + i` masked to `0..=255` into the 61-bit accumulator.
+  h' = bitAnd(bitXor(h, codec_get_u8(data, off + i)) * 16777619, 2305843009213693951);
+  i' = i + 1;
+}.h;
 
-vfs_slice_from_bytes(data: [int]) -> VfsSlice =
-    VfsSlice(
-        data: data,
-        offset: 0,
-        len: data.len,
-        backing_kind: SLICE_BACKING_BYTES(),
-        backing_id: 0,
-        content_hash: vfs_hash_slice_bytes(data, 0, data.len),
-    );
+/// Wraps an in-memory byte array as a full-span `VfsSlice` (`SLICE_BACKING_BYTES`).
+vfs_slice_from_bytes(data: [int]) -> VfsSlice = VfsSlice(
+  data:,
+  offset: 0,
+  len: data.len,
+  backing_kind: SLICE_BACKING_BYTES(),
+  backing_id: 0,
+  content_hash: vfs_hash_slice_bytes(data, 0, data.len),
+);
 
-vfs_slice_from_backing(data: [int], backing_kind: int, backing_id: int) -> VfsSlice =
-    VfsSlice(
-        data: data,
-        offset: 0,
-        len: data.len,
-        backing_kind: backing_kind,
-        backing_id: backing_id,
-        content_hash: vfs_mix_u64(vfs_hash_slice_bytes(data, 0, data.len), backing_id * 31 + backing_kind),
-    );
+/// Wraps a backing buffer with explicit `(backing_kind, backing_id)` metadata.
+vfs_slice_from_backing(data: [int], backing_kind: int, backing_id: int) -> VfsSlice = VfsSlice(
+  data:,
+  offset: 0,
+  len: data.len,
+  backing_kind:,
+  backing_id:,
+  content_hash: vfs_mix_u64(vfs_hash_slice_bytes(data, 0, data.len), backing_id * 31 + backing_kind),
+);
 
-// Deterministic content identity over `(content_hash, offset, len, backing_kind, backing_id)`.
-vfs_slice_identity(s: VfsSlice) -> int =
-    vfs_mix_u64(
-        vfs_mix_u64(
-            vfs_mix_u64(s.content_hash, s.offset),
-            s.len,
-        ),
-        s.backing_kind * 131 + s.backing_id,
-    );
+/// Deterministic content identity combining `(content_hash, offset, len, backing_kind, backing_id)`.
+vfs_slice_identity(s: VfsSlice) -> int = vfs_mix_u64(
+  vfs_mix_u64(vfs_mix_u64(s.content_hash, s.offset), s.len),
+  s.backing_kind * 131 + s.backing_id,
+);
 
 /// Strictly `O(1)` zero-copy bounds-checked child window sharing `s.data` (`#outOfBounds` if invalid).
-vfs_slice_subslice(s: VfsSlice, rel_off: int, sub_len: int) -> VfsSlice | #outOfBounds =
-    if rel_off < 0 || sub_len < 0 || rel_off > s.len || sub_len > s.len - rel_off {
-        #outOfBounds
-    } else {
-        VfsSlice(
-            data: s.data,
-            offset: s.offset + rel_off,
-            len: sub_len,
-            backing_kind: s.backing_kind,
-            backing_id: s.backing_id,
-            content_hash: s.content_hash,
-        )
-    };
-
-// Strictly O(1), zero-allocation byte read at `rel_pos` inside `s`.
-vfs_slice_read_u8(s: VfsSlice, rel_pos: int) -> int | #outOfBounds =
-    if rel_pos < 0 || rel_pos >= s.len {
-        #outOfBounds
-    } else {
-        codec_get_u8(s.data, s.offset + rel_pos)
-    };
-
-// Strictly O(1), zero-allocation nested subslice bounds check + byte read (returns -1 if OOB).
-vfs_slice_subslice_read_u8_o1(s: VfsSlice, rel_off: int, sub_len: int, k: int) -> int =
-    if rel_off < 0 || sub_len < 0 || rel_off > s.len || sub_len > s.len - rel_off || k < 0 || k >= sub_len {
-        -1
-    } else {
-        codec_get_u8(s.data, s.offset + rel_off + k)
-    };
-
-vfs_slice_u16_le(s: VfsSlice, rel_pos: int) -> int | #outOfBounds =
-    if rel_pos < 0 || rel_pos + 2 > s.len {
-        #outOfBounds
-    } else {
-        codec_u16_le(s.data, s.offset + rel_pos)
-    };
-
-vfs_slice_u32_le(s: VfsSlice, rel_pos: int) -> int | #outOfBounds =
-    if rel_pos < 0 || rel_pos + 4 > s.len {
-        #outOfBounds
-    } else {
-        codec_u32_le(s.data, s.offset + rel_pos)
-    };
-
-// Materialize the byte window `[s.offset .. s.offset + s.len)` enforcing `max_bytes`.
-vfs_slice_read_all(s: VfsSlice, max_bytes: int) -> [int] | #limitExceeded =
-    if s.len > max_bytes {
-        #limitExceeded
-    } else {
-        codec_slice_bytes(s.data, s.offset, s.len)
-    };
-
-local vfs_is_ascii_alpha(b: int) -> bool =
-    (b >= 65 && b <= 90) || (b >= 97 && b <= 122);
-
-local vfs_seg_has_colon(raw: [int], start: int, end: int) -> bool =
-    loop {
-        initial i = start;
-        initial found = false;
-        while i < end && !found;
-        found' = codec_get_u8(raw, i) == 58;
-        i' = i + 1;
-    }.found;
-
-local vfs_append_seg(out: [int], raw: [int], start: int, end: int) -> [int] = {
-    local pre = if out.len > 0 { out.push(47) } else { out };
-    loop {
-        initial i = start;
-        initial acc = pre;
-        while i < end;
-        acc' = acc.push(codec_get_u8(raw, i));
-        i' = i + 1;
-    }.acc
+vfs_slice_subslice(s: VfsSlice, rel_off: int, sub_len: int) -> VfsSlice | #outOfBounds = if rel_off < 0
+  || sub_len < 0
+  || rel_off > s.len
+  || sub_len > s.len - rel_off {
+  // Reject negative bounds or any child span extending past `s.len` without overflow.
+  #outOfBounds
+} else {
+  VfsSlice(
+    data: s.data,
+    offset: s.offset + rel_off,
+    len: sub_len,
+    backing_kind: s.backing_kind,
+    backing_id: s.backing_id,
+    content_hash: s.content_hash,
+  )
 };
+
+/// Strictly `O(1)`, zero-allocation byte read at `rel_pos` inside `s` (`#outOfBounds` if invalid).
+vfs_slice_read_u8(s: VfsSlice, rel_pos: int) -> int | #outOfBounds = if rel_pos < 0 || rel_pos >= s.len {
+  #outOfBounds
+} else { codec_get_u8(s.data, s.offset + rel_pos) };
+
+/// Strictly `O(1)`, zero-allocation nested subslice bounds check + byte read (returns `-1` if OOB).
+vfs_slice_subslice_read_u8_o1(s: VfsSlice, rel_off: int, sub_len: int, k: int) -> int = if rel_off < 0
+  || sub_len < 0
+  || rel_off > s.len
+  || sub_len > s.len - rel_off
+  || k < 0
+  || k >= sub_len { -1 } else { codec_get_u8(s.data, s.offset + rel_off + k) };
+
+/// Reads an unsigned 16-bit little-endian integer at `rel_pos` inside `s` (`#outOfBounds` on EOF).
+vfs_slice_u16_le(s: VfsSlice, rel_pos: int) -> int | #outOfBounds = if rel_pos < 0 || rel_pos + 2 > s.len {
+  #outOfBounds
+} else { codec_u16_le(s.data, s.offset + rel_pos) };
+
+/// Reads an unsigned 32-bit little-endian integer at `rel_pos` inside `s` (`#outOfBounds` on EOF).
+vfs_slice_u32_le(s: VfsSlice, rel_pos: int) -> int | #outOfBounds = if rel_pos < 0 || rel_pos + 4 > s.len {
+  #outOfBounds
+} else { codec_u32_le(s.data, s.offset + rel_pos) };
+
+/// Materializes the byte window `[s.offset..s.offset+s.len)` while enforcing `max_bytes`.
+vfs_slice_read_all(s: VfsSlice, max_bytes: int) -> [int] | #limitExceeded = if s.len > max_bytes {
+  #limitExceeded
+} else { codec_slice_bytes(s.data, s.offset, s.len) };
+
+// --- Path Normalization & `!/` Nested Chain Splitting ---
+
+/// Returns `true` when ASCII byte `b` is an uppercase (`A-Z`) or lowercase (`a-z`) letter.
+local vfs_is_ascii_alpha(b: int) -> bool = b is int[65..=90] || b is int[97..=122];
+
+/// Scans `raw[start..end]` and returns `true` if it contains any colon `:` (58).
+local vfs_seg_has_colon(raw: [int], start: int, end: int) -> bool = loop {
+  initial i = start;
+  initial .found = false;
+  while i < end && !found;
+  found' = codec_get_u8(raw, i) == 58;
+  i' = i + 1;
+}.found;
+
+/// Appends component `raw[start..end]` onto normalized path `out`, inserting `/` if `out` is non-empty.
+local vfs_append_seg(out: [int], raw: [int], start: int, end: int) -> [int] {
+  pre = if out.len > 0 { out.push(47) } else { out };
+  loop {
+    initial i = start;
+    initial .acc = pre;
+    while i < end;
+    acc' = acc.push(codec_get_u8(raw, i));
+    i' = i + 1;
+  }.acc
+}
+
+/// Validates and appends one `/`- or `\`-delimited path component `raw[seg_start..seg_end]`.
+///
+/// Skips empty and `.` components; rejects `..` traversal, Windows drive prefixes (`C:`), and any
+/// embedded `:` byte with `#unsafeArchivePath`.
+local vfs_push_norm_seg(out: [int], raw: [int], seg_start: int, seg_end: int) -> [int] | #unsafeArchivePath {
+  slen = seg_end - seg_start;
+  if slen == 0 {
+    // Collapse consecutive separators (`a//b` -> `a/b`).
+    out
+  } else {
+    c0 = codec_get_u8(raw, seg_start);
+    c1 = if slen >= 2 { codec_get_u8(raw, seg_start + 1) } else { 0 };
+    is_dot = slen == 1 && c0 == 46;
+    is_dotdot = slen == 2 && c0 == 46 && c1 == 46;
+    is_drive = out.len == 0 && slen >= 2 && vfs_is_ascii_alpha(c0) && c1 == 58
+      || vfs_seg_has_colon(raw, seg_start, seg_end);
+    if is_dot {
+      // Drop benign `.` components (`a/./b` -> `a/b`).
+      out
+    } else if is_dotdot || is_drive {
+      // Fail closed on parent traversal (`..`) or drive/colon syntax.
+      #unsafeArchivePath
+    } else { vfs_append_seg(out, raw, seg_start, seg_end) }
+  }
+}
 
 /// Fail-closed relative VFS path normalizer rejecting NUL, leading `/` or `\`, `..`, and `:`
 /// drive prefixes; empty or `.`-only paths return `[]`.
-vfs_normalize_vfs_path(raw: [int]) -> [int] | #unsafeArchivePath =
-    if raw.len == 0 {
-        codec_empty()
-    } else {
-        local b0 = codec_get_u8(raw, 0);
-        if b0 == 47 || b0 == 92 {
-            #unsafeArchivePath
-        } else {
-            local st = loop {
-                initial i = 0;
-                initial seg_start = 0;
-                initial out = codec_empty();
-                initial bad = false;
-                while i <= raw.len && !bad;
-                local at_sep = if i == raw.len {
-                    true
-                } else {
-                    local ch = codec_get_u8(raw, i);
-                    ch == 47 || ch == 92
-                };
-                if i < raw.len && codec_get_u8(raw, i) == 0 {
-                    bad' = true; out' = out; seg_start' = seg_start; i' = i + 1;
-                } else if at_sep {
-                    local slen = i - seg_start;
-                    if slen == 0 {
-                        bad' = false; out' = out; seg_start' = i + 1; i' = i + 1;
-                    } else {
-                        local c0 = codec_get_u8(raw, seg_start);
-                        local c1 = if slen >= 2 { codec_get_u8(raw, seg_start + 1) } else { 0 };
-                        local is_dot = slen == 1 && c0 == 46;
-                        local is_dotdot = slen == 2 && c0 == 46 && c1 == 46;
-                        local is_drive = (out.len == 0 && slen >= 2 && vfs_is_ascii_alpha(c0) && c1 == 58)
-                            || vfs_seg_has_colon(raw, seg_start, i);
-                        if is_dot {
-                            bad' = false; out' = out; seg_start' = i + 1; i' = i + 1;
-                        } else if is_dotdot || is_drive {
-                            bad' = true; out' = out; seg_start' = i + 1; i' = i + 1;
-                        } else {
-                            bad' = false;
-                            out' = vfs_append_seg(out, raw, seg_start, i);
-                            seg_start' = i + 1;
-                            i' = i + 1;
-                        }
-                    }
-                } else {
-                    bad' = false; out' = out; seg_start' = seg_start; i' = i + 1;
-                }
-            };
-            if st.bad { #unsafeArchivePath } else { st.out }
-        }
+vfs_normalize_vfs_path(raw: [int]) -> [int] | #unsafeArchivePath = if raw.len == 0 { codec_empty() } else {
+  b0 = codec_get_u8(raw, 0);
+  if b0 == 47 || b0 == 92 {
+    // Reject leading POSIX `/` or Windows `\` (including UNC `\\server\share`).
+    #unsafeArchivePath
+  } else {
+    st = loop {
+      initial i = 0;
+      initial seg_start = 0;
+      initial .out = codec_empty();
+      initial .bad = false;
+      while i <= raw.len && !bad;
+      at_sep = if i == raw.len { true } else {
+        ch = codec_get_u8(raw, i);
+        ch == 47 || ch == 92
+      };
+      if i < raw.len && codec_get_u8(raw, i) == 0 {
+        // Reject embedded NUL bytes immediately.
+        bad' = true;
+      } else if at_sep {
+        match vfs_push_norm_seg(out, raw, seg_start, i) {
+          #unsafeArchivePath -> {
+            bad' = true;
+          },
+          next_out -> {
+            out' = next_out;
+          },
+        };
+        seg_start' = i + 1;
+      };
+      i' = i + 1;
     };
+    if st.bad { #unsafeArchivePath } else { st.out }
+  }
+};
 
-// Fail-closed non-empty entry path normalization for lookups & non-root entries.
-vfs_normalize_entry_path(raw: [int]) -> [int] | #unsafeArchivePath =
-    match vfs_normalize_vfs_path(raw) {
-        #unsafeArchivePath -> #unsafeArchivePath,
-        norm -> if norm.len == 0 { #unsafeArchivePath } else { norm },
-    };
+/// Fail-closed non-empty entry path normalization for lookups & non-root archive members.
+vfs_normalize_entry_path(raw: [int]) -> [int] | #unsafeArchivePath = match vfs_normalize_vfs_path(raw) {
+  #unsafeArchivePath -> #unsafeArchivePath,
+  norm -> if norm.len == 0 { #unsafeArchivePath } else { norm },
+};
 
 /// Splits a nested `!/` chain (`outer.zip!/inner.tar!/file.txt`), rejecting empty segments or NUL.
-vfs_split_chain(spec: [int]) -> [[int]] | #unsafeArchivePath =
-    if spec.len == 0 {
-        #unsafeArchivePath
+vfs_split_chain(spec: [int]) -> [[int]] | #unsafeArchivePath = if spec.len == 0 { #unsafeArchivePath } else {
+  empty_segs: [[int]] = [];
+  st = loop {
+    initial i = 0;
+    initial .seg_start = 0;
+    initial .segs = empty_segs;
+    initial .bad = false;
+    while i < spec.len && !bad;
+    b = codec_get_u8(spec, i);
+    if b == 0 {
+      // Reject embedded NUL anywhere in the chain specifier.
+      bad' = true;
+      i' = i + 1;
+    } else if b == 33 && i + 1 < spec.len && codec_get_u8(spec, i + 1) == 47 {
+      // Found `!/` delimiter: flush non-empty segment or fail closed on empty segment.
+      slen = i - seg_start;
+      if slen == 0 {
+        bad' = true;
+      } else {
+        segs' = segs.push(codec_slice_bytes(spec, seg_start, slen));
+      };
+      seg_start' = i + 2;
+      i' = i + 2;
     } else {
-        local empty_segs: [[int]] = [];
-        local st = loop {
-            initial i = 0;
-            initial seg_start = 0;
-            initial segs = empty_segs;
-            initial bad = false;
-            while i < spec.len && !bad;
-            local b = codec_get_u8(spec, i);
-            if b == 0 {
-                bad' = true; segs' = segs; seg_start' = seg_start; i' = i + 1;
-            } else if b == 33 && i + 1 < spec.len && codec_get_u8(spec, i + 1) == 47 {
-                local slen = i - seg_start;
-                if slen == 0 {
-                    bad' = true; segs' = segs; seg_start' = i + 2; i' = i + 2;
-                } else {
-                    bad' = false;
-                    segs' = segs.push(codec_slice_bytes(spec, seg_start, slen));
-                    seg_start' = i + 2;
-                    i' = i + 2;
-                }
-            } else {
-                bad' = false; segs' = segs; seg_start' = seg_start; i' = i + 1;
-            }
-        };
-        if st.bad || st.seg_start >= spec.len {
-            #unsafeArchivePath
-        } else {
-            st.segs.push(codec_slice_bytes(spec, st.seg_start, spec.len - st.seg_start))
-        }
+      i' = i + 1;
     };
+  };
+  // Reject trailing `!/` (`seg_start >= spec.len`) or any earlier error.
+  if st.bad || st.seg_start >= spec.len { #unsafeArchivePath } else {
+    st.segs.push(codec_slice_bytes(spec, st.seg_start, spec.len - st.seg_start))
+  }
+};
 
+/// Deterministic 31-bit FNV-1a path hash delegating to `archive_hash_path`.
 vfs_path_hash(path: [int]) -> int = archive_hash_path(path);

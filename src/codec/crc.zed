@@ -1,269 +1,323 @@
-// Checksum primitives and LE/BE binary byte helpers (`libzed::codec::crc`, `PortCaps = []`):
-// CRC-32 IEEE 802.3 (`0xEDB88320`), CRC-32 MSB-first (`0x04C11DB7`), unboxed-pair
-// CRC-64-ECMA-182 (`0xC96C5795D7870F42`), and RFC 1950 Adler-32. Pure, zero compiler deps.
+// Checksum primitives and LE/BE binary byte helpers (`libzed::codec::crc`, `PortCaps = []`).
+//
+// Provides pure, zero-allocation byte array accessors, little-endian and big-endian fixed-width
+// integer readers/writers, and four standard integrity digests:
+// 1. CRC-32 IEEE 802.3 (LSB-first reflected polynomial `0xEDB88320`, used by GZIP/ZIP/RAR/XZ).
+// 2. CRC-32 MSB-first (non-reflected polynomial `0x04C11DB7`, used by BZIP2 blocks/streams).
+// 3. CRC-64-ECMA-182 (reflected polynomial `0xC96C5795_D7870F42` as unboxed `(hi, lo)` u32 pair).
+// 4. Adler-32 (RFC 1950 rolling checksum modulo 65521, used by zlib streams).
 
-/// Unboxed `(hi32, lo32)` representation of a 64-bit CRC-64-ECMA-182 digest.
+/// Unboxed `(hi, lo)` pair of unsigned 32-bit halves representing a 64-bit CRC-64-ECMA-182 digest.
+///
+/// Splitting into two `u32` lanes keeps all bit-shifts safely inside non-negative integer ranges
+/// without relying on 64-bit wraparound arithmetic.
 struct Crc64 {
-    hi: int,
-    lo: int,
+  /// Upper 32 bits (`bits 63..32`) of the 64-bit digest.
+  hi: int,
+  /// Lower 32 bits (`bits 31..0`) of the 64-bit digest.
+  lo: int,
 }
 
+// --- 0. Byte Buffer & Fixed-Width Endian Helpers ---
+
+/// Returns a typed empty byte array (`[int]`) for initializing byte accumulators.
 codec_empty() -> [int] = [];
 
-codec_get_u8(data: [int], idx: int) -> int =
-    bitAnd(data[idx] else #outOfBounds -> 0, 255);
+/// Reads byte `idx` from `data` masked to `0..=255`, returning `0` when `idx` is out of bounds.
+codec_get_u8(data: [int], idx: int) -> int[0..=255] = bitAnd(data[idx] else #outOfBounds -> 0, 255);
 
+/// Allocates a length-`n` array filled with `0` bytes (`[]` when `n <= 0`).
 codec_zeros(n: int) -> [int] = loop {
-    initial i = 0;
-    initial out = codec_empty();
-    while i < n;
-    out' = out.push(0);
-    i' = i + 1;
+  initial i = 0;
+  initial .out = codec_empty();
+  while i < n;
+  // Append one zero byte per iteration in amortized O(1).
+  out' = out.push(0);
+  i' = i + 1;
 }.out;
 
+/// Allocates a length-`n` array filled with repeated integer value `v` (`[]` when `n <= 0`).
 codec_fill(n: int, v: int) -> [int] = loop {
-    initial i = 0;
-    initial out = codec_empty();
-    while i < n;
-    out' = out.push(v);
-    i' = i + 1;
+  initial i = 0;
+  initial .out = codec_empty();
+  while i < n;
+  // Append one copy of `v` per iteration.
+  out' = out.push(v);
+  i' = i + 1;
 }.out;
 
-codec_set_i(xs: [int], idx: int, v: int) -> [int] =
-    if idx >= 0 && idx < xs.len {
-        xs.set(idx, v) else #outOfBounds -> []
-    } else {
-        xs
-    };
+/// Sets `xs[idx] = v` in place when `0 <= idx < xs.len`, leaving `xs` unchanged when out of bounds.
+///
+/// The empty `[]` error arm avoids retaining an extra reference to `xs`, enabling Perceus in-place
+/// mutation (`RC == 1`) on every in-bounds update.
+codec_set_i(xs: [int], idx: int, v: int) -> [int] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, v) else #outOfBounds -> []
+} else { xs };
 
+/// Appends every byte of `src` (masked to `0..=255`) onto the end of `dst`.
 codec_append(dst: [int], src: [int]) -> [int] = loop {
-    initial i = 0;
-    initial out = dst;
-    while i < src.len;
-    out' = out.push(codec_get_u8(src, i));
-    i' = i + 1;
+  initial i = 0;
+  initial .out = dst;
+  while i < src.len;
+  // Mask each copied byte so callers never leak values outside `0..=255`.
+  out' = out.push(codec_get_u8(src, i));
+  i' = i + 1;
 }.out;
 
+/// Appends `len` bytes starting at `src[start]` onto `dst`, padding OOB positions with `0`.
 codec_append_slice(dst: [int], src: [int], start: int, len: int) -> [int] = loop {
-    initial i = 0;
-    initial out = dst;
-    while i < len;
-    out' = out.push(codec_get_u8(src, start + i));
-    i' = i + 1;
+  initial i = 0;
+  initial .out = dst;
+  while i < len;
+  // Copy byte `start + i` (masked to `0..=255`) into the growing accumulator.
+  out' = out.push(codec_get_u8(src, start + i));
+  i' = i + 1;
 }.out;
 
-codec_slice_bytes(src: [int], start: int, len: int) -> [int] =
-    codec_append_slice(codec_empty(), src, start, len);
+/// Extracts a freshly allocated slice of `len` bytes starting at `src[start]`.
+codec_slice_bytes(src: [int], start: int, len: int) -> [int] = codec_append_slice(
+  codec_empty(),
+  src,
+  start,
+  len,
+);
 
-local codec_bytes_eq_rec(a: [int], b: [int], i: int) -> bool =
-    if i >= a.len {
-        true
-    } else if codec_get_u8(a, i) != codec_get_u8(b, i) {
-        false
-    } else {
-        codec_bytes_eq_rec(a, b, i + 1)
-    };
+/// Tail-recursive byte-by-byte equality helper over equal-length arrays `a` and `b`.
+local codec_bytes_eq_rec(a: [int], b: [int], i: int[0..]) -> bool = if i >= a.len {
+  // Reached the end with all bytes matching.
+  true
+} else if codec_get_u8(a, i) != codec_get_u8(b, i) {
+  // Early exit on the first differing byte.
+  false
+} else { codec_bytes_eq_rec(a, b, i + 1) };
 
-codec_bytes_eq(a: [int], b: [int]) -> bool =
-    if a.len != b.len { false } else { codec_bytes_eq_rec(a, b, 0) };
+/// Returns `true` iff `a` and `b` have identical lengths and byte values (modulo 256).
+codec_bytes_eq(a: [int], b: [int]) -> bool = if a.len != b.len { false } else { codec_bytes_eq_rec(a, b, 0) };
 
-codec_u16_le(data: [int], pos: int) -> int =
-    bitOr(codec_get_u8(data, pos), shl(codec_get_u8(data, pos + 1), 8));
+/// Reads an unsigned 16-bit little-endian integer from `data[pos..pos+2]`.
+codec_u16_le(data: [int], pos: int) -> int = bitOr(
+  codec_get_u8(data, pos),
+  shl(codec_get_u8(data, pos + 1), 8),
+);
 
-codec_u16_be(data: [int], pos: int) -> int =
-    bitOr(shl(codec_get_u8(data, pos), 8), codec_get_u8(data, pos + 1));
+/// Reads an unsigned 16-bit big-endian integer from `data[pos..pos+2]`.
+codec_u16_be(data: [int], pos: int) -> int = bitOr(
+  shl(codec_get_u8(data, pos), 8),
+  codec_get_u8(data, pos + 1),
+);
 
-codec_u32_le(data: [int], pos: int) -> int =
-    bitOr(
-        bitOr(codec_get_u8(data, pos), shl(codec_get_u8(data, pos + 1), 8)),
-        bitOr(shl(codec_get_u8(data, pos + 2), 16), shl(codec_get_u8(data, pos + 3), 24)),
-    );
+/// Reads an unsigned 32-bit little-endian integer from `data[pos..pos+4]`.
+codec_u32_le(data: [int], pos: int) -> int = bitOr(
+  bitOr(codec_get_u8(data, pos), shl(codec_get_u8(data, pos + 1), 8)),
+  bitOr(shl(codec_get_u8(data, pos + 2), 16), shl(codec_get_u8(data, pos + 3), 24)),
+);
 
-codec_u32_be(data: [int], pos: int) -> int =
-    bitOr(
-        bitOr(shl(codec_get_u8(data, pos), 24), shl(codec_get_u8(data, pos + 1), 16)),
-        bitOr(shl(codec_get_u8(data, pos + 2), 8), codec_get_u8(data, pos + 3)),
-    );
+/// Reads an unsigned 32-bit big-endian integer from `data[pos..pos+4]`.
+codec_u32_be(data: [int], pos: int) -> int = bitOr(
+  bitOr(shl(codec_get_u8(data, pos), 24), shl(codec_get_u8(data, pos + 1), 16)),
+  bitOr(shl(codec_get_u8(data, pos + 2), 8), codec_get_u8(data, pos + 3)),
+);
 
-codec_push_u16_le(buf: [int], v: int) -> [int] =
-    buf.push(bitAnd(v, 255)).push(bitAnd(shr(v, 8), 255));
+/// Appends the low 16 bits of `v` in little-endian byte order (`lo`, `hi`).
+codec_push_u16_le(buf: [int], v: int) -> [int] = buf.push(bitAnd(v, 255)).push(bitAnd(shr(v, 8), 255));
 
-codec_push_u16_be(buf: [int], v: int) -> [int] =
-    buf.push(bitAnd(shr(v, 8), 255)).push(bitAnd(v, 255));
+/// Appends the low 16 bits of `v` in big-endian byte order (`hi`, `lo`).
+codec_push_u16_be(buf: [int], v: int) -> [int] = buf.push(bitAnd(shr(v, 8), 255)).push(bitAnd(v, 255));
 
-codec_push_u32_le(buf: [int], v: int) -> [int] =
-    buf
-        .push(bitAnd(v, 255))
-        .push(bitAnd(shr(v, 8), 255))
-        .push(bitAnd(shr(v, 16), 255))
-        .push(bitAnd(shr(v, 24), 255));
+/// Appends the low 32 bits of `v` in little-endian byte order (LSB first).
+codec_push_u32_le(buf: [int], v: int) -> [int] = buf
+  .push(bitAnd(v, 255))
+  .push(bitAnd(shr(v, 8), 255))
+  .push(bitAnd(shr(v, 16), 255))
+  .push(bitAnd(shr(v, 24), 255));
 
-codec_push_u32_be(buf: [int], v: int) -> [int] =
-    buf
-        .push(bitAnd(shr(v, 24), 255))
-        .push(bitAnd(shr(v, 16), 255))
-        .push(bitAnd(shr(v, 8), 255))
-        .push(bitAnd(v, 255));
+/// Appends the low 32 bits of `v` in big-endian byte order (MSB first).
+codec_push_u32_be(buf: [int], v: int) -> [int] = buf
+  .push(bitAnd(shr(v, 24), 255))
+  .push(bitAnd(shr(v, 16), 255))
+  .push(bitAnd(shr(v, 8), 255))
+  .push(bitAnd(v, 255));
 
 // --- 1. CRC-32 IEEE 802.3 (LSB-first, poly 0xEDB88320 = 3988292384) ---
 
+/// Computes the 256-entry reflected CRC-32 IEEE 802.3 lookup table (`poly = 0xEDB88320`).
 crc32_ieee_table() -> [int] = loop {
-    initial i = 0;
-    initial tbl = codec_empty();
-    while i < 256;
-    local c = loop {
-        initial k = 0;
-        initial v = i;
-        while k < 8;
-        v' = if bitAnd(v, 1) != 0 {
-            bitXor(shr(v, 1), 3988292384)
-        } else {
-            shr(v, 1)
-        };
-        k' = k + 1;
-    }.v;
-    tbl' = tbl.push(c);
-    i' = i + 1;
+  initial i = 0;
+  initial .tbl = codec_empty();
+  while i < 256;
+  // Advance byte index `i` through 8 LSB-first polynomial division steps.
+  c = loop {
+    initial k = 0;
+    initial .v = i;
+    while k < 8;
+    // Shift out bit 0; XOR with reflected generator `0xEDB88320` whenever bit 0 was 1.
+    v' = if bitAnd(v, 1) != 0 { bitXor(shr(v, 1), 3988292384) } else { shr(v, 1) };
+    k' = k + 1;
+  }.v;
+  tbl' = tbl.push(c);
+  i' = i + 1;
 }.tbl;
 
-/// Updates a running CRC-32 IEEE digest over `data[start..start+len]` using a prebuilt 256-entry table.
-crc32_ieee_update(tbl: [int], init_crc: int, data: [int], start: int, len: int) -> int = {
-    local raw = loop {
-        initial i = 0;
-        initial c = bitXor(bitAnd(init_crc, 4294967295), 4294967295);
-        while i < len;
-        local b = codec_get_u8(data, start + i);
-        local idx = bitAnd(bitXor(c, b), 255);
-        local t = tbl[idx] else #outOfBounds -> 0;
-        c' = bitXor(shr(c, 8), t);
-        i' = i + 1;
-    }.c;
-    bitXor(raw, 4294967295)
-};
+/// Updates a running CRC-32 IEEE digest over `data[start..start+len]` using prebuilt `tbl`.
+///
+/// Pre-inverts `init_crc` before processing and post-inverts the final register with `0xFFFFFFFF`
+/// so callers can chain updates seamlessly across streamed chunks.
+crc32_ieee_update(tbl: [int], init_crc: int, data: [int], start: int, len: int) -> int {
+  raw = loop {
+    initial i = 0;
+    // Pre-invert the incoming 32-bit CRC register (`init_crc ^ 0xFFFFFFFF`).
+    initial .c = bitXor(bitAnd(init_crc, 4294967295), 4294967295);
+    while i < len;
+    b = codec_get_u8(data, start + i);
+    // Table index is the low byte of `(crc ^ b)`.
+    idx = bitAnd(bitXor(c, b), 255);
+    t = tbl[idx] else #outOfBounds -> 0;
+    c' = bitXor(shr(c, 8), t);
+    i' = i + 1;
+  }.c;
+  // Final XOR complement (`raw ^ 0xFFFFFFFF`).
+  bitXor(raw, 4294967295)
+}
 
-crc32_ieee_slice(data: [int], start: int, len: int) -> int =
-    crc32_ieee_update(crc32_ieee_table(), 0, data, start, len);
+/// Computes the CRC-32 IEEE 802.3 digest over `data[start..start+len]`.
+crc32_ieee_slice(data: [int], start: int, len: int) -> int = crc32_ieee_update(
+  crc32_ieee_table(),
+  0,
+  data,
+  start,
+  len,
+);
 
-crc32_ieee(data: [int]) -> int =
-    crc32_ieee_slice(data, 0, data.len);
+/// Computes the CRC-32 IEEE 802.3 digest over the entire byte array `data`.
+crc32_ieee(data: [int]) -> int = crc32_ieee_slice(data, 0, data.len);
 
 // --- 2. CRC-32 MSB-first (bzip2, poly 0x04C11DB7 = 79764919) ---
 
+/// Computes the 256-entry MSB-first CRC-32 lookup table (`poly = 0x04C11DB7`) for bzip2.
 crc32_msb_table() -> [int] = loop {
-    initial i = 0;
-    initial tbl = codec_empty();
-    while i < 256;
-    local c = loop {
-        initial k = 0;
-        initial v = shl(i, 24);
-        while k < 8;
-        local shifted = bitAnd(shl(v, 1), 4294967295);
-        v' = if bitAnd(v, 2147483648) != 0 {
-            bitXor(shifted, 79764919)
-        } else {
-            shifted
-        };
-        k' = k + 1;
-    }.v;
-    tbl' = tbl.push(c);
-    i' = i + 1;
+  initial i = 0;
+  initial .tbl = codec_empty();
+  while i < 256;
+  // Place byte `i` into bits `31..24` and step 8 MSB-first shifts.
+  c = loop {
+    initial k = 0;
+    initial .v = shl(i, 24);
+    while k < 8;
+    // Shift left by 1 keeping 32 bits; XOR with `0x04C11DB7` if bit 31 (`0x80000000`) was set.
+    shifted = bitAnd(shl(v, 1), 4294967295);
+    v' = if bitAnd(v, 2147483648) != 0 { bitXor(shifted, 79764919) } else { shifted };
+    k' = k + 1;
+  }.v;
+  tbl' = tbl.push(c);
+  i' = i + 1;
 }.tbl;
 
 /// Computes bzip2 MSB-first CRC-32 (`0x04C11DB7`) over `data[start..start+len]`.
-crc32_msb_slice(data: [int], start: int, len: int) -> int = {
-    local tbl = crc32_msb_table();
-    local raw = loop {
-        initial i = 0;
-        initial c = 4294967295;
-        while i < len;
-        local b = codec_get_u8(data, start + i);
-        local idx = bitAnd(bitXor(shr(c, 24), b), 255);
-        local t = tbl[idx] else #outOfBounds -> 0;
-        c' = bitXor(bitAnd(shl(c, 8), 4294967295), t);
-        i' = i + 1;
-    }.c;
-    bitXor(raw, 4294967295)
-};
+crc32_msb_slice(data: [int], start: int, len: int) -> int {
+  tbl = crc32_msb_table();
+  raw = loop {
+    initial i = 0;
+    // Seed register to all-ones (`0xFFFFFFFF`).
+    initial .c = 4294967295;
+    while i < len;
+    b = codec_get_u8(data, start + i);
+    // Index by top byte `(c >> 24) ^ b`, then shift `c` left by 8 bits.
+    idx = bitAnd(bitXor(shr(c, 24), b), 255);
+    t = tbl[idx] else #outOfBounds -> 0;
+    c' = bitXor(bitAnd(shl(c, 8), 4294967295), t);
+    i' = i + 1;
+  }.c;
+  // Final XOR complement (`raw ^ 0xFFFFFFFF`).
+  bitXor(raw, 4294967295)
+}
 
-crc32_msb(data: [int]) -> int =
-    crc32_msb_slice(data, 0, data.len);
+/// Computes bzip2 MSB-first CRC-32 (`0x04C11DB7`) over the entire byte array `data`.
+crc32_msb(data: [int]) -> int = crc32_msb_slice(data, 0, data.len);
 
 // --- 3. CRC-64-ECMA-182 (reflected poly 0xC96C5795_D7870F42, unboxed u32 pairs) ---
 
-local crc64_step_entry(i: int) -> Crc64 = {
-    local st = loop {
-        initial k = 0;
-        initial hi = 0;
-        initial lo = i;
-        while k < 8;
-        local lsb = bitAnd(lo, 1);
-        local carry = bitAnd(hi, 1);
-        local n_lo = bitOr(shr(lo, 1), shl(carry, 31));
-        local n_hi = shr(hi, 1);
-        if lsb != 0 {
-            // poly hi = 0xC96C5795 = 3379320725, lo = 0xD7870F42 = 3615952706
-            hi' = bitXor(n_hi, 3379320725);
-            lo' = bitXor(n_lo, 3615952706);
-        } else {
-            hi' = n_hi;
-            lo' = n_lo;
-        };
-        k' = k + 1;
+/// Computes table entry `i` (`0..=255`) for reflected CRC-64-ECMA-182 as an unboxed `(hi, lo)` pair.
+local crc64_step_entry(i: int[0..=255]) -> Crc64 {
+  st = loop {
+    initial k = 0;
+    initial .hi = 0;
+    initial .lo = i;
+    while k < 8;
+    // Propagate bit 0 of `hi` into bit 31 of `lo` for a 64-bit logical right shift by 1.
+    lsb = bitAnd(lo, 1);
+    carry = bitAnd(hi, 1);
+    n_lo = bitOr(shr(lo, 1), shl(carry, 31));
+    n_hi = shr(hi, 1);
+    if lsb != 0 {
+      // Reflected ECMA-182 polynomial: hi = 0xC96C5795 (3379320725), lo = 0xD7870F42 (3615952706).
+      hi' = bitXor(n_hi, 3379320725);
+      lo' = bitXor(n_lo, 3615952706);
+    } else {
+      hi' = n_hi;
+      lo' = n_lo;
     };
-    Crc64(hi: st.hi, lo: st.lo)
-};
+    k' = k + 1;
+  };
+  Crc64(hi: st.hi, lo: st.lo)
+}
 
-/// Computes XZ CRC-64-ECMA-182 over `data[start..start+len]` using unboxed 32-bit halves.
-crc64_ecma_slice(data: [int], start: int, len: int) -> Crc64 = {
-    local tbls = loop {
-        initial i = 0;
-        initial th = codec_empty();
-        initial tl = codec_empty();
-        while i < 256;
-        local e = crc64_step_entry(i);
-        th' = th.push(e.hi);
-        tl' = tl.push(e.lo);
-        i' = i + 1;
-    };
-    local st = loop {
-        initial i = 0;
-        initial hi = 4294967295;
-        initial lo = 4294967295;
-        while i < len;
-        local b = codec_get_u8(data, start + i);
-        local idx = bitAnd(bitXor(lo, b), 255);
-        local eh = tbls.th[idx] else #outOfBounds -> 0;
-        local el = tbls.tl[idx] else #outOfBounds -> 0;
-        local shifted_lo = bitOr(shr(lo, 8), shl(bitAnd(hi, 255), 24));
-        local shifted_hi = shr(hi, 8);
-        hi' = bitXor(shifted_hi, eh);
-        lo' = bitXor(shifted_lo, el);
-        i' = i + 1;
-    };
-    Crc64(hi: bitXor(st.hi, 4294967295), lo: bitXor(st.lo, 4294967295))
-};
+/// Computes XZ CRC-64-ECMA-182 over `data[start..start+len]` using split 32-bit lookup tables.
+crc64_ecma_slice(data: [int], start: int, len: int) -> Crc64 {
+  // Build parallel 256-entry high-word and low-word tables once per slice call.
+  tbls = loop {
+    initial i = 0;
+    initial .th = codec_empty();
+    initial .tl = codec_empty();
+    while i < 256;
+    e = crc64_step_entry(bitAnd(i, 255));
+    th' = th.push(e.hi);
+    tl' = tl.push(e.lo);
+    i' = i + 1;
+  };
+  // Fold each input byte into `(hi, lo)` seeded with `0xFFFFFFFF_FFFFFFFF`.
+  st = loop {
+    initial i = 0;
+    initial .hi = 4294967295;
+    initial .lo = 4294967295;
+    while i < len;
+    b = codec_get_u8(data, start + i);
+    idx = bitAnd(bitXor(lo, b), 255);
+    eh = tbls.th[idx] else #outOfBounds -> 0;
+    el = tbls.tl[idx] else #outOfBounds -> 0;
+    // Shift the 64-bit `(hi, lo)` pair right by 8 bits, carrying the low byte of `hi` into `lo`.
+    shifted_lo = bitOr(shr(lo, 8), shl(bitAnd(hi, 255), 24));
+    shifted_hi = shr(hi, 8);
+    hi' = bitXor(shifted_hi, eh);
+    lo' = bitXor(shifted_lo, el);
+    i' = i + 1;
+  };
+  // Final XOR complement of both 32-bit halves (`^ 0xFFFFFFFF`).
+  Crc64(hi: bitXor(st.hi, 4294967295), lo: bitXor(st.lo, 4294967295))
+}
 
-crc64_ecma(data: [int]) -> Crc64 =
-    crc64_ecma_slice(data, 0, data.len);
+/// Computes XZ CRC-64-ECMA-182 over the entire byte array `data`.
+crc64_ecma(data: [int]) -> Crc64 = crc64_ecma_slice(data, 0, data.len);
 
-crc64_push_le(buf: [int], c: Crc64) -> [int] =
-    codec_push_u32_le(codec_push_u32_le(buf, c.lo), c.hi);
+/// Appends a `Crc64` digest in little-endian 8-byte order (`lo` u32 LE followed by `hi` u32 LE).
+crc64_push_le(buf: [int], c: Crc64) -> [int] = codec_push_u32_le(codec_push_u32_le(buf, c.lo), c.hi);
 
-crc64_eq(a: Crc64, b: Crc64) -> bool =
-    a.hi == b.hi && a.lo == b.lo;
+/// Returns `true` iff two `Crc64` digests match in both 32-bit halves.
+crc64_eq(a: Crc64, b: Crc64) -> bool = a.hi == b.hi && a.lo == b.lo;
 
 // --- 4. Adler-32 (RFC 1950, mod 65521) ---
 
-adler32(data: [int]) -> int = {
-    local st = loop {
-        initial i = 0;
-        initial s1 = 1;
-        initial s2 = 0;
-        while i < data.len;
-        local n1 = (s1 + codec_get_u8(data, i)) mod 65521;
-        s1' = n1;
-        s2' = (s2 + n1) mod 65521;
-        i' = i + 1;
-    };
-    bitOr(shl(st.s2, 16), st.s1)
-};
+/// Computes the RFC 1950 Adler-32 rolling checksum (`(s2 << 16) | s1`, modulo 65521) over `data`.
+adler32(data: [int]) -> int {
+  st = loop {
+    initial i = 0;
+    // RFC 1950 initializes `s1 = 1` (sum of bytes + 1) and `s2 = 0` (sum of `s1` values).
+    initial .s1 = 1;
+    initial .s2 = 0;
+    while i < data.len;
+    n1 = (s1 + codec_get_u8(data, i)) mod 65521;
+    s1' = n1;
+    s2' = (s2 + n1) mod 65521;
+    i' = i + 1;
+  };
+  bitOr(shl(st.s2, 16), st.s1)
+}

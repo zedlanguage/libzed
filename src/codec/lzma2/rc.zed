@@ -1,0 +1,279 @@
+// LZMA1 11-bit adaptive range decoder primitives (`libzed::codec::lzma2::rc`, `PortCaps = []`).
+//
+// Operates on compact range-coder tuples `rc = (pos, range, code, probs)` alongside immutable
+// `(data, end_pos)` so higher-level LZMA1/LZMA2 decoders stay cycle-free with `src.codec.lzma2`.
+// Flat probability table layout: `0..191 isMatch`, `192..239 isRep`, `240..431 rep0Long`,
+// `432..818 dist`, `819..1846 len`, `1847+ lit`. Matches standard `.xz` LZMA1 streams bit-for-bit.
+
+import src.codec.crc.{codec_get_u8, codec_set_i};
+
+/// Renormalizes the 32-bit range decoder whenever `range < 0x0100_0000` (`16_777_216`).
+///
+/// Shifts `range` and `code` left by 8 bits (unsigned 32-bit) and pulls `data[pos]` when below
+/// the threshold. Returns `(next_pos, next_range, next_code)` or `#badXz` if `pos >= end_pos`.
+lz_rc_norm_raw(data: [int], end_pos: int, pos: int, range: int, code: int) -> (int, int, int)
+  | #badXz = if range >= 16777216 {
+  // Range top byte is already non-zero; no byte pull required.
+  (pos, range, code)
+} else if pos >= end_pos {
+  // Compressed chunk ended before renormalization could read the next octet.
+  #badXz
+} else {
+  // Shift both registers left by 8 bits (masked to u32) and feed the next input octet.
+  next_range = bitAnd(shl(range, 8), 4294967295);
+  next_code = bitOr(bitAnd(shl(code, 8), 4294967295), codec_get_u8(data, pos));
+  (pos + 1, next_range, next_code)
+};
+
+/// Decodes one adaptive binary symbol using 11-bit probability `rc[3][idx]` (`0..=2048`).
+///
+/// Splits `range` at `bound = (range >> 11) * prob`, adapts `probs[idx]` with shift rate 5, and
+/// returns `(next_rc, bit)` where `next_rc = (pos, range, code, probs)` and `bit` is `0..=1`.
+lz_dec_bit_raw(data: [int], end_pos: int, rc: (int, int, int, [int]), idx: int) -> (
+  (int, int, int, [int]),
+  int[0..=1],
+)
+  | #badXz = match lz_rc_norm_raw(data, end_pos, rc[0], rc[1], rc[2]) {
+  #badXz -> #badXz,
+  r -> {
+    // Read current 11-bit probability (default 1024 = 0.5) and compute split point.
+    probs = rc[3];
+    prob = probs[idx] else #outOfBounds -> 1024;
+    bound = shr(r[1], 11) * prob;
+    if r[2] < bound {
+      // Bit `0`: narrow range to `[0, bound)` and pull `prob` upward toward 2048.
+      nprobs = codec_set_i(probs, idx, prob + shr(2048 - prob, 5));
+      ((r[0], bound, r[2], nprobs), 0)
+    } else {
+      // Bit `1`: shift interval to `[bound, range)` and pull `prob` downward toward 0.
+      nprobs = codec_set_i(probs, idx, prob - shr(prob, 5));
+      ((r[0], r[1] - bound, r[2] - bound, nprobs), 1)
+    }
+  },
+};
+
+/// Decodes `nbits` equiprobable (50/50) MSB-first direct bits without mutating `probs`.
+///
+/// Used for middle bits of large LZMA1 match distances (`slot >= 14`). Returns `(next_rc, val)`.
+lz_dec_direct_raw(data: [int], end_pos: int, rc: (int, int, int, [int]), nbits: int) -> (
+  (int, int, int, [int]),
+  int,
+)
+  | #badXz {
+  // Halve `range` each step and test whether `code` lies in the upper half `[half, range)`.
+  st = loop {
+    initial i = 0;
+    initial .p = rc[0];
+    initial .rng = rc[1];
+    initial .cd = rc[2];
+    initial .acc = 0;
+    initial .err = false;
+    while i < nbits && !err;
+    match lz_rc_norm_raw(data, end_pos, p, rng, cd) {
+      #badXz -> {
+        err' = true;
+      },
+      r -> {
+        half = shr(r[1], 1);
+        is_one = r[2] >= half;
+        p' = r[0];
+        rng' = half;
+        cd' = if is_one { r[2] - half } else { r[2] };
+        acc' = if is_one { bitOr(shl(acc, 1), 1) } else { shl(acc, 1) };
+      },
+    };
+    i' = i + 1;
+  };
+  if st.err { #badXz } else { ((st.p, st.rng, st.cd, rc[3]), st.acc) }
+}
+
+/// Decodes an `nbits`-bit MSB-first binary probability tree rooted at `probs[base + 1..]`.
+///
+/// Walks heap-indexed node `m` starting at `1` (`2*m + bit`) and subtracts `2^nbits` at the end.
+/// Returns `(next_rc, decoded_value)` or `#badXz` on premature chunk end.
+lz_dec_tree_raw(data: [int], end_pos: int, rc: (int, int, int, [int]), base: int, nbits: int) -> (
+  (int, int, int, [int]),
+  int,
+)
+  | #badXz {
+  st = loop {
+    initial i = 0;
+    initial .cur = rc;
+    initial .m = 1;
+    initial .err = false;
+    while i < nbits && !err;
+    match lz_dec_bit_raw(data, end_pos, cur, base + m) {
+      #badXz -> {
+        err' = true;
+      },
+      res -> {
+        cur' = res[0];
+        m' = m * 2 + res[1];
+      },
+    };
+    i' = i + 1;
+  };
+  if st.err { #badXz } else { (st.cur, st.m - shl(1, max(0, nbits))) }
+}
+
+/// Decodes an `nbits`-bit LSB-first (bit-reversed) binary probability tree rooted at `base`.
+///
+/// Used for medium distance slots (`4..=13`) and the 4-bit distance alignment tail (`base = 803`).
+/// Returns `(next_rc, bit_reversed_value)` or `#badXz` on premature chunk end.
+lz_dec_tree_rev_raw(data: [int], end_pos: int, rc: (int, int, int, [int]), base: int, nbits: int) -> (
+  (int, int, int, [int]),
+  int,
+)
+  | #badXz {
+  // Accumulate decoded bits into `sym` at bit position `i` while advancing heap index `m`.
+  st = loop {
+    initial i = 0;
+    initial .cur = rc;
+    initial m = 1;
+    initial .sym = 0;
+    initial .err = false;
+    while i < nbits && !err;
+    match lz_dec_bit_raw(data, end_pos, cur, base + m) {
+      #badXz -> {
+        err' = true;
+      },
+      res -> {
+        cur' = res[0];
+        m' = m * 2 + res[1];
+        sym' = bitOr(sym, shl(res[1], max(0, i)));
+      },
+    };
+    i' = i + 1;
+  };
+  if st.err { #badXz } else { (st.cur, st.sym) }
+}
+
+/// Decodes an LZMA1 match/rep length (`2..=273`) from length coder `probs[base..]`.
+///
+/// Layout: `base` (`choice`), `base + 1` (`choice2`), `base + 2 + ps*8` (3-bit low: `2..9`),
+/// `base + 130 + ps*8` (3-bit mid: `10..17`), `base + 258` (8-bit high: `18..273`).
+lz_dec_len_raw(data: [int], end_pos: int, rc: (int, int, int, [int]), base: int, pos_state: int) -> (
+  (int, int, int, [int]),
+  int,
+)
+  | #badXz = match lz_dec_bit_raw(data, end_pos, rc, base) {
+  #badXz -> #badXz,
+  b0 -> if b0[1] == 0 {
+    // Low length bucket: 3-bit tree offset by 2 (`2..=9`).
+    match lz_dec_tree_raw(data, end_pos, b0[0], base + 2 + pos_state * 8, 3) {
+      #badXz -> #badXz,
+      r -> (r[0], r[1] + 2),
+    }
+  } else {
+    // Second choice bit selects mid (`10..=17`) vs high (`18..=273`) bucket.
+    match lz_dec_bit_raw(data, end_pos, b0[0], base + 1) {
+      #badXz -> #badXz,
+      b1 -> if b1[1] == 0 {
+        match lz_dec_tree_raw(data, end_pos, b1[0], base + 130 + pos_state * 8, 3) {
+          #badXz -> #badXz,
+          r -> (r[0], r[1] + 10),
+        }
+      } else {
+        match lz_dec_tree_raw(data, end_pos, b1[0], base + 258, 8) {
+          #badXz -> #badXz,
+          r -> (r[0], r[1] + 18),
+        }
+      },
+    }
+  },
+};
+
+/// Decodes one 8-bit literal byte from the 768-entry context table at `probs[lit_base..]`.
+///
+/// When `matched` is `true` (previous symbol was a match/rep), indexes sub-tables `256` or `512`
+/// keyed by the corresponding bit of `match_byte` until the first bit disagrees.
+lz_dec_literal_raw(
+  data: [int],
+  end_pos: int,
+  rc: (int, int, int, [int]),
+  lit_base: int,
+  matched: bool,
+  match_byte: int,
+) -> ((int, int, int, [int]), int) | #badXz {
+  // `sym` starts at 1 and doubles 8 times until reaching `256..=511` (`sym - 256` is the byte).
+  st = loop {
+    initial .cur = rc;
+    initial .sym = 1;
+    initial mb = match_byte;
+    initial is_m = matched;
+    initial .err = false;
+    while sym < 256 && !err;
+    if is_m {
+      // Matched-literal mode: select context sub-table `0x100` (bit 0) or `0x200` (bit 1).
+      mbit = bitAnd(shr(mb, 7), 1);
+      nmb = bitAnd(shl(mb, 1), 255);
+      match lz_dec_bit_raw(data, end_pos, cur, lit_base + shl(1 + mbit, 8) + sym) {
+        #badXz -> {
+          err' = true;
+        },
+        res -> {
+          cur' = res[0];
+          sym' = sym * 2 + res[1];
+          mb' = nmb;
+          // Remain in matched mode only while decoded bits agree with `match_byte`.
+          is_m' = mbit == res[1];
+        },
+      }
+    } else {
+      // Unmatched mode: use the primary 256-entry literal tree at `lit_base + sym`.
+      match lz_dec_bit_raw(data, end_pos, cur, lit_base + sym) {
+        #badXz -> {
+          err' = true;
+        },
+        res -> {
+          cur' = res[0];
+          sym' = sym * 2 + res[1];
+        },
+      }
+    }
+  };
+  if st.err { #badXz } else { (st.cur, st.sym - 256) }
+}
+
+/// Decodes a 0-based LZMA1 match distance using length-conditioned 6-bit `posSlot` trees.
+///
+/// Slots `0..=3` are literal distances; `4..=13` append reverse-tree bits; `14..=63` append
+/// equiprobable direct high bits plus 4 reverse-tree alignment bits (`probs[803..]`).
+lz_dec_dist_raw(data: [int], end_pos: int, rc: (int, int, int, [int]), mlen: int) -> (
+  (int, int, int, [int]),
+  int,
+)
+  | #badXz {
+  // Clamp length context `mlen - 2` into `0..=3` to select one of four 64-entry slot trees.
+  ps_idx = min(mlen - 2, 3);
+  match lz_dec_tree_raw(data, end_pos, rc, 432 + ps_idx * 64, 6) {
+    #badXz -> #badXz,
+    p0 -> {
+      slot = p0[1];
+      if slot < 4 {
+        // Direct small distances `0..=3`.
+        (p0[0], slot)
+      } else {
+        // Prefix base is `(2 | (slot & 1)) << ((slot >> 1) - 1)`.
+        ndir = shr(slot, 1) - 1;
+        base = shl(bitOr(2, bitAnd(slot, 1)), max(0, ndir));
+        if slot < 14 {
+          // Medium distances (`4..=127`): reverse probability tree at `688 + base - slot`.
+          match lz_dec_tree_rev_raw(data, end_pos, p0[0], 688 + base - slot, ndir) {
+            #badXz -> #badXz,
+            r -> (r[0], base + r[1]),
+          }
+        } else {
+          // Large distances (`>= 128`): `ndir - 4` direct bits + 4-bit align tree (`803`).
+          match lz_dec_direct_raw(data, end_pos, p0[0], ndir - 4) {
+            #badXz -> #badXz,
+            d -> match lz_dec_tree_rev_raw(data, end_pos, d[0], 803, 4) {
+              #badXz -> #badXz,
+              a -> (a[0], base + shl(d[1], 4) + a[1]),
+            },
+          }
+        }
+      }
+    },
+  }
+}

@@ -1,183 +1,181 @@
 // Hardware-PMU `1x -> 8x` scaling benchmark drivers for core `libzed` modules (`brand`,
-// `ds`, `graph`, `diag`, `hash`, `text`, `parallel`; `PortCaps = []`). All `O(1)` and
-// `O(log N)` fixtures are constructed strictly outside timed measurement closures.
+// `ds`, `graph`, `diag`, `hash`, `text`, `parallel`; `PortCaps = []`).
+//
+// All `O(1)` and `O(log N)` fixtures are constructed strictly outside timed measurement
+// closures (`bench_build_*_fixture` called in setup, `bench_query_*` / `bench_run_*`
+// measured under `zed-benchkit` hardware PMU `RetiredInstructions` and `CountingAllocator`).
+
+import src.algo.graph.{bourdoncle_wto, digraph_from_edges, tarjan_scc};
 
 import src.core.brand.{file_idx, line_raw};
-import src.text.diag.{DiagBag, DiagDoc, RepairOption, TextEdit, build_fix_plan, diag_bag_new, diag_bag_push};
-import src.core.ds.{
-    BitSet,
-    bitset_count,
-    bitset_new,
-    bitset_set,
-    bitset_test,
-    radix_sort_nonneg,
-};
-import src.algo.graph.{bourdoncle_wto, digraph_from_edges, tarjan_scc};
+
+import src.core.ds.{BitSet, bitset_count, bitset_new, bitset_set, bitset_test, radix_sort_nonneg};
+
 import src.core.hash.{blake3_u8};
+
 import src.sys.parallel.{schedule_dag_waves};
+
+import src.text.diag.{DiagBag, DiagDoc, RepairOption, TextEdit, build_fix_plan, diag_bag_new, diag_bag_push};
+
 import src.text.text.{
-    LineIndex,
-    line_index_build,
-    line_index_line_at,
-    source_map_add,
-    source_map_new,
-    span_new,
+  LineIndex,
+  line_index_build,
+  line_index_line_at,
+  source_map_add,
+  source_map_new,
+  span_new,
 };
 
-// O(N) LSD radix sort + word-packed BitSet construction and popcount.
-bench_ds_linear(n: int) -> int = {
-    local ks = loop {
-        initial i = 0;
-        initial out = [];
-        while i < n;
-        out' = out.push(((i * 73 + 19) mod 65536));
-        i' = i + 1;
-    }.out;
-    local sorted = radix_sort_nonneg(ks);
-    local bs = loop {
-        initial i = 0;
-        initial b = bitset_new(n);
-        while i < n;
-        b' = if (i mod 3) == 0 { bitset_set(b, i) } else { b };
-        i' = i + 1;
-    }.b;
-    (sorted[n - 1] else #outOfBounds -> 0) + bitset_count(bs)
-};
-
-// O(V + E) CSR graph build + iterative Tarjan SCC & Bourdoncle WTO over cyclic 2-cycle
-// SCC chains (`n/2` non-trivial 2-cycles) + Kahn DAG waves over a diamond DAG.
-bench_graph_linear(n: int) -> int = {
-    local cyc_edges = loop {
-        initial k = 0;
-        initial ss = [];
-        initial ds = [];
-        while k + 1 < n;
-        local s1 = ss.push(k).push(k + 1);
-        local d1 = ds.push(k + 1).push(k);
-        ss' = if k + 2 < n { s1.push(k + 1) } else { s1 };
-        ds' = if k + 2 < n { d1.push(k + 2) } else { d1 };
-        k' = k + 2;
-    };
-    local gc = digraph_from_edges(n, cyc_edges.ss, cyc_edges.ds);
-    local scc = tarjan_scc(gc);
-    local wto = bourdoncle_wto(gc, 0);
-
-    local dag_edges = loop {
-        initial k = 0;
-        initial ss = [];
-        initial ds = [];
-        while k + 3 < n;
-        local s1 = ss.push(k).push(k).push(k + 1).push(k + 2);
-        local d1 = ds.push(k + 1).push(k + 2).push(k + 3).push(k + 3);
-        ss' = if k + 4 < n { s1.push(k + 3) } else { s1 };
-        ds' = if k + 4 < n { d1.push(k + 4) } else { d1 };
-        k' = k + 4;
-    };
-    local gd = digraph_from_edges(n, dag_edges.ss, dag_edges.ds);
-    local w_cnt = match schedule_dag_waves(gd) {
-        #cyclic -> 0,
-        dw -> dw.scheduled_count,
-    };
-    scc.comp_count + wto.len + w_cnt
-};
-
-// Pre-built DiagBag fixture (`n` diagnostics across 2 files; 25% genuinely overlap same-file spans).
-bench_build_fix_plan_fixture(n: int) -> DiagBag = loop {
+/// `O(N)` 8-bit LSD radix sort plus word-packed `BitSet` construction and popcount.
+bench_ds_linear(n: int) -> int {
+  // Generate `n` deterministic pseudo-random keys in `0..65536`.
+  ks = loop {
     initial i = 0;
-    initial b = diag_bag_new();
+    initial .out: [int] = [];
     while i < n;
-    local start = if (i mod 4) == 3 { (i - 2) * 10 + 2 } else { i * 10 };
-    local sp = span_new(file_idx(i mod 2), start, start + 5);
-    local doc = DiagDoc(
-        code: "W_B",
-        severity: #warning,
-        title: "fix",
-        primary_span: sp,
-        labels: [],
-        notes: [],
-        repairs: [
-            RepairOption(
-                title: "apply",
-                safety: #machineSafe,
-                edits: [TextEdit(span: sp, replacement: "x")],
-            ),
-        ],
-    );
-    b' = diag_bag_push(b, doc);
+    out' = out.push((i * 73 + 19) mod 65536);
     i' = i + 1;
+  }.out;
+  sorted = radix_sort_nonneg(ks);
+  // Populate every third bit in an `n`-bit `BitSet` and count total set bits.
+  bs = loop {
+    initial i = 0;
+    initial .b = bitset_new(n);
+    while i < n;
+    b' = if i mod 3 == 0 { bitset_set(b, i) } else { b };
+    i' = i + 1;
+  }.b;
+  (sorted[n - 1] else #outOfBounds -> 0) + bitset_count(bs)
+}
+
+/// `O(V + E)` CSR graph build + iterative Tarjan SCC & Bourdoncle WTO over cyclic 2-cycle
+/// SCC chains (`n/2` non-trivial 2-cycles) + Kahn DAG waves over a diamond DAG.
+bench_graph_linear(n: int) -> int {
+  // Build chained 2-cycles `(k <-> k+1)` linked by `(k+1 -> k+2)`.
+  cyc_edges = loop {
+    initial k = 0;
+    initial .ss: [int] = [];
+    initial .ds: [int] = [];
+    while k + 1 < n;
+    s1 = ss.push(k).push(k + 1);
+    d1 = ds.push(k + 1).push(k);
+    ss' = if k + 2 < n { s1.push(k + 1) } else { s1 };
+    ds' = if k + 2 < n { d1.push(k + 2) } else { d1 };
+    k' = k + 2;
+  };
+  gc = digraph_from_edges(n, cyc_edges.ss, cyc_edges.ds);
+  scc = tarjan_scc(gc);
+  wto = bourdoncle_wto(gc, 0);
+
+  // Build chained 4-node diamonds for Kahn level-synchronized DAG wave peeling.
+  dag_edges = loop {
+    initial k = 0;
+    initial .ss: [int] = [];
+    initial .ds: [int] = [];
+    while k + 3 < n;
+    s1 = ss.push(k).push(k).push(k + 1).push(k + 2);
+    d1 = ds.push(k + 1).push(k + 2).push(k + 3).push(k + 3);
+    ss' = if k + 4 < n { s1.push(k + 3) } else { s1 };
+    ds' = if k + 4 < n { d1.push(k + 4) } else { d1 };
+    k' = k + 4;
+  };
+  gd = digraph_from_edges(n, dag_edges.ss, dag_edges.ds);
+  w_cnt = match schedule_dag_waves(gd) { #cyclic -> 0, dw -> dw.scheduled_count };
+  scc.comp_count + wto.len + w_cnt
+}
+
+/// Pre-built `DiagBag` fixture (`n` diagnostics across 2 files; 25% genuinely overlap
+/// same-file spans) constructed strictly outside the timed PMU window.
+bench_build_fix_plan_fixture(n: int) -> DiagBag = loop {
+  initial i = 0;
+  initial .b = diag_bag_new();
+  while i < n;
+  // Every 4th diagnostic (`i mod 4 == 3`) deliberately overlaps diagnostic `i - 2` in file 1.
+  start = if i mod 4 == 3 { (i - 2) * 10 + 2 } else { i * 10 };
+  sp = span_new(file_idx(i mod 2), start, start + 5);
+  doc = DiagDoc(
+    code: "W_B",
+    severity: #warning,
+    title: "fix",
+    primary_span: sp,
+    labels: [],
+    notes: [],
+    repairs: [
+      RepairOption(title: "apply", safety: #machineSafe, edits: [TextEdit(span: sp, replacement: "x")]),
+    ],
+  );
+  b' = diag_bag_push(b, doc);
+  i' = i + 1;
 }.b;
 
-// O(K + E) radix-sorted per-file `build_fix_plan` over pre-built `DiagBag` (zero fixture noise).
-bench_run_fix_plan(bag: DiagBag, _n: int) -> int = {
-    local plan = build_fix_plan(bag, #machineSafe);
-    plan.entries.len * 10000 + plan.skipped_overlapping
-};
+/// `O(K + E)` radix-sorted per-file `build_fix_plan` over pre-built `DiagBag` (zero setup noise).
+bench_run_fix_plan(bag: DiagBag, _n: int) -> int {
+  plan = build_fix_plan(bag, #machineSafe);
+  plan.entries.len * 10000 + plan.skipped_overlapping
+}
 
+/// Combined convenience driver building the fixture and executing `bench_run_fix_plan`.
 bench_fix_plan_linear(n: int) -> int = bench_run_fix_plan(bench_build_fix_plan_fixture(n), n);
 
-// O(N) official BLAKE3-256 hashing + O(N) SourceMap / LineIndex construction.
-bench_hash_text_linear(n: int) -> int = {
-    local buf = loop {
-        initial i = 0;
-        initial out = [];
-        while i < n;
-        out' = out.push(if (i mod 16) == 15 { 10 } else { 65 + (i mod 26) });
-        i' = i + 1;
-    }.out;
-    local d = blake3_u8(buf);
-    local sm = source_map_add(source_map_new(), "bench.zed", buf);
-    (d.words[0] else #outOfBounds -> 0) + sm[0].files.len
-};
-
-// Pre-built O(1) BitSet fixture (constructed outside timed PMU windows).
-bench_build_o1_fixture(n: int) -> BitSet = loop {
+/// `O(N)` official BLAKE3-256 hashing plus `O(N)` `SourceMap` and `LineIndex` construction.
+bench_hash_text_linear(n: int) -> int {
+  // Synthesize `n` bytes with periodic LF (`10`) line breaks every 16 bytes.
+  buf = loop {
     initial i = 0;
-    initial bs = bitset_new(n);
+    initial .out: [int] = [];
     while i < n;
-    bs' = if (i mod 2) == 0 { bitset_set(bs, i) } else { bs };
+    out' = out.push(if i mod 16 == 15 { 10 } else { 65 + i mod 26 });
     i' = i + 1;
+  }.out;
+  d = blake3_u8(buf);
+  sm = source_map_add(source_map_new(), "bench.zed", buf);
+  (d.words[0] else #outOfBounds -> 0) + sm[0].files.len
+}
+
+/// Pre-built `O(1)` `BitSet` fixture (every even bit set; built outside timed PMU windows).
+bench_build_o1_fixture(n: int) -> BitSet = loop {
+  initial i = 0;
+  initial .bs = bitset_new(n);
+  while i < n;
+  bs' = if i mod 2 == 0 { bitset_set(bs, i) } else { bs };
+  i' = i + 1;
 }.bs;
 
-// O(1) zero-allocation tail-recursive BitSet point query over a pre-built N-bit BitSet.
-local bench_query_o1_step(bs: BitSet, n: int, rep: int, acc: int) -> int =
-    if rep >= 512 {
-        acc
-    } else {
-        local idx = ((rep * 131 + 17) mod n) else #divByZero -> 0;
-        local hit = if bitset_test(bs, idx) { 1 } else { 0 };
-        bench_query_o1_step(bs, n, rep + 1, acc + hit)
-    };
-
-bench_query_o1(bs: BitSet, n: int) -> int = bench_query_o1_step(bs, n, 0, 0);
-
-// Pre-built O(log N) LineIndex fixture (constructed outside timed PMU windows).
-bench_build_lines_fixture(n: int) -> LineIndex = {
-    local buf = loop {
-        initial i = 0;
-        initial out = [];
-        while i < n;
-        out' = out.push(65).push(10);
-        i' = i + 1;
-    }.out;
-    line_index_build(buf)
+/// Strictly tail-recursive zero-allocation `O(1)` `BitSet` point-query loop (`512` probes).
+local bench_query_o1_step(bs: BitSet, n: int, rep: int, acc: int) -> int = if rep >= 512 { acc } else {
+  idx = (rep * 131 + 17) mod n else #divByZero -> 0;
+  next_acc = if bitset_test(bs, idx) { acc + 1 } else { acc };
+  bench_query_o1_step(bs, n, rep + 1, next_acc)
 };
 
-// O(log N) zero-alloc tail-recursive binary-search lookup via `src.text.text.line_index_line_at`.
-local bench_query_line_step(idx: LineIndex, n: int, rep: int, acc: int) -> int =
-    if rep >= 512 {
-        acc
-    } else {
-        local target = (((rep * 97 + 13) mod n) else #divByZero -> 0) * 2;
-        bench_query_line_step(idx, n, rep + 1, acc + line_raw(line_index_line_at(idx, target)))
-    };
+/// `O(1)` zero-allocation (`ExpectZero`) `BitSet` point-query benchmark entrypoint.
+bench_query_o1(bs: BitSet, n: int) -> int = bench_query_o1_step(bs, n, 0, 0);
 
+/// Pre-built `O(log N)` `LineIndex` fixture (`n` two-byte lines `"A\n"`; built outside PMU windows).
+bench_build_lines_fixture(n: int) -> LineIndex {
+  buf = loop {
+    initial i = 0;
+    initial .out: [int] = [];
+    while i < n;
+    out' = out.push(65).push(10);
+    i' = i + 1;
+  }.out;
+  line_index_build(buf)
+}
+
+/// Strictly tail-recursive zero-alloc `O(log N)` binary-search lookup loop (`512` queries).
+local bench_query_line_step(idx: LineIndex, n: int, rep: int, acc: int) -> int = if rep >= 512 { acc } else {
+  target = ((rep * 97 + 13) mod n else #divByZero -> 0) * 2;
+  bench_query_line_step(idx, n, rep + 1, acc + line_raw(line_index_line_at(idx, target)))
+};
+
+/// `O(log N)` zero-allocation (`ExpectZero`) `LineIndex` lookup benchmark entrypoint.
 bench_query_line_ologn(idx: LineIndex, n: int) -> int = bench_query_line_step(idx, n, 0, 0);
 
-// Smoke test verifying every benchmark driver executes cleanly with non-trivial results.
-test_bench_drivers_smoke() -> bool =
-    bench_ds_linear(16) > 0
-        && bench_graph_linear(8) == 24
-        && bench_fix_plan_linear(16) == 120004
-        && bench_hash_text_linear(32) != 0
-        && bench_query_o1(bench_build_o1_fixture(32), 32) > 0
-        && bench_query_line_ologn(bench_build_lines_fixture(32), 32) > 0;
+/// Smoke test verifying every benchmark driver executes cleanly with non-trivial results.
+test_bench_drivers_smoke() -> bool = bench_ds_linear(16) > 0
+  && bench_graph_linear(8) == 24
+  && bench_fix_plan_linear(16) == 120004
+  && bench_hash_text_linear(32) != 0
+  && bench_query_o1(bench_build_o1_fixture(32), 32) > 0
+  && bench_query_line_ologn(bench_build_lines_fixture(32), 32) > 0;

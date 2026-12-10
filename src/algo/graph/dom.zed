@@ -1,0 +1,219 @@
+// Iterative Cooper-Harvey-Kennedy immediate dominators and Cytron et al. dominance
+// frontiers (`libzed::algo::graph::dom`, `PortCaps = []`).
+//
+// Operates directly on CSR `(n, offsets, targets)` arrays so `src.algo.graph` stays modular
+// and cycle-free. Every array update uses `set_int_in_bounds` (`RC = 1`, `-> []`).
+
+import src.algo.graph.csr.{csr_build_raw, csr_dfs_orders_raw, csr_reverse_raw, set_int_in_bounds};
+
+import src.core.ds.{fill_ints};
+
+/// Finds the lowest common dominator of `b1` and `b2` by walking up `idom` fingers in RPO order.
+local dom_intersect(idom: [int], rpo_num: [int], b1: int, b2: int) -> int = loop {
+  initial .f1 = b1;
+  initial f2 = b2;
+  initial stuck = false;
+  while f1 != f2 && f1 >= 0 && f2 >= 0 && !stuck;
+  r1 = rpo_num[f1] else #outOfBounds -> -1;
+  r2 = rpo_num[f2] else #outOfBounds -> -1;
+  p1 = idom[f1] else #outOfBounds -> -1;
+  p2 = idom[f2] else #outOfBounds -> -1;
+  // Advance whichever finger sits deeper in reverse postorder; halt if already fixed.
+  step1 = r1 > r2 && p1 != f1;
+  step2 = r2 > r1 && p2 != f2;
+  stuck' = !step1 && !step2;
+  f1' = if step1 { p1 } else { f1 };
+  f2' = if step2 { p2 } else { f2 };
+}.f1;
+
+/// Reverses DFS postorder into reverse postorder (`rpo`) and builds its inverse map `rpo_num`.
+local dom_build_rpo(n: int[0..], post: [int]) -> ([int], [int]) {
+  // Phase 1: reverse DFS postorder so every non-back-edge flows from lower to higher RPO index.
+  rpo = loop {
+    initial i = post.len - 1;
+    initial .out = [];
+    while i >= 0;
+    out' = out.push(post[i] else #outOfBounds -> 0);
+    i' = i - 1;
+  }.out;
+  // Phase 2: invert `rpo` into `rpo_num[u]` (`-1` marks vertices unreachable from `entry`).
+  rpo_num = loop {
+    initial i = 0;
+    initial .tbl = fill_ints(n, -1);
+    while i < rpo.len;
+    u = rpo[i] else #outOfBounds -> 0;
+    tbl' = set_int_in_bounds(tbl, u, i);
+    i' = i + 1;
+  }.tbl;
+  (rpo, rpo_num)
+}
+
+/// Performs one full Cooper-Harvey-Kennedy sweep over `rpo[1..]`, returning `(next_idom, changed)`.
+local dom_idom_sweep(rpo: [int], rpo_num: [int], p_offs: [int], p_tgts: [int], cur_idom: [int]) -> (
+  [int],
+  bool,
+) {
+  pass = loop {
+    initial idx = 1;
+    initial .idm = cur_idom;
+    initial .chg = false;
+    while idx < rpo.len;
+    // Skip entry (`rpo[0]`, whose idom is itself) and recompute idom for each reachable block `b`.
+    b = rpo[idx] else #outOfBounds -> 0;
+    lo = p_offs[b] else #outOfBounds -> 0;
+    hi = p_offs[b + 1] else #outOfBounds -> lo;
+    // Intersect immediate dominators across all already-processed predecessors of `b`.
+    new_idom = loop {
+      initial ei = lo;
+      initial .acc = -1;
+      while ei < hi;
+      p = p_tgts[ei] else #outOfBounds -> -1;
+      p_ready = p >= 0 && (idm[p] else #outOfBounds -> -1) >= 0;
+      acc' = if !p_ready { acc } else if acc < 0 { p } else { dom_intersect(idm, rpo_num, p, acc) };
+      ei' = ei + 1;
+    }.acc;
+    // Record updated dominator in-place (`RC = 1`) and mark convergence dirty if changed.
+    old_idom = idm[b] else #outOfBounds -> -1;
+    upd = new_idom >= 0 && new_idom != old_idom;
+    idm' = if upd { set_int_in_bounds(idm, b, new_idom) } else { idm };
+    chg' = chg || upd;
+    idx' = idx + 1;
+  };
+  (pass.idm, pass.chg)
+}
+
+/// Walks the dominator tree upward from predecessor `p` to `stop`, recording deduplicated
+/// dominance-frontier pairs `(runner, b)` via stamp array `last_df`.
+local dom_walk_frontier_from_pred(
+  idom: [int],
+  b: int,
+  p: int,
+  stop: int,
+  srcs: [int],
+  dsts: [int],
+  last_df: [int],
+) -> ([int], [int], [int]) {
+  walked = loop {
+    initial runner = p;
+    initial .s_in = srcs;
+    initial .d_in = dsts;
+    initial .ld_in = last_df;
+    // Stop when reaching `idom[b]` or a vertex already stamped with `b` in this join pass.
+    while runner >= 0 && runner != stop && (ld_in[runner] else #outOfBounds -> -1) != b;
+    // Stamp `last_df[runner] = b` so diamond paths merging at `b` emit `(runner, b)` at most once.
+    s_in' = s_in.push(runner);
+    d_in' = d_in.push(b);
+    ld_in' = set_int_in_bounds(ld_in, runner, b);
+    // Guard against entry self-loop (`idom[entry] == entry`) to ensure strict termination.
+    nxt = idom[runner] else #outOfBounds -> stop;
+    runner' = if nxt == runner { stop } else { nxt };
+  };
+  (walked.s_in, walked.d_in, walked.ld_in)
+}
+
+/// Collects all deduplicated dominance frontier edges `(u -> b)` for reachable join nodes `b`.
+local dom_collect_frontier_edges(
+  n: int[0..],
+  entry: int,
+  rpo: [int],
+  rpo_num: [int],
+  p_offs: [int],
+  p_tgts: [int],
+  idom: [int],
+) -> ([int], [int]) {
+  res = loop {
+    initial idx = 0;
+    initial .srcs = [];
+    initial .dsts = [];
+    initial last_df = fill_ints(n, -1);
+    while idx < rpo.len;
+    b = rpo[idx] else #outOfBounds -> 0;
+    lo = p_offs[b] else #outOfBounds -> 0;
+    hi = p_offs[b + 1] else #outOfBounds -> lo;
+    // Count only predecessors reachable from `entry` (unreachable blocks cannot contribute to DF).
+    reach_preds = loop {
+      initial ei = lo;
+      initial .cnt = 0;
+      while ei < hi;
+      p = p_tgts[ei] else #outOfBounds -> -1;
+      cnt' = if p >= 0 && (rpo_num[p] else #outOfBounds -> -1) >= 0 { cnt + 1 } else { cnt };
+      ei' = ei + 1;
+    }.cnt;
+    // Entry has an implicit virtual START predecessor, so any back-edge into `entry` makes it a join.
+    is_join = if b == entry { reach_preds >= 1 } else { reach_preds >= 2 };
+    next_p = if !is_join { (srcs, dsts, last_df) } else {
+      // For `entry`, walk all the way through the dominator tree (`stop = -1`); else stop at `idom[b]`.
+      stop = if b == entry { -1 } else { idom[b] else #outOfBounds -> -1 };
+      walk_all = loop {
+        initial ei = lo;
+        initial .ss = srcs;
+        initial .ds = dsts;
+        initial .ld = last_df;
+        while ei < hi;
+        p = p_tgts[ei] else #outOfBounds -> -1;
+        step = if p >= 0 && (rpo_num[p] else #outOfBounds -> -1) >= 0 {
+          dom_walk_frontier_from_pred(idom, b, p, stop, ss, ds, ld)
+        } else { (ss, ds, ld) };
+        ss' = step[0];
+        ds' = step[1];
+        ld' = step[2];
+        ei' = ei + 1;
+      };
+      (walk_all.ss, walk_all.ds, walk_all.ld)
+    };
+    srcs' = next_p[0];
+    dsts' = next_p[1];
+    last_df' = next_p[2];
+    idx' = idx + 1;
+  };
+  (res.srcs, res.dsts)
+}
+
+/// Computes immediate dominators and packed CSR dominance frontiers from `entry`,
+/// returning `(idom, rpo_order, df_offsets, df_nodes)`.
+compute_dominators_raw(n: int[0..], offsets: [int], targets: [int], entry: int) -> (
+  [int],
+  [int],
+  [int],
+  [int],
+) {
+  // Phase 1: reverse postorder and transposed predecessor CSR graph.
+  dfs = csr_dfs_orders_raw(n, offsets, targets, entry);
+  rpo_pair = dom_build_rpo(n, dfs[1]);
+  rpo = rpo_pair[0];
+  rpo_num = rpo_pair[1];
+  preds = csr_reverse_raw(n, offsets, targets);
+  // Phase 2: iterate Cooper-Harvey-Kennedy immediate-dominator fixpoint to convergence.
+  idom0 = if entry >= 0 && entry < n { set_int_in_bounds(fill_ints(n, -1), entry, entry) } else {
+    fill_ints(n, -1)
+  };
+  idom = loop {
+    initial .cur = idom0;
+    initial changed = true;
+    while changed;
+    pass = dom_idom_sweep(rpo, rpo_num, preds[1], preds[2], cur);
+    cur' = pass[0];
+    changed' = pass[1];
+  }.cur;
+  // Phase 3: collect deduplicated dominance frontier edges and pack into CSR.
+  df_edges = dom_collect_frontier_edges(n, entry, rpo, rpo_num, preds[1], preds[2], idom);
+  df_csr = csr_build_raw(n, df_edges[0], df_edges[1]);
+  (idom, rpo, df_csr[1], df_csr[2])
+}
+
+/// Returns `true` iff vertex `a` dominates vertex `b` under immediate-dominator table `idom`.
+dominates_raw(idom: [int], a: int, b: int) -> bool = if a < 0 || b < 0 || a >= idom.len || b >= idom.len {
+  false
+} else if (idom[b] else #outOfBounds -> -1) < 0 { false } else {
+  // Climb parent links from `b` until hitting `a`, reaching entry root, or exiting.
+  loop {
+    initial cur = b;
+    initial .found = b == a;
+    initial done = b == a;
+    while !done;
+    p = idom[cur] else #outOfBounds -> -1;
+    found' = p == a;
+    done' = p == a || p < 0 || p == cur;
+    cur' = p;
+  }.found
+};

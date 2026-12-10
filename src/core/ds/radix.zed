@@ -1,0 +1,120 @@
+// Stable 8-bit LSD radix sort kernels (`libzed::core::ds::radix`, `PortCaps = []`).
+//
+// Sorts parallel `(keys, vals)` arrays in `O(N * byte_width)` time with zero comparison blowup.
+// Signed keys are biased to non-negative values before sorting and unshifted afterward. Every
+// histogram, prefix-sum, and scatter `.set` uses an empty-array unreachable arm (`-> []`) so
+// Perceus preserves `RC = 1` in-place mutation across all buckets and output slots.
+
+import src.core.ds.arrays.{fill_ints_raw};
+
+/// Builds the 256-entry frequency histogram for the 8-bit digit at `shift_bits`.
+local radix_histogram_u8(keys: [int], shift_bits: int[0..]) -> [int] = loop {
+  initial i = 0;
+  initial .counts = fill_ints_raw(256, 0);
+  while i < keys.len;
+  // Extract 8-bit digit `b` in `0..=255` and increment its bucket counter in-place.
+  k = keys[i] else #outOfBounds -> 0;
+  b = bitAnd(shr(k, shift_bits), 255);
+  cur = counts[b] else #outOfBounds -> 0;
+  counts' = counts.set(b, cur + 1) else #outOfBounds -> [];
+  i' = i + 1;
+}.counts;
+
+/// Converts a 256-entry bucket histogram into exclusive prefix-sum write offsets.
+local radix_prefix_offsets(counts: [int]) -> [int] = loop {
+  initial b = 0;
+  initial sum = 0;
+  initial .pos = fill_ints_raw(256, 0);
+  while b < 256;
+  // Bucket `b` begins at cumulative offset `sum`; advance `sum` by `counts[b]`.
+  cnt = counts[b] else #outOfBounds -> 0;
+  pos' = pos.set(b, sum) else #outOfBounds -> [];
+  sum' = sum + cnt;
+  b' = b + 1;
+}.pos;
+
+/// Executes one stable 8-bit counting-sort scatter pass at bit position `shift_bits`.
+local radix_pass_u8(keys: [int], vals: [int], shift_bits: int[0..]) -> ([int], [int]) {
+  n = keys.len;
+  // Phase 1 & 2: count occurrences per byte value and compute starting scatter positions.
+  counts = radix_histogram_u8(keys, shift_bits);
+  starts = radix_prefix_offsets(counts);
+  // Phase 3: traverse inputs left-to-right so equal digits keep their original relative order.
+  scatter = loop {
+    initial i = 0;
+    initial pos = starts;
+    initial .out_k = fill_ints_raw(n, 0);
+    initial .out_v = fill_ints_raw(n, 0);
+    while i < n;
+    k = keys[i] else #outOfBounds -> 0;
+    v = vals[i] else #outOfBounds -> 0;
+    b = bitAnd(shr(k, shift_bits), 255);
+    dst = pos[b] else #outOfBounds -> 0;
+    // Write `(k, v)` to `dst` and bump `pos[b]`; guard bounds so `-> []` is unreachable.
+    out_k' = if dst >= 0 && dst < n { out_k.set(dst, k) else #outOfBounds -> [] } else { out_k };
+    out_v' = if dst >= 0 && dst < n { out_v.set(dst, v) else #outOfBounds -> [] } else { out_v };
+    pos' = pos.set(b, dst + 1) else #outOfBounds -> [];
+    i' = i + 1;
+  };
+  (scatter.out_k, scatter.out_v)
+}
+
+/// Computes the inclusive `(min_key, max_key)` range of a non-empty key array `ks`.
+local radix_key_bounds(ks: [int]) -> (int, int) {
+  first = ks[0] else #outOfBounds -> 0;
+  st = loop {
+    initial i = 1;
+    initial .lo = first;
+    initial .hi = first;
+    while i < ks.len;
+    v = ks[i] else #outOfBounds -> 0;
+    lo' = min(v, lo);
+    hi' = max(v, hi);
+    i' = i + 1;
+  };
+  (st.lo, st.hi)
+}
+
+/// Adds a constant `delta` to every element of `ks` (`O(N)`), returning `ks` directly if `0`.
+local radix_shift_keys(ks: [int], delta: int) -> [int] = if delta == 0 { ks } else {
+  loop {
+    initial i = 0;
+    initial .out = [];
+    while i < ks.len;
+    out' = out.push((ks[i] else #outOfBounds -> 0) + delta);
+    i' = i + 1;
+  }.out
+};
+
+/// Stably sorts parallel `(keys, vals)` arrays (clamped to `min(keys.len, vals.len)`)
+/// by arbitrary signed or non-negative integer `keys` in `O(N * byte_width)` time.
+radix_sort_pairs_impl(keys: [int], vals: [int]) -> ([int], [int]) {
+  // Clamp both slices to their shared prefix length before sorting.
+  n = min(keys.len, vals.len);
+  ks0 = if keys.len == n { keys } else { keys.slice(0, n) };
+  vs0 = if vals.len == n { vals } else { vals.slice(0, n) };
+  if n <= 1 { (ks0, vs0) } else {
+    // Shift negative keys upward by `-min_key` so all radix digits are non-negative.
+    bounds = radix_key_bounds(ks0);
+    offset = if bounds[0] < 0 { 0 - bounds[0] } else { 0 };
+    shifted_ks = radix_shift_keys(ks0, offset);
+    span = bounds[1] + offset;
+    // Run one 8-bit LSD pass per non-zero byte of `span` (at least one pass when `span == 0`).
+    st = loop {
+      initial shift = 0;
+      initial rem = span;
+      initial .ks = shifted_ks;
+      initial .vs = vs0;
+      while rem > 0 || shift == 0;
+      s = if shift < 0 { 0 } else { shift };
+      stepped = radix_pass_u8(ks, vs, s);
+      ks' = stepped[0];
+      vs' = stepped[1];
+      rem' = shr(rem, 8);
+      shift' = shift + 8;
+    };
+    // Restore original signed key values while keeping the stably permuted payload array.
+    final_ks = radix_shift_keys(st.ks, 0 - offset);
+    (final_ks, st.vs)
+  }
+}

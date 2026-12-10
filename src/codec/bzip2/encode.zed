@@ -1,0 +1,199 @@
+// Canonical `BZh9` bitstream emitter and block framing (`libzed::codec::bzip2::encode`).
+//
+// Implements MSB-first bit-writer primitives on raw `(out, buf, cnt)` tuples, 16x16 active-byte
+// bitmap emission, Kraft-balanced canonical Huffman tables and codeword emission, 512-byte block
+// framing, and rolling combined MSB CRC-32 EOS trailers. Pure (`PortCaps = []`), zero cycles.
+
+import src.codec.bzip2.transform.{bz_bwt_forward, bz_mtf_rle2, bz_rle1_encode};
+
+import src.codec.crc.{codec_slice_bytes, crc32_msb};
+
+/// Appends the low `k` bits of `val` MSB-first onto `(out_in, buf_in, cnt_in)`.
+///
+/// Drains complete big-endian bytes into `out` whenever `cnt >= 8`, returning `(out, buf, cnt)`.
+local bz_bw_put_raw(out_in: [int], buf_in: int, cnt_in: int, val: int, k: int) -> ([int], int, int) = if k
+  <= 0 { (out_in, buf_in, cnt_in) } else {
+  mask = shl(1, k) - 1;
+  // Shift existing bits left by `k` to append `val` at the LSB, then flush full octets.
+  st = loop {
+    initial .out = out_in;
+    initial .b = bitOr(shl(buf_in, k), bitAnd(val, mask));
+    initial .c = cnt_in + k;
+    while c >= 8;
+    s = c - 8;
+    sh = max(0, s);
+    keep = if sh == 0 { 0 } else { shl(1, sh) - 1 };
+    out' = out.push(bitAnd(shr(b, sh), 255));
+    b' = bitAnd(b, keep);
+    c' = s;
+  };
+  (st.out, st.b, st.c)
+};
+
+/// Writes a 32-bit big-endian unsigned integer `v` as two 16-bit halves to the MSB bit writer.
+local bz_bw_u32_raw(out: [int], buf: int, cnt: int, v: int) -> ([int], int, int) {
+  hi = bz_bw_put_raw(out, buf, cnt, bitAnd(shr(v, 16), 65535), 16);
+  bz_bw_put_raw(hi[0], hi[1], hi[2], bitAnd(v, 65535), 16)
+}
+
+/// Flushes any final partial octet (`cnt > 0`) left-aligned with trailing zero pad bits.
+local bz_bw_flush_raw(out: [int], buf: int, cnt: int) -> [int] = if cnt > 0 {
+  sh = max(0, 8 - cnt);
+  out.push(bitAnd(shl(buf, sh), 255))
+} else { out };
+
+/// Emits the bzip2 16-bit group super-bitmap followed by each non-empty 16-bit byte bitmap.
+local bz_emit_in_use_raw(out: [int], buf: int, cnt: int, used: [int]) -> ([int], int, int) {
+  // Build the 16-bit group presence mask (bit `15 - g` set iff group `g` has any active byte).
+  g16 = loop {
+    initial g = 0;
+    initial .mask = 0;
+    while g < 16;
+    any = loop {
+      initial j = 0;
+      initial .ok = false;
+      while j < 16 && !ok;
+      ok' = (used[g * 16 + j] else #outOfBounds -> 0) != 0;
+      j' = j + 1;
+    }.ok;
+    mask' = if any { bitOr(shl(mask, 1), 1) } else { shl(mask, 1) };
+    g' = g + 1;
+  }.mask;
+  w1 = bz_bw_put_raw(out, buf, cnt, g16, 16);
+  // Emit one 16-bit detail mask for each group marked present in `g16`.
+  loop {
+    initial g = 0;
+    initial .cur = w1;
+    while g < 16;
+    sh = max(0, 15 - g);
+    if bitAnd(shr(g16, sh), 1) != 0 {
+      gm = loop {
+        initial j = 0;
+        initial .m = 0;
+        while j < 16;
+        m' = bitOr(shl(m, 1), used[g * 16 + j] else #outOfBounds -> 0);
+        j' = j + 1;
+      }.m;
+      cur' = bz_bw_put_raw(cur[0], cur[1], cur[2], gm, 16);
+    };
+    g' = g + 1;
+  }.cur
+}
+
+/// Emits two identical delta-coded Kraft-balanced Huffman length tables for `alpha_size` symbols.
+///
+/// The first `short_cnt` symbols receive length `k_bits - 1` and the rest receive length `k_bits`,
+/// yielding a complete prefix tree (`short_cnt * 2^(1-k) + (alpha_size - short_cnt) * 2^(-k) = 1`).
+local bz_emit_huff_tables_raw(bw_in: ([int], int, int), alpha_size: int, k_bits: int, short_cnt: int) -> (
+  [int],
+  int,
+  int,
+) = loop {
+  initial g = 0;
+  initial .cur = bw_in;
+  while g < 2;
+  // Start each table with the 5-bit initial code length for symbol `0`.
+  start_l = if short_cnt > 0 { k_bits - 1 } else { k_bits };
+  c0 = bz_bw_put_raw(cur[0], cur[1], cur[2], start_l, 5);
+  // Delta-code every symbol: `10` (+1), `11` (-1), followed by `0` to commit the length.
+  cur' = loop {
+    initial s = 0;
+    initial .w = c0;
+    initial cl = start_l;
+    while s < alpha_size;
+    target = if s < short_cnt { k_bits - 1 } else { k_bits };
+    w1 = if target > cl { bz_bw_put_raw(w[0], w[1], w[2], 2, 2) } else if target < cl {
+      bz_bw_put_raw(w[0], w[1], w[2], 3, 2)
+    } else { w };
+    w' = bz_bw_put_raw(w1[0], w1[1], w1[2], 0, 1);
+    cl' = target;
+    s' = s + 1;
+  }.w;
+  g' = g + 1;
+}.cur;
+
+/// Emits canonical MSB-first Huffman codewords for every symbol in `syms`.
+///
+/// Symbols `< short_cnt` take `(k_bits - 1)`-bit codeword `s`; remaining symbols take `k_bits`-bit
+/// codeword `short_cnt * 2 + (s - short_cnt)`.
+local bz_emit_huff_syms_raw(bw_in: ([int], int, int), syms: [int], k_bits: int, short_cnt: int) -> (
+  [int],
+  int,
+  int,
+) = loop {
+  initial i = 0;
+  initial .cur = bw_in;
+  while i < syms.len;
+  s = syms[i] else #outOfBounds -> 0;
+  cur' = if s < short_cnt { bz_bw_put_raw(cur[0], cur[1], cur[2], s, k_bits - 1) } else {
+    bz_bw_put_raw(cur[0], cur[1], cur[2], short_cnt * 2 + (s - short_cnt), k_bits)
+  };
+  i' = i + 1;
+}.cur;
+
+/// Encodes one raw payload chunk as a complete bzip2 block and returns `(next_bw, block_crc)`.
+///
+/// Pipeline: MSB CRC-32 -> RLE1 -> cyclic forward BWT -> MTF/RLE2 -> block magic/header ->
+/// 16x16 bitmap -> 2-table selectors -> delta Huffman tables -> canonical Huffman payload.
+local bz_emit_block_raw(bw: ([int], int, int), chunk: [int]) -> (([int], int, int), int) {
+  bcrc = crc32_msb(chunk);
+  rle = bz_rle1_encode(chunk);
+  bwt = bz_bwt_forward(rle);
+  mtf = bz_mtf_rle2(bwt[1]);
+  syms = mtf[1];
+  alpha_size = mtf[2] + 2;
+  // Choose smallest depth `k_bits >= 2` such that `2^k_bits >= alpha_size` for a complete tree.
+  k_bits = loop {
+    initial .k = 2;
+    while shl(1, max(0, k)) < alpha_size;
+    k' = k + 1;
+  }.k;
+  short_cnt = shl(1, max(0, k_bits)) - alpha_size;
+  // One selector covers 50 symbols; all selectors pick table `0` (unary bit `0`).
+  n_sel = (syms.len + 49) div 50;
+  // Emit 48-bit block magic `0x314159265359`, 32-bit CRC-32, `randomized=0`, and 24-bit `orig_ptr`.
+  b0a = bz_bw_put_raw(bw[0], bw[1], bw[2], 3227993, 24);
+  b0 = bz_bw_put_raw(b0a[0], b0a[1], b0a[2], 2511705, 24);
+  b1a = bz_bw_u32_raw(b0[0], b0[1], b0[2], bcrc);
+  b1b = bz_bw_put_raw(b1a[0], b1a[1], b1a[2], 0, 1);
+  b1 = bz_bw_put_raw(b1b[0], b1b[1], b1b[2], bwt[0], 24);
+  // Emit active-byte bitmap, `n_groups = 2`, `n_sel`, and `n_sel` unary `0` selector bits.
+  b2 = bz_emit_in_use_raw(b1[0], b1[1], b1[2], mtf[0]);
+  b3a = bz_bw_put_raw(b2[0], b2[1], b2[2], 2, 3);
+  b3 = bz_bw_put_raw(b3a[0], b3a[1], b3a[2], n_sel, 15);
+  b4 = loop {
+    initial i = 0;
+    initial .cur = b3;
+    while i < n_sel;
+    cur' = bz_bw_put_raw(cur[0], cur[1], cur[2], 0, 1);
+    i' = i + 1;
+  }.cur;
+  // Emit delta-coded Huffman tables followed by the encoded symbol bitstream.
+  b5 = bz_emit_huff_tables_raw(b4, alpha_size, k_bits, short_cnt);
+  b6 = bz_emit_huff_syms_raw(b5, syms, k_bits, short_cnt);
+  (b6, bcrc)
+}
+
+/// Encodes `data` into a canonical `BZh9` stream (512-byte blocks, rolling combined MSB CRC-32).
+bz2_encode_raw(data: [int]) -> [int] {
+  // Prefix the stream with ASCII `BZh9` (`[66, 90, 104, 57]`).
+  bw0 = ([66, 90, 104, 57], 0, 0);
+  st = loop {
+    initial p = 0;
+    initial .cur = bw0;
+    initial .ccrc = 0;
+    while p < data.len;
+    clen = min(data.len - p, 512);
+    res = bz_emit_block_raw(cur, codec_slice_bytes(data, p, clen));
+    // Update rolling combined stream CRC: `rotl32(ccrc, 1) ^ block_crc`.
+    rot = bitOr(bitAnd(shl(ccrc, 1), 4294967295), shr(ccrc, 31));
+    cur' = res[0];
+    ccrc' = bitXor(rot, res[1]);
+    p' = p + clen;
+  };
+  // Append 48-bit EOS magic `0x177245385090` + 32-bit combined CRC and flush final partial byte.
+  e1 = bz_bw_put_raw(st.cur[0], st.cur[1], st.cur[2], 1536581, 24);
+  e2 = bz_bw_put_raw(e1[0], e1[1], e1[2], 3690640, 24);
+  eos = bz_bw_u32_raw(e2[0], e2[1], e2[2], st.ccrc);
+  bz_bw_flush_raw(eos[0], eos[1], eos[2])
+}

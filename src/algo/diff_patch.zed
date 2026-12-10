@@ -1,341 +1,196 @@
 // Alpha-invariant structural graph hashing, sorted semantic snapshot diffing, topological
 // CSR `--impact` cones, and hash-verified atomic multi-hunk patching (`libzed::algo::diff_patch`,
-// `PortCaps = []`). Pure, zero compiler dependencies, strictly iterative.
+// `PortCaps = []`).
+//
+// Pure, zero compiler dependencies, strictly iterative. Heavy merge and BFS reachability
+// loops live in `src.algo.diff_patch.kernels` while this module preserves the full public API.
 
-import src.core.ds.{fill_ints};
-import src.algo.graph.{digraph_from_edges, topo_sort};
-import src.core.hash.{
-    Digest256,
-    blake3_u8,
-    digest_eq,
-    hasher_finalize,
-    hasher_new,
-    hasher_write_int,
-    hasher_write_list_len,
+import src.algo.diff_patch.kernels.{
+  dp_append_range,
+  dp_edges_in_bounds,
+  dp_get,
+  dp_impact_bfs_raw,
+  dp_is_strictly_ascending,
+  dp_merge_snapshots_raw,
 };
 
-local dp_get(xs: [int], idx: int, def: int) -> int =
-    xs[idx] else #outOfBounds -> def;
+import src.algo.graph.{digraph_from_edges, topo_sort};
 
-local dp_set(xs: [int], idx: int, val: int) -> [int] =
-    if idx >= 0 && idx < xs.len {
-        xs.set(idx, val) else #outOfBounds -> []
-    } else {
-        xs
-    };
+import src.core.hash.{
+  Digest256,
+  blake3_u8,
+  digest_eq,
+  hasher_finalize,
+  hasher_new,
+  hasher_write_int,
+  hasher_write_list_len,
+};
 
 // --- 1. Alpha-Invariant Structural Graph Digest (`O(V + E)`) ---
-// Hashes graph opcodes + positional edge topology while erasing binder name IDs.
 
 /// Positional directed graph whose structural digest ignores binder names (`op_tags`, `const_vals`).
 struct AlphaGraph {
-    local _tag: #alphaGraph = #alphaGraph,
-    node_count: int,
-    op_tags: [int],
-    const_vals: [int],
-    edge_src: [int],
-    edge_dst: [int],
+  local _tag: #alphaGraph = #alphaGraph,
+  node_count: int[0..],
+  op_tags: [int],
+  const_vals: [int],
+  edge_src: [int],
+  edge_dst: [int],
 }
 
-/// Hashes opcodes/constants and edge topology into a BLAKE3 `#zir` digest (`#invalidGraph` on bad bounds).
-alpha_graph_hash(g: AlphaGraph) -> Digest256 | #invalidGraph =
-    if g.node_count < 0
-        || g.op_tags.len != g.node_count
-        || g.const_vals.len != g.node_count
-        || g.edge_src.len != g.edge_dst.len
-    {
-        #invalidGraph
-    } else {
-        local edges_ok = loop {
-            initial i = 0;
-            initial ok = true;
-            while i < g.edge_src.len && ok;
-            local s = dp_get(g.edge_src, i, -1);
-            local d = dp_get(g.edge_dst, i, -1);
-            ok' = s >= 0 && s < g.node_count && d >= 0 && d < g.node_count;
-            i' = i + 1;
-        }.ok;
-        if !edges_ok {
-            #invalidGraph
-        } else {
-            local h0 = hasher_write_int(hasher_new(#zir), g.node_count);
-            local h1 = loop {
-                initial i = 0;
-                initial h = hasher_write_list_len(h0, g.node_count);
-                while i < g.node_count;
-                local ha = hasher_write_int(h, dp_get(g.op_tags, i, 0));
-                h' = hasher_write_int(ha, dp_get(g.const_vals, i, 0));
-                i' = i + 1;
-            }.h;
-            local h2 = loop {
-                initial i = 0;
-                initial h = hasher_write_list_len(h1, g.edge_src.len);
-                while i < g.edge_src.len;
-                local ha = hasher_write_int(h, dp_get(g.edge_src, i, 0));
-                h' = hasher_write_int(ha, dp_get(g.edge_dst, i, 0));
-                i' = i + 1;
-            }.h;
-            hasher_finalize(h2)
-        }
-    };
+/// Hashes opcodes, constants, and positional edge topology into a domain-separated BLAKE3 `#zir`
+/// digest; fails closed with `#invalidGraph` on mismatched lengths or out-of-range endpoints.
+alpha_graph_hash(g: AlphaGraph) -> Digest256 | #invalidGraph = if g.op_tags.len != g.node_count
+  || g.const_vals.len != g.node_count
+  || g.edge_src.len != g.edge_dst.len { #invalidGraph } else if !dp_edges_in_bounds(
+  g.node_count,
+  g.edge_src,
+  g.edge_dst,
+) { #invalidGraph } else {
+  // Frame vertex count followed by `(op_tag, const_val)` pairs for every positional node.
+  h0 = hasher_write_int(hasher_new(#zir), g.node_count);
+  h1 = loop {
+    initial i = 0;
+    initial .h = hasher_write_list_len(h0, g.node_count);
+    while i < g.node_count;
+    ha = hasher_write_int(h, dp_get(g.op_tags, i, 0));
+    h' = hasher_write_int(ha, dp_get(g.const_vals, i, 0));
+    i' = i + 1;
+  }.h;
+  // Frame edge count followed by all `(src, dst)` pairs in canonical order.
+  h2 = loop {
+    initial i = 0;
+    initial .h = hasher_write_list_len(h1, g.edge_src.len);
+    while i < g.edge_src.len;
+    ha = hasher_write_int(h, dp_get(g.edge_src, i, 0));
+    h' = hasher_write_int(ha, dp_get(g.edge_dst, i, 0));
+    i' = i + 1;
+  }.h;
+  hasher_finalize(h2)
+};
 
-// Constant-time O(1) zero-allocation digest equality probe (`ExpectZero`).
-diff_digest_eq_o1(a: Digest256, b: Digest256) -> int =
-    if digest_eq(a, b) { 2 } else { 1 };
+/// Constant-time `O(1)` zero-allocation digest equality probe (`2` if equal, `1` otherwise).
+diff_digest_eq_o1(a: Digest256, b: Digest256) -> int = if digest_eq(a, b) { 2 } else { 1 };
 
-// --- 2. Sorted O(N) Semantic Snapshot Diff ---
+// --- 2. Sorted `O(N + M)` Semantic Snapshot Diff ---
 
 /// Summary counts and sorted IDs of added, removed, and modified entries across two snapshots.
 struct SemanticDiff {
-    local _tag: #semanticDiff = #semanticDiff,
-    added: int,
-    removed: int,
-    modified: int,
-    unchanged: int,
-    changed_ids: [int],
+  local _tag: #semanticDiff = #semanticDiff,
+  added: int[0..],
+  removed: int[0..],
+  modified: int[0..],
+  unchanged: int[0..],
+  changed_ids: [int],
 }
 
-local is_strictly_ascending(xs: [int]) -> bool =
-    loop {
-        initial i = 1;
-        initial ok = true;
-        while i < xs.len && ok;
-        ok' = dp_get(xs, i - 1, 0) < dp_get(xs, i, 0);
-        i' = i + 1;
-    }.ok;
-
-/// Two-pointer `O(N + M)` merge over ascending `(id, hash)` snapshots (`#unsortedSnapshot` if unordered).
-semantic_diff_snapshots(
-    old_ids: [int],
-    old_hashes: [int],
-    new_ids: [int],
-    new_hashes: [int],
-) -> SemanticDiff | #unsortedSnapshot =
-    if old_ids.len != old_hashes.len
-        || new_ids.len != new_hashes.len
-        || !is_strictly_ascending(old_ids)
-        || !is_strictly_ascending(new_ids)
-    {
-        #unsortedSnapshot
-    } else {
-        local run = loop {
-            initial i = 0;
-            initial j = 0;
-            initial add = 0;
-            initial rem = 0;
-            initial mod_ = 0;
-            initial unc = 0;
-            initial chg: [int] = [];
-            while i < old_ids.len || j < new_ids.len;
-            if i >= old_ids.len {
-                local nid = dp_get(new_ids, j, 0);
-                i' = i; j' = j + 1;
-                add' = add + 1; rem' = rem; mod_' = mod_; unc' = unc;
-                chg' = chg.push(nid);
-            } else if j >= new_ids.len {
-                local oid = dp_get(old_ids, i, 0);
-                i' = i + 1; j' = j;
-                add' = add; rem' = rem + 1; mod_' = mod_; unc' = unc;
-                chg' = chg.push(oid);
-            } else {
-                local oid = dp_get(old_ids, i, 0);
-                local nid = dp_get(new_ids, j, 0);
-                if oid < nid {
-                    i' = i + 1; j' = j;
-                    add' = add; rem' = rem + 1; mod_' = mod_; unc' = unc;
-                    chg' = chg.push(oid);
-                } else if nid < oid {
-                    i' = i; j' = j + 1;
-                    add' = add + 1; rem' = rem; mod_' = mod_; unc' = unc;
-                    chg' = chg.push(nid);
-                } else {
-                    local same = dp_get(old_hashes, i, 0) == dp_get(new_hashes, j, 0);
-                    i' = i + 1; j' = j + 1;
-                    add' = add; rem' = rem;
-                    mod_' = if same { mod_ } else { mod_ + 1 };
-                    unc' = if same { unc + 1 } else { unc };
-                    chg' = if same { chg } else { chg.push(oid) };
-                }
-            }
-        };
-        SemanticDiff(
-            added: run.add,
-            removed: run.rem,
-            modified: run.mod_,
-            unchanged: run.unc,
-            changed_ids: run.chg,
-        )
-    };
+/// Two-pointer `O(N + M)` merge over strictly ascending `(id, hash)` snapshots.
+///
+/// Fails closed with `#unsortedSnapshot` if either snapshot has mismatched lengths or non-ascending IDs.
+semantic_diff_snapshots(old_ids: [int], old_hashes: [int], new_ids: [int], new_hashes: [int]) -> SemanticDiff
+  | #unsortedSnapshot = if old_ids.len != old_hashes.len
+  || new_ids.len != new_hashes.len
+  || !dp_is_strictly_ascending(old_ids)
+  || !dp_is_strictly_ascending(new_ids) { #unsortedSnapshot } else {
+  res = dp_merge_snapshots_raw(old_ids, old_hashes, new_ids, new_hashes);
+  SemanticDiff(added: res[0], removed: res[1], modified: res[2], unchanged: res[3], changed_ids: res[4])
+};
 
 // --- 3. Topological CSR `--impact` Worklist (`O(V + E)`) ---
 
 /// Topologically ordered downstream dependency cone reachable from a set of changed nodes.
 struct ImpactReport {
-    local _tag: #impactReport = #impactReport,
-    affected_order: [int],
-    affected_count: int,
+  local _tag: #impactReport = #impactReport,
+  affected_order: [int],
+  affected_count: int[0..],
 }
 
-/// Validates DAG acyclicity via `topo_sort` (`#cyclic`) and returns the downstream cone in topological order.
-compute_impact_cone(
-    node_count: int,
-    edge_src: [int],
-    edge_dst: [int],
-    changed_nodes: [int],
-) -> ImpactReport | #invalidGraph | #cyclic =
-    if node_count < 0 || edge_src.len != edge_dst.len {
-        #invalidGraph
-    } else {
-        local edges_ok = loop {
-            initial i = 0;
-            initial ok = true;
-            while i < edge_src.len && ok;
-            local s = dp_get(edge_src, i, -1);
-            local d = dp_get(edge_dst, i, -1);
-            ok' = s >= 0 && s < node_count && d >= 0 && d < node_count;
-            i' = i + 1;
-        }.ok;
-        if !edges_ok {
-            #invalidGraph
-        } else {
-            local g = digraph_from_edges(node_count, edge_src, edge_dst);
-            match topo_sort(g) {
-                #cyclic(_) -> #cyclic,
-                #acyclic(topo) -> {
-                    local seeds = loop {
-                        initial i = 0;
-                        initial vis = fill_ints(node_count, 0);
-                        initial q: [int] = [];
-                        initial ok = true;
-                        while i < changed_nodes.len && ok;
-                        local u = dp_get(changed_nodes, i, -1);
-                        if u < 0 || u >= node_count {
-                            vis' = vis; q' = q; ok' = false; i' = i + 1;
-                        } else if dp_get(vis, u, 0) == 0 {
-                            vis' = dp_set(vis, u, 1); q' = q.push(u); ok' = true; i' = i + 1;
-                        } else {
-                            vis' = vis; q' = q; ok' = true; i' = i + 1;
-                        }
-                    };
-                    if !seeds.ok {
-                        #invalidGraph
-                    } else {
-                        // Iterative BFS forward reachability from `changed_nodes`.
-                        local bfs = loop {
-                            initial head = 0;
-                            initial q = seeds.q;
-                            initial vis = seeds.vis;
-                            while head < q.len;
-                            local u = dp_get(q, head, 0);
-                            local lo = dp_get(g.offsets, u, 0);
-                            local hi = dp_get(g.offsets, u + 1, lo);
-                            local exp = loop {
-                                initial ei = lo;
-                                initial nq = q;
-                                initial nvis = vis;
-                                while ei < hi;
-                                local w = dp_get(g.targets, ei, 0);
-                                local unseen = dp_get(nvis, w, 0) == 0;
-                                nvis' = if unseen { dp_set(nvis, w, 1) } else { nvis };
-                                nq' = if unseen { nq.push(w) } else { nq };
-                                ei' = ei + 1;
-                            };
-                            q' = exp.nq;
-                            vis' = exp.nvis;
-                            head' = head + 1;
-                        };
-                        // Filter `topo` by `bfs.vis` to guarantee deterministic topological impact order.
-                        local ordered = loop {
-                            initial i = 0;
-                            initial out: [int] = [];
-                            while i < topo.len;
-                            local u = dp_get(topo, i, 0);
-                            out' = if dp_get(bfs.vis, u, 0) == 1 { out.push(u) } else { out };
-                            i' = i + 1;
-                        }.out;
-                        ImpactReport(affected_order: ordered, affected_count: ordered.len)
-                    }
-                },
-            }
-        }
-    };
+/// Validates DAG acyclicity via `topo_sort` (`#cyclic`) and returns the downstream dependency
+/// cone in deterministic topological order (`#invalidGraph` on out-of-range edges or seeds).
+compute_impact_cone(node_count: int, edge_src: [int], edge_dst: [int], changed_nodes: [int]) -> ImpactReport
+  | #invalidGraph
+  | #cyclic = if node_count < 0 || edge_src.len != edge_dst.len { #invalidGraph } else if !dp_edges_in_bounds(
+  node_count,
+  edge_src,
+  edge_dst,
+) { #invalidGraph } else {
+  g = digraph_from_edges(node_count, edge_src, edge_dst);
+  match topo_sort(g) {
+    #cyclic(_) -> #cyclic,
+    #acyclic(topo) -> {
+      res = dp_impact_bfs_raw(node_count, g.offsets, g.targets, topo, changed_nodes);
+      if !res[0] { #invalidGraph } else { ImpactReport(affected_order: res[1], affected_count: res[1].len) }
+    },
+  }
+};
 
 // --- 4. Fail-Closed Hash-Verified Atomic Multi-Hunk Patch Apply (`O(|base| + |patch|)`) ---
 
 /// Half-open byte span `[start, end)` to replace with `replacement` bytes.
-struct PatchHunk {
-    local _tag: #patchHunk = #patchHunk,
-    start: int,
-    end: int,
-    replacement: [int],
-}
+struct PatchHunk { local _tag: #patchHunk = #patchHunk, start: int, end: int, replacement: [int] }
 
+/// Computes the BLAKE3-256 content digest of `base_bytes` for atomic patch preimage verification.
 patch_hash_bytes(base_bytes: [int]) -> Digest256 = blake3_u8(base_bytes);
 
-verify_patch_base_hash(base_bytes: [int], expected_hash: Digest256) -> bool =
-    digest_eq(blake3_u8(base_bytes), expected_hash);
+/// Returns `true` iff `base_bytes` matches `expected_hash` exactly.
+verify_patch_base_hash(base_bytes: [int], expected_hash: Digest256) -> bool = digest_eq(
+  blake3_u8(base_bytes),
+  expected_hash,
+);
+
+/// Validates that all hunks lie within `[0..n]` and are sorted non-overlapping.
+///
+/// Returns `0` (valid), `1` (`#outOfBounds`), or `2` (`#overlapConflict`).
+local validate_patch_hunks(hunks: [PatchHunk], n: int[0..]) -> int[0..=2] = min(
+  max(
+    loop {
+      initial i = 0;
+      initial prev_end = 0;
+      initial .err = 0;
+      while i < hunks.len && err == 0;
+      hk = hunks[i] else #outOfBounds -> PatchHunk(start: -1, end: -1, replacement: []);
+      if hk.start < 0 || hk.end < hk.start || hk.end > n {
+        err' = 1;
+        i' = i + 1;
+      } else if i > 0 && hk.start < prev_end {
+        err' = 2;
+        i' = i + 1;
+      } else {
+        prev_end' = hk.end;
+        i' = i + 1;
+      };
+    }.err,
+    0,
+  ),
+  2,
+);
 
 /// Verifies `blake3_u8(base_bytes) == expected_hash` (`#staleHash`) and sorted non-overlapping
 /// `[start, end)` hunks (`#overlapConflict` / `#outOfBounds`), emitting patched bytes atomically.
-apply_patch_atomic(
-    base_bytes: [int],
-    expected_hash: Digest256,
-    hunks: [PatchHunk],
-) -> [int] | #staleHash | #overlapConflict | #outOfBounds =
-    if !verify_patch_base_hash(base_bytes, expected_hash) {
-        #staleHash
-    } else {
-        local n = base_bytes.len;
-        local chk = loop {
-            initial i = 0;
-            initial prev_end = 0;
-            initial err = 0;
-            while i < hunks.len && err == 0;
-            local hk = hunks[i] else #outOfBounds -> PatchHunk(start: -1, end: -1, replacement: []);
-            if hk.start < 0 || hk.end < hk.start || hk.end > n {
-                err' = 1; prev_end' = prev_end; i' = i + 1;
-            } else if i > 0 && hk.start < prev_end {
-                err' = 2; prev_end' = prev_end; i' = i + 1;
-            } else {
-                err' = 0; prev_end' = hk.end; i' = i + 1;
-            }
-        };
-        if chk.err == 1 {
-            #outOfBounds
-        } else if chk.err == 2 {
-            #overlapConflict
-        } else {
-            local applied = loop {
-                initial i = 0;
-                initial cursor = 0;
-                initial out: [int] = [];
-                while i < hunks.len;
-                local hk = hunks[i] else #outOfBounds -> PatchHunk(start: 0, end: 0, replacement: []);
-                local o1 = loop {
-                    initial k = cursor;
-                    initial acc = out;
-                    while k < hk.start;
-                    acc' = acc.push(dp_get(base_bytes, k, 0));
-                    k' = k + 1;
-                }.acc;
-                local o2 = loop {
-                    initial k = 0;
-                    initial acc = o1;
-                    while k < hk.replacement.len;
-                    acc' = acc.push(dp_get(hk.replacement, k, 0));
-                    k' = k + 1;
-                }.acc;
-                out' = o2;
-                cursor' = hk.end;
-                i' = i + 1;
-            };
-            // Append remaining suffix `[cursor..n)`.
-            loop {
-                initial k = applied.cursor;
-                initial acc = applied.out;
-                while k < n;
-                acc' = acc.push(dp_get(base_bytes, k, 0));
-                k' = k + 1;
-            }.acc
-        }
-    };
+apply_patch_atomic(base_bytes: [int], expected_hash: Digest256, hunks: [PatchHunk]) -> [int]
+  | #staleHash
+  | #overlapConflict
+  | #outOfBounds = if !verify_patch_base_hash(base_bytes, expected_hash) { #staleHash } else {
+  n = base_bytes.len;
+  match validate_patch_hunks(hunks, n) {
+    1 -> #outOfBounds,
+    2 -> #overlapConflict,
+    0 -> {
+      // Splice untouched prefix segments and hunk replacements in one linear pass.
+      applied = loop {
+        initial i = 0;
+        initial .cursor = 0;
+        initial .out: [int] = [];
+        while i < hunks.len;
+        hk = hunks[i] else #outOfBounds -> PatchHunk(start: 0, end: 0, replacement: []);
+        o1 = dp_append_range(out, base_bytes, cursor, hk.start);
+        o2 = dp_append_range(o1, hk.replacement, 0, hk.replacement.len);
+        out' = o2;
+        cursor' = hk.end;
+        i' = i + 1;
+      };
+      // Append trailing base suffix `[cursor..n)`.
+      dp_append_range(applied.out, base_bytes, applied.cursor, n)
+    },
+  }
+};

@@ -1,340 +1,335 @@
 // Zero-copy `VfsSlice` `.zip` container parser (ZIP64 + Stored + Deflate) and shared
 // `VfsMount` `O(1)` open-addressed path index (`libzed::vfs::zip_view`, `PortCaps = []`).
-// Pure, zero ambient capabilities; validates both Central Directory and Local File Headers.
+//
+// Exports:
+//   - Canonical container format tags (`VFS_FMT_*`) shared by the format sniffer and views.
+//   - Normalized `VfsEntryRec` and `VfsMount` records shared across ZIP, TAR, and RAR5 mounts.
+//   - `vfs_build_mount` / `vfs_mount_lookup`: power-of-two linear-probing path index rejecting
+//     duplicate normalized paths and supporting strictly `O(1)` zero-allocation lookups.
+//   - `vfs_mount_zip` / `vfs_mount_zip_bytes`: PKZIP/ZIP64 mount delegating wire header checks
+//     to `src.vfs.zip_view.headers` while cross-checking Central Directory vs Local File Headers.
+//
+// Pure, zero ambient capabilities (`PortCaps = []`).
 
 import src.codec.crc.{
-    codec_bytes_eq,
-    codec_empty,
-    codec_get_u8,
-    codec_set_i,
-    codec_slice_bytes,
-    codec_u16_le,
-    codec_u32_le,
-    codec_zeros,
-};
-import src.vfs.slice.{
-    VfsSlice,
-    vfs_normalize_vfs_path,
-    vfs_path_hash,
-    vfs_slice_from_bytes,
+  codec_bytes_eq,
+  codec_empty,
+  codec_get_u8,
+  codec_set_i,
+  codec_slice_bytes,
+  codec_u16_le,
+  codec_u32_le,
+  codec_zeros,
 };
 
+import src.vfs.slice.{VfsSlice, vfs_normalize_vfs_path, vfs_path_hash, vfs_slice_from_bytes};
+
+import src.vfs.zip_view.headers.{vz_find_eocd, vz_resolve_cd, vz_verify_lfh, vz_z64_extra};
+
+/// Unrecognized or non-container byte stream tag.
 VFS_FMT_UNKNOWN() -> int = 0;
+
+/// PKZIP / ZIP64 archive format tag.
 VFS_FMT_ZIP() -> int = 1;
+
+/// POSIX ustar / GNU / PAX TAR archive format tag.
 VFS_FMT_TAR() -> int = 2;
+
+/// RAR5 archive format tag.
 VFS_FMT_RAR5() -> int = 3;
+
+/// GZIP-compressed stream format tag (`.tar.gz`).
 VFS_FMT_GZIP() -> int = 4;
+
+/// BZIP2-compressed stream format tag (`.tar.bz2`).
 VFS_FMT_BZIP2() -> int = 5;
+
+/// XZ-compressed stream format tag (`.tar.xz`).
 VFS_FMT_XZ() -> int = 6;
 
 /// Normalized entry descriptor shared across ZIP, TAR, and RAR5 `VfsMount` tables.
+/// For stored entries (`is_stored == true`), `backing[data_offset .. data_offset + comp_size]`
+/// yields the raw payload slice directly with zero allocation or decompression.
 struct VfsEntryRec {
-    path: [int],
-    path_hash: int,
-    is_dir: bool,
-    is_stored: bool,
-    method: int,
-    flags: int,
-    crc32: int,
-    has_crc: bool,
-    data_offset: int,
-    comp_size: int,
-    uncomp_size: int,
+  path: [int],
+  path_hash: int,
+  is_dir: bool,
+  is_stored: bool,
+  method: int,
+  flags: int,
+  crc32: int,
+  has_crc: bool,
+  data_offset: int,
+  comp_size: int,
+  uncomp_size: int,
 }
 
 /// Mounted container index pairing backing `VfsSlice`, flat entries, and `O(1)` hash buckets.
-struct VfsMount {
-    format: int,
-    backing: VfsSlice,
-    entries: [VfsEntryRec],
-    buckets: [int],
-    mask: int,
-}
+/// Each non-zero bucket stores `entry_index + 1` (`0` marks an empty slot); `mask == buckets.len - 1`.
+struct VfsMount { format: int, backing: VfsSlice, entries: [VfsEntryRec], buckets: [int], mask: int }
 
-vfs_empty_entry_rec() -> VfsEntryRec =
-    VfsEntryRec(
-        path: codec_empty(), path_hash: 0, is_dir: false, is_stored: true,
-        method: 0, flags: 0, crc32: 0, has_crc: false,
-        data_offset: 0, comp_size: 0, uncomp_size: 0,
-    );
+/// Constructs a sentinel empty `VfsEntryRec` used for skipped root-directory placeholders
+/// and unreachable bounds-default arms.
+vfs_empty_entry_rec() -> VfsEntryRec = VfsEntryRec(
+  path: codec_empty(),
+  path_hash: 0,
+  is_dir: false,
+  is_stored: true,
+  method: 0,
+  flags: 0,
+  crc32: 0,
+  has_crc: false,
+  data_offset: 0,
+  comp_size: 0,
+  uncomp_size: 0,
+);
 
+/// Tail-recursive linear-probing lookup over open-addressed `buckets` (`mask == 2^k - 1`).
+/// Returns the zero-based index in `entries` when `path` matches, or `#notFound` on an empty
+/// bucket or full-table wrap.
 local vfs_probe_mount_rec(
-    buckets: [int], mask: int, entries: [VfsEntryRec], slot: int, h: int, path: [int], steps: int,
-) -> int =
-    if steps > mask {
-        -1
-    } else {
-        local b = buckets[slot] else #outOfBounds -> 0;
-        if b == 0 {
-            -1
-        } else {
-            local idx = b - 1;
-            local e = entries[idx] else #outOfBounds -> vfs_empty_entry_rec();
-            if e.path_hash == h && codec_bytes_eq(e.path, path) {
-                idx
-            } else {
-                vfs_probe_mount_rec(buckets, mask, entries, bitAnd(slot + 1, mask), h, path, steps + 1)
-            }
-        }
-    };
+  buckets: [int],
+  mask: int,
+  entries: [VfsEntryRec],
+  slot: int,
+  h: int,
+  path: [int],
+  steps: int[0..],
+) -> int | #notFound = if steps > mask { #notFound } else {
+  b = buckets[slot] else #outOfBounds -> 0;
+  if b == 0 {
+    // Reached an empty probe slot: key cannot exist further along the linear probe chain.
+    #notFound
+  } else {
+    idx = b - 1;
+    e = entries[idx] else #outOfBounds -> vfs_empty_entry_rec();
+    // Compare cached 61-bit hash before byte-for-byte path comparison.
+    if e.path_hash == h && codec_bytes_eq(e.path, path) { idx } else {
+      vfs_probe_mount_rec(buckets, mask, entries, bitAnd(slot + 1, mask), h, path, steps + 1)
+    }
+  }
+};
 
 /// Builds an `O(1)` open-addressed path index over `entries`, rejecting duplicate normalized paths.
-vfs_build_mount(format: int, backing: VfsSlice, entries: [VfsEntryRec]) -> VfsMount | #duplicatePath = {
-    local cap = loop {
-        initial c = 16;
-        while c < entries.len * 2 + 2;
-        c' = c * 2;
-    }.c;
-    local mask = cap - 1;
-    local st = loop {
-        initial i = 0; initial b = codec_zeros(cap); initial dup = false;
-        while i < entries.len && !dup;
-        local e = entries[i] else #outOfBounds -> vfs_empty_entry_rec();
-        local hit = vfs_probe_mount_rec(b, mask, entries, bitAnd(e.path_hash, mask), e.path_hash, e.path, 0);
-        if hit >= 0 {
-            dup' = true; b' = b; i' = i + 1;
-        } else {
-            local slot = loop {
-                initial s = bitAnd(e.path_hash, mask);
-                while (b[s] else #outOfBounds -> 0) != 0;
-                s' = bitAnd(s + 1, mask);
-            }.s;
-            b' = codec_set_i(b, slot, i + 1);
-            dup' = false; i' = i + 1;
-        }
+/// Chooses a power-of-two table size `>= max(16, 2 * entries.len + 2)` to keep load factor `<= 0.5`.
+vfs_build_mount(format: int, backing: VfsSlice, entries: [VfsEntryRec]) -> VfsMount | #duplicatePath {
+  // Round table capacity up to the next power of two so modulo reduces to `bitAnd(..., mask)`.
+  cap = loop {
+    initial .c = 16;
+    while c < entries.len * 2 + 2;
+    c' = c * 2;
+  }.c;
+  mask = cap - 1;
+  // Insert each entry into the bucket array, halting immediately if a duplicate path is seen.
+  st = loop {
+    initial i = 0;
+    initial .b = codec_zeros(cap);
+    initial .dup = false;
+    while i < entries.len && !dup;
+    e = entries[i] else #outOfBounds -> vfs_empty_entry_rec();
+    // Fail closed on duplicate normalized paths (prevents shadowing attacks across entries).
+    match vfs_probe_mount_rec(b, mask, entries, bitAnd(e.path_hash, mask), e.path_hash, e.path, 0) {
+      #notFound -> {
+        // Probe linearly to the first empty bucket (`0`) and store `1`-based index `i + 1`.
+        slot = loop {
+          initial .s = bitAnd(e.path_hash, mask);
+          while (b[s] else #outOfBounds -> 0) != 0;
+          s' = bitAnd(s + 1, mask);
+        }.s;
+        b' = codec_set_i(b, slot, i + 1);
+      },
+      _ -> {
+        dup' = true;
+      },
     };
-    if st.dup { #duplicatePath } else { VfsMount(format: format, backing: backing, entries: entries, buckets: st.b, mask: mask) }
-};
+    i' = i + 1;
+  };
+  if st.dup { #duplicatePath } else { VfsMount(format:, backing:, entries:, buckets: st.b, mask:) }
+}
 
 /// Strictly `O(1)` zero-alloc path lookup on `m`; returns entry index or `-1` if absent.
-vfs_mount_lookup(m: VfsMount, norm_path: [int]) -> int = {
-    local h = vfs_path_hash(norm_path);
-    vfs_probe_mount_rec(m.buckets, m.mask, m.entries, bitAnd(h, m.mask), h, norm_path, 0)
-};
+vfs_mount_lookup(m: VfsMount, norm_path: [int]) -> int {
+  h = vfs_path_hash(norm_path);
+  // Translate internal `#notFound` atom into public `-1` contract sentinel.
+  vfs_probe_mount_rec(m.buckets, m.mask, m.entries, bitAnd(h, m.mask), h, norm_path, 0) else #notFound -> -1
+}
 
-local vz_u64_checked(data: [int], pos: int) -> int | #badZip =
-    if pos < 0 || pos + 8 > data.len {
-        #badZip
+/// Completes path normalization and Local File Header verification for a parsed CD entry,
+/// producing `(VfsEntryRec, next_cd_offset, skip_root_dir)`.
+local vz_finish_entry(
+  s: VfsSlice,
+  abs: int,
+  nlen: int,
+  next_p: int,
+  flags: int,
+  method: int,
+  crc: int,
+  z64: (int, int, int),
+) -> (VfsEntryRec, int, bool) | #badZip | #encryptedArchive | #unsafeArchivePath | #corruptChecksum {
+  raw_p = codec_slice_bytes(s.data, abs + 46, nlen);
+  // Trailing `/` (ASCII 47) marks a directory entry in PKZIP archives.
+  is_dir = raw_p.len > 0 && codec_get_u8(raw_p, raw_p.len - 1) == 47;
+  trim_p = if is_dir && raw_p.len > 1 { raw_p.slice(0, raw_p.len - 1) } else { raw_p };
+  match vfs_normalize_vfs_path(trim_p) {
+    #unsafeArchivePath -> #unsafeArchivePath,
+    norm -> if norm.len == 0 {
+      // Skip explicit `./` root directory entries; reject empty file names.
+      if is_dir { (vfs_empty_entry_rec(), next_p, true) } else { #unsafeArchivePath }
+    } else if is_dir {
+      // Directory entries carry zero payload bytes and never invoke LFH cross-verification.
+      (
+        VfsEntryRec(
+          path: norm,
+          path_hash: vfs_path_hash(norm),
+          is_dir: true,
+          is_stored: true,
+          method:,
+          flags:,
+          crc32: crc,
+          has_crc: false,
+          data_offset: 0,
+          comp_size: 0,
+          uncomp_size: 0,
+        ),
+        next_p,
+        false,
+      )
     } else {
-        local lo = codec_u32_le(data, pos);
-        local hi = codec_u32_le(data, pos + 4);
-        if hi >= 2147483648 { #badZip } else { hi * 4294967296 + lo }
-    };
-
-local vz_find_eocd(s: VfsSlice) -> int =
-    if s.len < 22 {
-        -1
-    } else {
-        local min_p = if s.len > 65557 { s.len - 65557 } else { 0 };
-        loop {
-            initial p = s.len - 22; initial found = -1;
-            while p >= min_p && found < 0;
-            local sig = codec_u32_le(s.data, s.offset + p);
-            local cmt = codec_u16_le(s.data, s.offset + p + 20);
-            found' = if sig == 101010256 && p + 22 + cmt == s.len { p } else { -1 };
-            p' = p - 1;
-        }.found
-    };
-
-local vz_resolve_cd(s: VfsSlice, eocd: int) -> (int, int, int) | #badZip = {
-    local base = s.offset + eocd;
-    local cnt32 = codec_u16_le(s.data, base + 10);
-    local sz32 = codec_u32_le(s.data, base + 12);
-    local off32 = codec_u32_le(s.data, base + 16);
-    if cnt32 != 65535 && sz32 != 4294967295 && off32 != 4294967295 {
-        if off32 < 0 || sz32 < 0 || off32 + sz32 > eocd { #badZip } else { (off32, sz32, cnt32) }
-    } else if eocd < 20 || codec_u32_le(s.data, base - 20) != 117853008 {
-        #badZip
-    } else {
-        match vz_u64_checked(s.data, base - 12) {
-            #badZip -> #badZip,
-            z64 -> if z64 < 0 || z64 + 56 > eocd || codec_u32_le(s.data, s.offset + z64) != 101075792 {
-                #badZip
-            } else {
-                match vz_u64_checked(s.data, s.offset + z64 + 32) {
-                    #badZip -> #badZip,
-                    zc -> match vz_u64_checked(s.data, s.offset + z64 + 40) {
-                        #badZip -> #badZip,
-                        zs -> match vz_u64_checked(s.data, s.offset + z64 + 48) {
-                            #badZip -> #badZip,
-                            zo -> {
-                                local cnt = if cnt32 == 65535 { zc } else { cnt32 };
-                                local sz = if sz32 == 4294967295 { zs } else { sz32 };
-                                local off = if off32 == 4294967295 { zo } else { off32 };
-                                if off < 0 || sz < 0 || cnt < 0 || off + sz > eocd { #badZip } else { (off, sz, cnt) }
-                            },
-                        },
-                    },
-                }
-            },
-        }
-    }
-};
-
-local vz_z64_record(data: [int], body: int, end: int, u: int, c: int, o: int) -> (int, int, int) | #badZip = {
-    local ru = if u == 4294967295 {
-        if body + 8 > end { #badZip } else { vz_u64_checked(data, body) }
-    } else { u };
-    match ru {
+      // Regular files must pass LFH cross-check before recording their zero-copy offset.
+      match vz_verify_lfh(s, z64[2], method, flags, crc, z64[1], z64[0]) {
         #badZip -> #badZip,
-        nu -> {
-            local q1 = if u == 4294967295 { body + 8 } else { body };
-            local rc = if c == 4294967295 {
-                if q1 + 8 > end { #badZip } else { vz_u64_checked(data, q1) }
-            } else { c };
-            match rc {
-                #badZip -> #badZip,
-                nc -> {
-                    local q2 = if c == 4294967295 { q1 + 8 } else { q1 };
-                    local ro = if o == 4294967295 {
-                        if q2 + 8 > end { #badZip } else { vz_u64_checked(data, q2) }
-                    } else { o };
-                    match ro { #badZip -> #badZip, no -> (nu, nc, no) }
-                },
-            }
-        },
+        #encryptedArchive -> #encryptedArchive,
+        #corruptChecksum -> #corruptChecksum,
+        doff -> (
+          VfsEntryRec(
+            path: norm,
+            path_hash: vfs_path_hash(norm),
+            is_dir: false,
+            is_stored: method == 0,
+            method:,
+            flags:,
+            crc32: crc,
+            has_crc: true,
+            data_offset: doff,
+            comp_size: z64[1],
+            uncomp_size: z64[0],
+          ),
+          next_p,
+          false,
+        ),
+      }
+    },
+  }
+}
+
+/// Parses a single PKZIP Central Directory entry at relative offset `p` inside `s`, validating
+/// encryption flags, compression method (`0 = Stored`, `8 = DEFLATE`), ZIP64 sizes/offsets,
+/// fail-closed path normalization, and Local File Header parity for regular files.
+/// Returns `(record, next_cd_offset, skip_root_dir)` or a typed archive error atom.
+local vz_parse_entry(s: VfsSlice, p: int, cd_end: int) -> (VfsEntryRec, int, bool)
+  | #badZip
+  | #encryptedArchive
+  | #unsupportedMethod
+  | #unsafeArchivePath
+  | #corruptChecksum {
+  // Each Central Directory header is at least 46 bytes starting with signature `0x0201_4b50`.
+  if p + 46 > cd_end || codec_u32_le(s.data, s.offset + p) != 33639248 { #badZip } else {
+    abs = s.offset + p;
+    // Decode fixed-offset Central Directory fields (flags, method, CRC, 32-bit sizes, lengths).
+    flags = codec_u16_le(s.data, abs + 8);
+    method = codec_u16_le(s.data, abs + 10);
+    crc = codec_u32_le(s.data, abs + 16);
+    c0 = codec_u32_le(s.data, abs + 20);
+    u0 = codec_u32_le(s.data, abs + 24);
+    nlen = codec_u16_le(s.data, abs + 28);
+    elen = codec_u16_le(s.data, abs + 30);
+    clen = codec_u16_le(s.data, abs + 32);
+    o0 = codec_u32_le(s.data, abs + 42);
+    next_p = p + 46 + nlen + elen + clen;
+    if next_p > cd_end { #badZip } else if bitAnd(flags, 65) != 0 {
+      // Reject classic PKZIP encryption (bit 0) and strong encryption (bit 6).
+      #encryptedArchive
+    } else if !(method is int[0, 8]) {
+      // Only Stored (`0`) and raw DEFLATE (`8`) compression methods are supported.
+      #unsupportedMethod
+    } else {
+      // Resolve ZIP64 extra fields whenever any 32-bit size or offset holds `0xFFFF_FFFF`.
+      match vz_z64_extra(s.data, abs + 46 + nlen, elen, u0, c0, o0) {
+        #badZip -> #badZip,
+        z64 -> vz_finish_entry(s, abs, nlen, next_p, flags, method, crc, z64),
+      }
     }
-};
-
-local vz_z64_extra(data: [int], start: int, elen: int, u0: int, c0: int, o0: int) -> (int, int, int) | #badZip =
-    if u0 != 4294967295 && c0 != 4294967295 && o0 != 4294967295 {
-        (u0, c0, o0)
-    } else {
-        local end = start + elen;
-        local st = loop {
-            initial p = start; initial u = u0; initial c = c0; initial o = o0;
-            initial resolved = false; initial bad = false;
-            while p + 4 <= end && !resolved && !bad;
-            local hid = codec_u16_le(data, p);
-            local hsz = codec_u16_le(data, p + 2);
-            local body = p + 4;
-            if body + hsz > end {
-                bad' = true; resolved' = false; u' = u; c' = c; o' = o; p' = end;
-            } else if hid == 1 {
-                match vz_z64_record(data, body, body + hsz, u, c, o) {
-                    #badZip -> { bad' = true; resolved' = false; u' = u; c' = c; o' = o; p' = end; },
-                    r -> { bad' = false; resolved' = true; u' = r[0]; c' = r[1]; o' = r[2]; p' = body + hsz; },
-                }
-            } else {
-                bad' = false; resolved' = false; u' = u; c' = c; o' = o; p' = body + hsz;
-            }
-        };
-        if st.bad || !st.resolved || st.u < 0 || st.c < 0 || st.o < 0 { #badZip } else { (st.u, st.c, st.o) }
-    };
-
-local vz_parse_entry(
-    s: VfsSlice, p: int, cd_end: int,
-) -> (VfsEntryRec, int, bool) | #badZip | #encryptedArchive | #unsupportedMethod | #unsafeArchivePath | #corruptChecksum =
-    if p + 46 > cd_end || codec_u32_le(s.data, s.offset + p) != 33639248 {
-        #badZip
-    } else {
-        local abs = s.offset + p;
-        local flags = codec_u16_le(s.data, abs + 8);
-        local method = codec_u16_le(s.data, abs + 10);
-        local crc = codec_u32_le(s.data, abs + 16);
-        local c0 = codec_u32_le(s.data, abs + 20);
-        local u0 = codec_u32_le(s.data, abs + 24);
-        local nlen = codec_u16_le(s.data, abs + 28);
-        local elen = codec_u16_le(s.data, abs + 30);
-        local clen = codec_u16_le(s.data, abs + 32);
-        local o0 = codec_u32_le(s.data, abs + 42);
-        local next_p = p + 46 + nlen + elen + clen;
-        if next_p > cd_end { #badZip }
-        else if bitAnd(flags, 65) != 0 { #encryptedArchive }
-        else if method != 0 && method != 8 { #unsupportedMethod }
-        else {
-            match vz_z64_extra(s.data, abs + 46 + nlen, elen, u0, c0, o0) {
-                #badZip -> #badZip,
-                z64 -> {
-                    local raw_p = codec_slice_bytes(s.data, abs + 46, nlen);
-                    local is_dir = raw_p.len > 0 && codec_get_u8(raw_p, raw_p.len - 1) == 47;
-                    local trim_p = if is_dir && raw_p.len > 1 { raw_p.slice(0, raw_p.len - 1) } else { raw_p };
-                    match vfs_normalize_vfs_path(trim_p) {
-                        #unsafeArchivePath -> #unsafeArchivePath,
-                        norm -> if norm.len == 0 {
-                            if is_dir { (vfs_empty_entry_rec(), next_p, true) } else { #unsafeArchivePath }
-                        } else if is_dir {
-                            (VfsEntryRec(
-                                path: norm, path_hash: vfs_path_hash(norm), is_dir: true, is_stored: true,
-                                method: method, flags: flags, crc32: crc, has_crc: false,
-                                data_offset: 0, comp_size: 0, uncomp_size: 0,
-                            ), next_p, false)
-                        } else if method == 0 && z64[1] != z64[0] {
-                            #badZip
-                        } else if z64[2] + 30 > s.len || codec_u32_le(s.data, s.offset + z64[2]) != 67324752 {
-                            #badZip
-                        } else {
-                            local la = s.offset + z64[2];
-                            local lflags = codec_u16_le(s.data, la + 6);
-                            local lmethod = codec_u16_le(s.data, la + 8);
-                            local lc = codec_u32_le(s.data, la + 18);
-                            local lu = codec_u32_le(s.data, la + 22);
-                            local ln = codec_u16_le(s.data, la + 26);
-                            local le = codec_u16_le(s.data, la + 28);
-                            local doff = z64[2] + 30 + ln + le;
-                            local has_dd = bitAnd(flags, 8) != 0;
-                            local lfh_sz_bad = !has_dd
-                                && ((lc != 4294967295 && lc != z64[1]) || (lu != 4294967295 && lu != z64[0]));
-                            if bitAnd(lflags, 65) != 0 { #encryptedArchive }
-                            else if lmethod != method || lfh_sz_bad { #badZip }
-                            else if !has_dd && codec_u32_le(s.data, la + 14) != crc { #corruptChecksum }
-                            else if doff + z64[1] > s.len { #badZip }
-                            else {
-                                (VfsEntryRec(
-                                    path: norm, path_hash: vfs_path_hash(norm), is_dir: false,
-                                    is_stored: method == 0, method: method, flags: flags,
-                                    crc32: crc, has_crc: true, data_offset: doff,
-                                    comp_size: z64[1], uncomp_size: z64[0],
-                                ), next_p, false)
-                            }
-                        },
-                    }
-                },
-            }
-        }
-    };
+  }
+}
 
 /// Mounts a PKZIP `VfsSlice` (ZIP64, Stored 0, DEFLATE 8), cross-checking LFH vs CD headers.
-vfs_mount_zip(
-    s: VfsSlice, max_entries: int,
-) -> VfsMount | #badZip | #encryptedArchive | #unsupportedMethod | #unsafeArchivePath | #corruptChecksum | #limitExceeded = {
-    local eocd = vz_find_eocd(s);
-    if eocd < 0 { #badZip } else {
-        match vz_resolve_cd(s, eocd) {
-            #badZip -> #badZip,
-            cd -> if cd[2] > max_entries { #limitExceeded } else {
-                local cd_end = cd[0] + cd[1];
-                local empty_r: [VfsEntryRec] = [];
-                local st = loop {
-                    initial i = 0; initial p = cd[0]; initial recs = empty_r; initial err = 0;
-                    while i < cd[2] && err == 0;
-                    match vz_parse_entry(s, p, cd_end) {
-                        #badZip -> { err' = 1; p' = p; recs' = recs; i' = i + 1; },
-                        #encryptedArchive -> { err' = 2; p' = p; recs' = recs; i' = i + 1; },
-                        #unsupportedMethod -> { err' = 3; p' = p; recs' = recs; i' = i + 1; },
-                        #unsafeArchivePath -> { err' = 4; p' = p; recs' = recs; i' = i + 1; },
-                        #corruptChecksum -> { err' = 5; p' = p; recs' = recs; i' = i + 1; },
-                        res -> {
-                            err' = 0; p' = res[1];
-                            recs' = if res[2] { recs } else { recs.push(res[0]) };
-                            i' = i + 1;
-                        },
-                    }
-                };
-                if st.err == 1 || (st.err == 0 && st.p != cd_end) { #badZip }
-                else if st.err == 2 { #encryptedArchive }
-                else if st.err == 3 { #unsupportedMethod }
-                else if st.err == 4 { #unsafeArchivePath }
-                else if st.err == 5 { #corruptChecksum }
-                else {
-                    match vfs_build_mount(VFS_FMT_ZIP(), s, st.recs) { #duplicatePath -> #badZip, m -> m }
-                }
-            },
-        }
-    }
+/// Enforces `max_entries`, rejects trailing/unparsed Central Directory bytes, and rejects
+/// duplicate normalized paths (`#duplicatePath` surfaces as `#badZip`).
+vfs_mount_zip(s: VfsSlice, max_entries: int) -> VfsMount
+  | #badZip
+  | #encryptedArchive
+  | #unsupportedMethod
+  | #unsafeArchivePath
+  | #corruptChecksum
+  | #limitExceeded = match vz_find_eocd(s) {
+  #badZip -> #badZip,
+  eocd -> match vz_resolve_cd(s, eocd) {
+    #badZip -> #badZip,
+    cd -> if cd[2] > max_entries { #limitExceeded } else {
+      cd_end = cd[0] + cd[1];
+      empty_r: [VfsEntryRec] = [];
+      // Walk every Central Directory record sequentially, halting on the first error code.
+      st = loop {
+        initial i = 0;
+        initial .p = cd[0];
+        initial .recs = empty_r;
+        initial .err: int[0..=5] = 0;
+        while i < cd[2] && err == 0;
+        match vz_parse_entry(s, p, cd_end) {
+          #badZip -> {
+            err' = 1;
+          },
+          #encryptedArchive -> {
+            err' = 2;
+          },
+          #unsupportedMethod -> {
+            err' = 3;
+          },
+          #unsafeArchivePath -> {
+            err' = 4;
+          },
+          #corruptChecksum -> {
+            err' = 5;
+          },
+          res -> {
+            p' = res[1];
+            if !res[2] {
+              recs' = recs.push(res[0]);
+            };
+          },
+        };
+        i' = i + 1;
+      };
+      // Dispatch bounded status code exhaustively and verify exact CD consumption (`st.p == cd_end`).
+      match st.err {
+        1 -> #badZip,
+        2 -> #encryptedArchive,
+        3 -> #unsupportedMethod,
+        4 -> #unsafeArchivePath,
+        5 -> #corruptChecksum,
+        0 -> if st.p != cd_end { #badZip } else {
+          match vfs_build_mount(VFS_FMT_ZIP(), s, st.recs) { #duplicatePath -> #badZip, m -> m }
+        },
+      }
+    },
+  },
 };
 
-vfs_mount_zip_bytes(
-    data: [int], max_entries: int,
-) -> VfsMount | #badZip | #encryptedArchive | #unsupportedMethod | #unsafeArchivePath | #corruptChecksum | #limitExceeded =
-    vfs_mount_zip(vfs_slice_from_bytes(data), max_entries);
+/// Convenience wrapper mounting a raw PKZIP byte buffer as a zero-copy `VfsMount`.
+vfs_mount_zip_bytes(data: [int], max_entries: int) -> VfsMount
+  | #badZip
+  | #encryptedArchive
+  | #unsupportedMethod
+  | #unsafeArchivePath
+  | #corruptChecksum
+  | #limitExceeded = vfs_mount_zip(vfs_slice_from_bytes(data), max_entries);

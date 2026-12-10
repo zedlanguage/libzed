@@ -1,0 +1,173 @@
+// Low-level container format sniffing, entry decompression, zero-copy stored slice
+// extraction, and memory-vs-spill materialization (`libzed::vfs::container::materialize`,
+// `PortCaps = []`).
+//
+// Isolates pure slice-level mechanics from `VfsState` orchestration in `src.vfs.container`:
+//   - `vfs_sniff_format_id`: strictly `O(1)` zero-allocation container magic detector
+//     returning the bounded tag `int[0..=6]` so callers dispatch exhaustively without wildcards.
+//   - `vfs_open_stored_entry`: strictly `O(1)` zero-copy child `VfsSlice` extraction with
+//     optional CRC-32 verification for stored ZIP, TAR, and RAR5 entries.
+//   - `vfs_decompress_entry_raw`: bounded DEFLATE (`zip`) and Huffman+LZSS (`rar5`) entry
+//     decompression with exact length, CRC-32, and shared `VfsAllowance` reservation checks.
+//   - `vfs_materialize_bytes`: shared MemoryCache vs TempFileSpill materialization accounting
+//     used by both compressed `.tar.{gz,bz2,xz}` mounts and compressed archive entries.
+//
+// Pure, zero ambient capabilities (`PortCaps = []`).
+
+import src.codec.crc.{codec_get_u8, codec_slice_bytes, codec_u32_le, crc32_ieee, crc32_ieee_slice};
+
+import src.codec.deflate.{def_inflate};
+
+import src.codec.rar_lzss.{rar5_unpack_huff_lzss};
+
+import src.vfs.cache.{VfsSliceCache, vfs_cache_evict_spill_for};
+
+import src.vfs.policy.{
+  VFS_PLAN_TEMP_SPILL,
+  VfsAllowance,
+  VfsTracker,
+  vfs_allowance_reserve,
+  vfs_tracker_open_spill,
+};
+
+import src.vfs.rar_view.{vfs_rar5_has_magic};
+
+import src.vfs.slice.{
+  SLICE_BACKING_SPILL,
+  VfsSlice,
+  vfs_slice_from_backing,
+  vfs_slice_from_bytes,
+  vfs_slice_subslice,
+};
+
+import src.vfs.tar_view.{vfs_tar_header_valid};
+
+import src.vfs.zip_view.{VFS_FMT_ZIP, VfsEntryRec};
+
+/// Strictly `O(1)`, zero-alloc magic sniffer returning a bounded container format tag:
+/// `0 = UNKNOWN`, `1 = ZIP`, `2 = TAR`, `3 = RAR5`, `4 = GZIP`, `5 = BZIP2`, `6 = XZ`.
+/// Uncompressed TAR requires `len >= 512`, a non-zero first block, and a valid checksum.
+vfs_sniff_format_id(s: VfsSlice) -> int[0..=6] {
+  // PKZIP local file header (`0x0403_4b50`) or empty-archive EOCD (`0x0605_4b50`).
+  if s.len >= 4 && codec_u32_le(s.data, s.offset) is int[67324752, 101010256] {
+    1
+  } else if vfs_rar5_has_magic(s) {
+    // 8-byte RAR5 signature `Rar!\x1a\x07\x01\x00`.
+    3
+  } else if s.len >= 2 && codec_get_u8(s.data, s.offset) == 31 && codec_get_u8(s.data, s.offset + 1) == 139 {
+    // RFC 1952 GZIP magic `0x1F 0x8B`.
+    4
+  } else if s.len >= 3
+    && codec_get_u8(s.data, s.offset) == 66
+    && codec_get_u8(s.data, s.offset + 1) == 90
+    && codec_get_u8(s.data, s.offset + 2) == 104 {
+    // BZIP2 magic `"BZh"` (`0x42 0x5A 0x68`).
+    5
+  } else if s.len >= 6
+    && codec_u32_le(s.data, s.offset) == 1484404733
+    && codec_get_u8(s.data, s.offset + 4) == 90
+    && codec_get_u8(s.data, s.offset + 5) == 0 {
+    // XZ magic `\xFD7zXZ\x00`.
+    6
+  } else if vfs_tar_header_valid(s) {
+    // POSIX/GNU/PAX TAR verified via 512-byte header checksum.
+    2
+  } else { 0 }
+}
+
+/// Extracts a strictly `O(1)` zero-copy child `VfsSlice` for a stored entry `rec` inside
+/// `backing`, verifying its IEEE CRC-32 when `rec.has_crc` is set and bumping
+/// `tracker.zero_copy_slices_created`.
+vfs_open_stored_entry(backing: VfsSlice, rec: VfsEntryRec, tracker: VfsTracker) -> (VfsSlice, VfsTracker)
+  | #outOfBounds
+  | #corruptChecksum = match vfs_slice_subslice(backing, rec.data_offset, rec.comp_size) {
+  #outOfBounds -> #outOfBounds,
+  sub -> {
+    // Stored ZIP/RAR5 entries verify integrity directly over the zero-copy byte window.
+    bad_c = rec.has_crc && crc32_ieee_slice(sub.data, sub.offset, sub.len) != rec.crc32;
+    if bad_c { #corruptChecksum } else {
+      nt = tracker with { zero_copy_slices_created = tracker.zero_copy_slices_created + 1 };
+      (sub, nt)
+    }
+  },
+};
+
+/// Decompresses a non-stored ZIP (raw DEFLATE) or RAR5 (Huffman+LZSS) archive entry while
+/// enforcing remaining inflation budget (`min(rec.uncomp_size, remaining)`), exact output
+/// byte count, IEEE CRC-32 checksum, and cumulative `VfsAllowance` reservation.
+vfs_decompress_entry_raw(format: int, backing: VfsSlice, rec: VfsEntryRec, allowance: VfsAllowance) -> (
+  [int],
+  VfsAllowance,
+)
+  | #badZip
+  | #badRar
+  | #unsupportedRarMethod
+  | #corruptChecksum
+  | #limitExceeded {
+  // Bound single-entry decompression by both declared uncompressed size and remaining budget.
+  rem = allowance.cfg.max_total_inflated_bytes - allowance.total_inflated_bytes;
+  cap = min(rec.uncomp_size, rem);
+  comp = codec_slice_bytes(backing.data, backing.offset + rec.data_offset, rec.comp_size);
+  if format == VFS_FMT_ZIP() {
+    match def_inflate(comp, 0, cap) {
+      #badDeflate -> #badZip,
+      // Distinguish corrupt oversized stream (`uncomp_size < rem`) from budget exhaustion.
+      #limitExceeded -> if rec.uncomp_size < rem { #badZip } else { #limitExceeded },
+      inf -> if inf.next_pos != rec.comp_size { #badZip } else if inf.bytes.len != rec.uncomp_size
+        || rec.has_crc && crc32_ieee(inf.bytes) != rec.crc32 { #corruptChecksum } else {
+        match vfs_allowance_reserve(allowance, inf.bytes.len, 0, rec.comp_size) {
+          #limitExceeded -> #limitExceeded,
+          na -> (inf.bytes, na),
+        }
+      },
+    }
+  } else {
+    // RAR5 compressed file payload unpacked via bounded Huffman + LZSS decoder.
+    match rar5_unpack_huff_lzss(comp, rec.uncomp_size, cap) {
+      #badRar -> #badRar,
+      #unsupportedRarMethod -> #unsupportedRarMethod,
+      #limitExceeded -> #limitExceeded,
+      raw -> if raw.len != rec.uncomp_size { #badRar } else if rec.has_crc && crc32_ieee(raw) != rec.crc32 {
+        #corruptChecksum
+      } else {
+        match vfs_allowance_reserve(allowance, raw.len, 0, rec.comp_size) {
+          #limitExceeded -> #limitExceeded,
+          na -> (raw, na),
+        }
+      },
+    }
+  }
+}
+
+/// Materializes freshly decompressed bytes `raw` according to cost-driven `plan`:
+///   - `VFS_PLAN_TEMP_SPILL`: evicts oldest spill entries to stay within `eff_max_spill` and
+///     `max_open_fds`, registers a tracked spill handle, and wraps `raw` with `SLICE_BACKING_SPILL`.
+///   - Memory/Stream plans: wraps `raw` with `SLICE_BACKING_BYTES` and charges `bytes_copied_to_mem`.
+/// Always bumps `tracker.decompression_count` and returns `(slice, cache, tracker, next_spill_id)`.
+vfs_materialize_bytes(
+  raw: [int],
+  plan: int,
+  cache: VfsSliceCache,
+  tracker: VfsTracker,
+  next_spill_id: int,
+  eff_max_spill: int,
+  max_open_fds: int,
+) -> (VfsSlice, VfsSliceCache, VfsTracker, int) | #limitExceeded {
+  t1 = tracker with { decompression_count = tracker.decompression_count + 1 };
+  if plan == VFS_PLAN_TEMP_SPILL() {
+    // Evict LRU spill entries first so incoming bytes and FD slot fit under effective caps.
+    ev = vfs_cache_evict_spill_for(cache, t1, raw.len, eff_max_spill, max_open_fds);
+    match vfs_tracker_open_spill(ev[1], raw.len, max_open_fds, eff_max_spill) {
+      #limitExceeded -> #limitExceeded,
+      ts -> (vfs_slice_from_backing(raw, SLICE_BACKING_SPILL(), next_spill_id), ev[0], ts, next_spill_id + 1),
+    }
+  } else {
+    // In-memory materialization: no spill FD opened, record memory copy bytes in telemetry.
+    (
+      vfs_slice_from_bytes(raw),
+      cache,
+      t1 with { bytes_copied_to_mem = t1.bytes_copied_to_mem + raw.len },
+      next_spill_id,
+    )
+  }
+}

@@ -1,0 +1,66 @@
+// Canonical PKZIP archive builder supporting Stored (method 0) and raw DEFLATE
+// (method 8) entries with UTF-8 flag bit 11 (`libzed::codec::zip::pack`, `PortCaps = []`).
+//
+// Zero-cycle submodule backing `src.codec.zip::zip_pack`:
+// - Validates every entry path with `archive_validate_path` (`#unsafeArchivePath`).
+// - Enforces non-ZIP64 16-bit entry-count / filename-length and 32-bit size / offset
+//   ceilings cleanly (`#limitExceeded`), refusing silent truncation or wrap-around.
+// - Delegates 30-byte LFH, 46-byte CDH, and 22-byte EOCD framing to `src.codec.zip.headers`.
+
+import src.codec.archive_base.{ArchiveEntry, archive_validate_path};
+
+import src.codec.crc.{codec_append, codec_empty, crc32_ieee};
+
+import src.codec.deflate.{def_compress};
+
+import src.codec.zip.headers.{zip_build_eocd, zip_push_cdh, zip_push_lfh};
+
+/// Serializes `entries` into a canonical single-disk PKZIP archive using Stored (`0`)
+/// or DEFLATE (`8`, when `use_deflate` is `true` for non-directory entries).
+/// Fails closed with `#unsafeArchivePath` on invalid paths or `#limitExceeded` on
+/// 16-bit/32-bit header overflow.
+zip_pack_entries(entries: [ArchiveEntry], use_deflate: bool) -> [int]
+  | #unsafeArchivePath
+  | #limitExceeded = if entries.len > 65535 {
+  // Standard 32-bit EOCD stores entry count in a `u16`; reject `> 65535` entries.
+  #limitExceeded
+} else {
+  // Accumulate Local File Headers + payloads (`local_buf`) alongside Central Directory (`cd_buf`).
+  st = loop {
+    initial i = 0;
+    initial .local_buf = codec_empty();
+    initial .cd_buf = codec_empty();
+    initial .err = 0;
+    while i < entries.len && err == 0;
+    e = entries[i] else #outOfBounds -> ArchiveEntry(path: codec_empty(), data: codec_empty(), is_dir: false);
+    if !archive_validate_path(e.path) {
+      err' = 1;
+    } else {
+      // Directories carry a trailing `'/'` (47) on wire and always use Stored (0) with empty body.
+      name = if e.is_dir { e.path.push(47) } else { e.path };
+      raw = if e.is_dir { codec_empty() } else { e.data };
+      method = if !e.is_dir && use_deflate { 8 } else { 0 };
+      comp = if method == 8 { def_compress(raw) } else { raw };
+      loff = local_buf.len;
+      // Guard every non-ZIP64 16-bit filename length and 32-bit size/offset field.
+      if name.len > 65535 || raw.len > 4294967295 || comp.len > 4294967295 || loff > 4294967295 {
+        err' = 2;
+      } else {
+        crc = crc32_ieee(raw);
+        // Emit Local File Header + compressed payload, then matching Central Directory entry.
+        local_buf' = codec_append(zip_push_lfh(local_buf, method, crc, comp.len, raw.len, name), comp);
+        cd_buf' = zip_push_cdh(cd_buf, method, crc, comp.len, raw.len, loff, name);
+      }
+    };
+    i' = i + 1;
+  };
+  // Check final buffer sizes against 32-bit EOCD `cd_size` and `cd_offset` limits.
+  match st.err {
+    1 -> #unsafeArchivePath,
+    2 -> #limitExceeded,
+    _ -> if st.local_buf.len > 4294967295 || st.cd_buf.len > 4294967295 { #limitExceeded } else {
+      eocd = zip_build_eocd(entries.len, st.cd_buf.len, st.local_buf.len);
+      codec_append(codec_append(st.local_buf, st.cd_buf), eocd)
+    },
+  }
+};

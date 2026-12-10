@@ -1,537 +1,362 @@
 // Exact unbounded number theory, canonical rationals, interval & congruence domains,
 // IEEE 754 `totalOrder`, tensor shape/stride/broadcasting, and quantization/Revolve helpers
-// (`libzed::math::num`, `PortCaps = []`). Extends prelude `math.zed`/`algebras.zed` without overlap.
+// (`libzed::math::num`, `PortCaps = []`).
+//
+// Extends prelude `math.zed` / `algebras.zed` without overlap. Heavy number-theory and tensor
+// shape kernels live in `src.math.num.{number_theory,tensor_ops}` while this module preserves
+// all public structs, type aliases, and function entrypoints.
 
-// --- Exact Integer Division & Number Theory ---
-
-// Exact mathematical floor division `floor(a / b)` (invariant to `div` rounding convention).
-floor_div(a: int, b: int) -> int | #divByZero =
-    if b == 0 {
-        #divByZero
-    } else {
-        local q = a div b;
-        local rem = a - q * b;
-        if rem == 0 {
-            q
-        } else if (rem > 0) == (b > 0) {
-            q
-        } else {
-            q - 1
-        }
-    };
-
-// Exact mathematical ceiling division `ceil(a / b)`.
-ceil_div(a: int, b: int) -> int | #divByZero =
-    if b == 0 {
-        #divByZero
-    } else {
-        local q = a div b;
-        local rem = a - q * b;
-        if rem == 0 {
-            q
-        } else if (rem > 0) == (b > 0) {
-            q + 1
-        } else {
-            q
-        }
-    };
-
-// Extended Euclidean algorithm result: `a * x + b * y == g` with `g >= 0`.
-struct EgcdResult {
-    g: int,
-    x: int,
-    y: int,
-}
-
-// Strictly iterative extended GCD in `O(log min(|a|, |b|))` steps.
-egcd(a: int, b: int) -> EgcdResult = {
-    local st = loop {
-        initial old_r = a;
-        initial r = b;
-        initial old_s = 1;
-        initial s = 0;
-        initial old_t = 0;
-        initial t = 1;
-        while r != 0;
-        local q = (old_r div r) else #divByZero -> 0;
-        old_r' = r;
-        r' = old_r - q * r;
-        old_s' = s;
-        s' = old_s - q * s;
-        old_t' = t;
-        t' = old_t - q * t;
-    };
-    if st.old_r < 0 {
-        EgcdResult(g: -st.old_r, x: -st.old_s, y: -st.old_t)
-    } else {
-        EgcdResult(g: st.old_r, x: st.old_s, y: st.old_t)
-    }
+import src.math.num.number_theory.{
+  ceil_div_impl,
+  crt_raw,
+  egcd_raw,
+  floor_div_impl,
+  int_to_f64_impl,
+  mod_inv_impl,
+  pow_mod_impl,
+  rat_reduce_raw,
+  rem_euclid_impl,
+  revolve_max_steps_impl,
 };
 
-// Exact canonical non-negative residue `a mod m` for `m > 0`.
-rem_euclid(a: int, m: int) -> int | #divByZero =
-    if m <= 0 {
-        #divByZero
-    } else {
-        local q = floor_div(a, m) else #divByZero -> 0;
-        a - q * m
-    };
+import src.math.num.tensor_ops.{broadcast_dims_raw, contiguous_strides_raw, flat_index_raw, shape_numel_raw};
 
-// Modular multiplicative inverse `x in 0..<m` satisfying `(a * x) mod m == 1`.
-mod_inv(a: int, m: int) -> int | #noInverse =
-    if m <= 0 {
-        #noInverse
-    } else {
-        local res = egcd(a, m);
-        if res.g != 1 {
-            #noInverse
-        } else {
-            rem_euclid(res.x, m) else #divByZero -> #noInverse
-        }
-    };
+// --- Exact Integer Division and Number Theory ---
 
-// Refusal-safe Chinese Remainder Theorem solution: `x == rem (mod modulus)`.
-struct CrtResult {
-    rem: int,
-    modulus: int,
+/// Exact mathematical floor division `floor(a / b)`; returns `#divByZero` when `b == 0`.
+floor_div(a: int, b: int) -> int | #divByZero = floor_div_impl(a, b);
+
+/// Exact mathematical ceiling division `ceil(a / b)`; returns `#divByZero` when `b == 0`.
+ceil_div(a: int, b: int) -> int | #divByZero = ceil_div_impl(a, b);
+
+/// Extended Euclidean algorithm result witnessing `a * x + b * y == g` with `g >= 0`.
+struct EgcdResult { g: int, x: int, y: int }
+
+/// Strictly iterative extended GCD in `O(log min(|a|, |b|))` steps.
+egcd(a: int, b: int) -> EgcdResult {
+  res = egcd_raw(a, b);
+  EgcdResult(g: res[0], x: res[1], y: res[2])
 }
 
-// Solves `x == r1 (mod m1)` and `x == r2 (mod m2)` for `m1, m2 > 0`, returning
-// `#incompatibleModuli` whenever `(r2 - r1) mod gcd(m1, m2) != 0`.
-crt(r1: int, m1: int, r2: int, m2: int) -> CrtResult | #incompatibleModuli =
-    if m1 <= 0 || m2 <= 0 {
-        #incompatibleModuli
-    } else {
-        local e = egcd(m1, m2);
-        local diff = r2 - r1;
-        local rem_check = (diff mod e.g) else #divByZero -> 1;
-        if rem_check != 0 {
-            #incompatibleModuli
-        } else {
-            local m2_red = (m2 div e.g) else #divByZero -> 1;
-            local k_raw = ((diff div e.g) else #divByZero -> 0) * e.x;
-            local k = rem_euclid(k_raw, m2_red) else #divByZero -> 0;
-            local lcm_m = m1 * m2_red;
-            local x = rem_euclid(r1 + m1 * k, lcm_m) else #divByZero -> 0;
-            CrtResult(rem: x, modulus: lcm_m)
-        }
-    };
+/// Exact canonical non-negative Euclidean residue `a mod m` for `m > 0`; `#divByZero` otherwise.
+rem_euclid(a: int, m: int) -> int | #divByZero = rem_euclid_impl(a, m);
 
-// Iterative binary modular exponentiation `(base^exp) mod modulus` in `O(log exp)`.
-pow_mod(base: int, exp: int, modulus: int) -> int | #divByZero | #negativeExponent =
-    if modulus <= 0 {
-        #divByZero
-    } else if exp < 0 {
-        #negativeExponent
-    } else if modulus == 1 {
-        0
-    } else {
-        local b0 = rem_euclid(base, modulus) else #divByZero -> 0;
-        loop {
-            initial b = b0;
-            initial e = exp;
-            initial acc = 1;
-            while e > 0;
-            acc' = if (e mod 2) != 0 {
-                rem_euclid(acc * b, modulus) else #divByZero -> 0
-            } else {
-                acc
-            };
-            b' = rem_euclid(b * b, modulus) else #divByZero -> 0;
-            e' = e div 2;
-        }.acc
-    };
+/// Modular multiplicative inverse `x in 0..<m` with `(a * x) mod m == 1`; `#noInverse` if absent.
+mod_inv(a: int, m: int) -> int | #noInverse = mod_inv_impl(a, m);
+
+/// Refusal-safe Chinese Remainder Theorem solution `x == rem (mod modulus)`.
+struct CrtResult { rem: int, modulus: int }
+
+/// Solves `x == r1 (mod m1)` and `x == r2 (mod m2)` for `m1, m2 > 0`, returning
+/// `#incompatibleModuli` whenever `(r2 - r1) mod gcd(m1, m2) != 0`.
+crt(r1: int, m1: int, r2: int, m2: int) -> CrtResult | #incompatibleModuli = match crt_raw(r1, m1, r2, m2) {
+  #incompatibleModuli -> #incompatibleModuli,
+  pair -> CrtResult(rem: pair[0], modulus: pair[1]),
+};
+
+/// Iterative binary modular exponentiation `(base^exp) mod modulus` in `O(log exp)` steps.
+///
+/// Fails closed with `#divByZero` (`modulus <= 0`) or `#negativeExponent` (`exp < 0`).
+pow_mod(base: int, exp: int, modulus: int) -> int | #divByZero | #negativeExponent = pow_mod_impl(
+  base,
+  exp,
+  modulus,
+);
 
 // --- Exact Canonical Rationals (`den > 0`, `gcd(|num|, den) == 1`) ---
 
-struct Rat {
-    local _norm: #canonicalRat = #canonicalRat,
-    num: int,
-    den: int,
-}
+/// Reduced exact rational number with positive denominator and coprime `(num, den)`.
+struct Rat { local _norm: #canonicalRat = #canonicalRat, num: int, den: int }
 
+/// Lifts an exact integer `n` into canonical rational `n / 1`.
 rat_from_int(n: int) -> Rat = Rat(num: n, den: 1);
 
-rat_new(num: int, den: int) -> Rat | #divByZero =
-    if den == 0 {
-        #divByZero
-    } else if num == 0 {
-        Rat(num: 0, den: 1)
-    } else {
-        local n = if den < 0 { -num } else { num };
-        local d = if den < 0 { -den } else { den };
-        local g = gcd(n, d);
-        local rn = (n div g) else #divByZero -> n;
-        local rd = (d div g) else #divByZero -> d;
-        Rat(num: rn, den: rd)
-    };
+/// Constructs a canonical reduced `Rat` for `num / den`, returning `#divByZero` when `den == 0`.
+rat_new(num: int, den: int) -> Rat | #divByZero = match rat_reduce_raw(num, den) {
+  #divByZero -> #divByZero,
+  pair -> Rat(num: pair[0], den: pair[1]),
+};
 
+/// Negates rational `a` (`-num / den`), preserving canonical reduction.
 rat_neg(a: Rat) -> Rat = Rat(num: -a.num, den: a.den);
+
+/// Computes absolute value `|a|` (`|num| / den`), preserving canonical reduction.
 rat_abs(a: Rat) -> Rat = Rat(num: abs(a.num), den: a.den);
+
+/// Structural equality on canonical reduced rationals (`O(1)`).
 rat_eq(a: Rat, b: Rat) -> bool = a.num == b.num && a.den == b.den;
+
+/// Exact ordering on rationals via cross-multiplication (`a.den, b.den > 0`).
 rat_cmp(a: Rat, b: Rat) -> Ordering = compare(a.num * b.den, b.num * a.den);
 
-rat_add(a: Rat, b: Rat) -> Rat =
-    rat_new(a.num * b.den + b.num * a.den, a.den * b.den) else #divByZero -> rat_from_int(0);
+/// Exact reduced rational addition `a + b`.
+rat_add(a: Rat, b: Rat) -> Rat = rat_new(a.num * b.den + b.num * a.den, a.den * b.den)
+  else #divByZero -> rat_from_int(0);
 
-rat_sub(a: Rat, b: Rat) -> Rat =
-    rat_new(a.num * b.den - b.num * a.den, a.den * b.den) else #divByZero -> rat_from_int(0);
+/// Exact reduced rational subtraction `a - b`.
+rat_sub(a: Rat, b: Rat) -> Rat = rat_new(a.num * b.den - b.num * a.den, a.den * b.den)
+  else #divByZero -> rat_from_int(0);
 
-rat_mul(a: Rat, b: Rat) -> Rat =
-    rat_new(a.num * b.num, a.den * b.den) else #divByZero -> rat_from_int(0);
+/// Exact reduced rational multiplication `a * b`.
+rat_mul(a: Rat, b: Rat) -> Rat = rat_new(a.num * b.num, a.den * b.den) else #divByZero -> rat_from_int(0);
 
-rat_div(a: Rat, b: Rat) -> Rat | #divByZero =
-    if b.num == 0 {
-        #divByZero
-    } else {
-        rat_new(a.num * b.den, a.den * b.num)
-    };
+/// Exact reduced rational division `a / b`, returning `#divByZero` when `b.num == 0`.
+rat_div(a: Rat, b: Rat) -> Rat | #divByZero = if b.num == 0 { #divByZero } else {
+  rat_new(a.num * b.den, a.den * b.num)
+};
 
-// --- Exact Unbounded Integer Interval & Congruence Domains ---
+// --- Exact Unbounded Integer Interval and Congruence Domains ---
 
+/// Extended integer endpoint including signed infinities for abstract-interpretation intervals.
 type Bound = #negInf | #finite(v: int) | #posInf;
 
+/// Lattice minimum on extended integer bounds (`#negInf < #finite(v) < #posInf`).
 local bound_min(a: Bound, b: Bound) -> Bound = match a {
+  #negInf -> #negInf,
+  #posInf -> b,
+  #finite(va) -> match b {
     #negInf -> #negInf,
-    #posInf -> b,
-    #finite(va) -> match b {
-        #negInf -> #negInf,
-        #posInf -> #finite(v: va),
-        #finite(vb) -> #finite(v: min(va, vb)),
-    },
+    #posInf -> #finite(v: va),
+    #finite(vb) -> #finite(v: min(va, vb)),
+  },
 };
 
+/// Lattice maximum on extended integer bounds (`#negInf < #finite(v) < #posInf`).
 local bound_max(a: Bound, b: Bound) -> Bound = match a {
+  #posInf -> #posInf,
+  #negInf -> b,
+  #finite(va) -> match b {
     #posInf -> #posInf,
-    #negInf -> b,
-    #finite(va) -> match b {
-        #posInf -> #posInf,
-        #negInf -> #finite(v: va),
-        #finite(vb) -> #finite(v: max(va, vb)),
-    },
+    #negInf -> #finite(v: va),
+    #finite(vb) -> #finite(v: max(va, vb)),
+  },
 };
 
+/// Total order `a <= b` on extended integer bounds (exhaustive, wildcard-free).
 local bound_le(a: Bound, b: Bound) -> bool = match a {
-    #negInf -> true,
-    #posInf -> match b { #posInf -> true, _ -> false },
-    #finite(va) -> match b {
-        #negInf -> false,
-        #posInf -> true,
-        #finite(vb) -> va <= vb,
-    },
+  #negInf -> true,
+  #posInf -> match b { #posInf -> true, #negInf -> false, #finite(_) -> false },
+  #finite(va) -> match b { #negInf -> false, #posInf -> true, #finite(vb) -> va <= vb },
 };
 
+/// Extended integer bound addition (never mixes opposite infinities on non-empty intervals).
 local bound_add(a: Bound, b: Bound) -> Bound = match a {
-    #negInf -> #negInf,
-    #posInf -> #posInf,
-    #finite(va) -> match b {
-        #negInf -> #negInf,
-        #posInf -> #posInf,
-        #finite(vb) -> #finite(v: va + vb),
-    },
+  #negInf -> #negInf,
+  #posInf -> #posInf,
+  #finite(va) -> match b { #negInf -> #negInf, #posInf -> #posInf, #finite(vb) -> #finite(v: va + vb) },
 };
 
+/// Unary negation on extended integer bounds (`-#negInf == #posInf`).
 local bound_neg(a: Bound) -> Bound = match a {
-    #negInf -> #posInf,
-    #posInf -> #negInf,
-    #finite(v) -> #finite(v: -v),
+  #negInf -> #posInf,
+  #posInf -> #negInf,
+  #finite(v) -> #finite(v: -v),
 };
 
-struct IntInterval {
-    lo: Bound,
-    hi: Bound,
-}
+/// Closed extended integer interval `[lo, hi]`; represents bottom (empty) whenever `lo > hi`.
+struct IntInterval { lo: Bound, hi: Bound }
 
+/// Canonical bottom (empty) interval `[1, 0]`.
 iv_empty() -> IntInterval = IntInterval(lo: #finite(v: 1), hi: #finite(v: 0));
+
+/// Canonical top (unbounded) interval `[-inf, +inf]`.
 iv_top() -> IntInterval = IntInterval(lo: #negInf, hi: #posInf);
-iv_singleton(v: int) -> IntInterval = IntInterval(lo: #finite(v: v), hi: #finite(v: v));
+
+/// Exact singleton interval `[v, v]`.
+iv_singleton(v: int) -> IntInterval = IntInterval(lo: #finite(v:), hi: #finite(v:));
+
+/// Closed finite interval `[lo, hi]` (empty when `lo > hi`).
 iv_range(lo: int, hi: int) -> IntInterval = IntInterval(lo: #finite(v: lo), hi: #finite(v: hi));
 
+/// Returns `true` iff interval `iv` contains zero integers (`!(lo <= hi)`).
 iv_is_empty(iv: IntInterval) -> bool = !bound_le(iv.lo, iv.hi);
 
-iv_contains(iv: IntInterval, x: int) -> bool =
-    !iv_is_empty(iv) && bound_le(iv.lo, #finite(v: x)) && bound_le(#finite(v: x), iv.hi);
+/// Returns `true` iff integer `x` lies inside `[iv.lo, iv.hi]`.
+iv_contains(iv: IntInterval, x: int) -> bool = !iv_is_empty(iv)
+  && bound_le(iv.lo, #finite(v: x))
+  && bound_le(#finite(v: x), iv.hi);
 
-iv_join(a: IntInterval, b: IntInterval) -> IntInterval =
-    if iv_is_empty(a) {
-        b
-    } else if iv_is_empty(b) {
-        a
-    } else {
-        IntInterval(lo: bound_min(a.lo, b.lo), hi: bound_max(a.hi, b.hi))
-    };
+/// Least upper bound (hull) of intervals `a` and `b`.
+iv_join(a: IntInterval, b: IntInterval) -> IntInterval = if iv_is_empty(a) { b } else if iv_is_empty(b) {
+  a
+} else { IntInterval(lo: bound_min(a.lo, b.lo), hi: bound_max(a.hi, b.hi)) };
 
-iv_meet(a: IntInterval, b: IntInterval) -> IntInterval =
-    if iv_is_empty(a) || iv_is_empty(b) {
-        iv_empty()
-    } else {
-        IntInterval(lo: bound_max(a.lo, b.lo), hi: bound_min(a.hi, b.hi))
-    };
+/// Greatest lower bound (intersection) of intervals `a` and `b`.
+iv_meet(a: IntInterval, b: IntInterval) -> IntInterval = if iv_is_empty(a) || iv_is_empty(b) {
+  iv_empty()
+} else { IntInterval(lo: bound_max(a.lo, b.lo), hi: bound_min(a.hi, b.hi)) };
 
-iv_add(a: IntInterval, b: IntInterval) -> IntInterval =
-    if iv_is_empty(a) || iv_is_empty(b) {
-        iv_empty()
-    } else {
-        IntInterval(lo: bound_add(a.lo, b.lo), hi: bound_add(a.hi, b.hi))
-    };
+/// Sound abstract interval addition `[a.lo + b.lo, a.hi + b.hi]`.
+iv_add(a: IntInterval, b: IntInterval) -> IntInterval = if iv_is_empty(a) || iv_is_empty(b) {
+  iv_empty()
+} else { IntInterval(lo: bound_add(a.lo, b.lo), hi: bound_add(a.hi, b.hi)) };
 
-iv_sub(a: IntInterval, b: IntInterval) -> IntInterval =
-    if iv_is_empty(a) || iv_is_empty(b) {
-        iv_empty()
-    } else {
-        IntInterval(lo: bound_add(a.lo, bound_neg(b.hi)), hi: bound_add(a.hi, bound_neg(b.lo)))
-    };
+/// Sound abstract interval subtraction `[a.lo - b.hi, a.hi - b.lo]`.
+iv_sub(a: IntInterval, b: IntInterval) -> IntInterval = if iv_is_empty(a) || iv_is_empty(b) {
+  iv_empty()
+} else { IntInterval(lo: bound_add(a.lo, bound_neg(b.hi)), hi: bound_add(a.hi, bound_neg(b.lo))) };
 
-// Widening operator for Bourdoncle WTO fixpoint convergence.
-iv_widen(prev: IntInterval, next: IntInterval) -> IntInterval =
-    if iv_is_empty(prev) {
-        next
-    } else if iv_is_empty(next) {
-        prev
-    } else {
-        local new_lo = if !bound_le(prev.lo, next.lo) { #negInf } else { prev.lo };
-        local new_hi = if !bound_le(next.hi, prev.hi) { #posInf } else { prev.hi };
-        IntInterval(lo: new_lo, hi: new_hi)
-    };
+/// Standard Cousot widening operator guaranteeing Bourdoncle WTO fixpoint termination.
+iv_widen(prev: IntInterval, next: IntInterval) -> IntInterval = if iv_is_empty(prev) {
+  next
+} else if iv_is_empty(next) { prev } else {
+  // Push any expanding endpoint directly to infinity so ascending chains terminate in <= 2 steps.
+  new_lo = if !bound_le(prev.lo, next.lo) { #negInf } else { prev.lo };
+  new_hi = if !bound_le(next.hi, prev.hi) { #posInf } else { prev.hi };
+  IntInterval(lo: new_lo, hi: new_hi)
+};
 
-// Exact congruence `x == rem (mod modulus)` (`modulus == 0` means exact singleton `rem`,
-// `modulus == 1` means top, `modulus < 0` means bottom/empty).
-struct Congruence {
-    rem: int,
-    modulus: int,
-}
+/// Exact modular congruence `x == rem (mod modulus)`.
+///
+/// Encoding: `modulus < 0` denotes bottom (empty), `modulus == 0` denotes singleton `{rem}`,
+/// `modulus == 1` denotes top (`Z`), and `modulus > 1` denotes `rem + modulus * Z`.
+struct Congruence { rem: int, modulus: int }
 
+/// Canonical bottom (empty) congruence.
 cong_bottom() -> Congruence = Congruence(rem: 0, modulus: -1);
+
+/// Canonical top congruence matching every integer (`0 mod 1`).
 cong_top() -> Congruence = Congruence(rem: 0, modulus: 1);
+
+/// Exact constant singleton congruence `{v}` (`modulus == 0`).
 cong_const(v: int) -> Congruence = Congruence(rem: v, modulus: 0);
 
-cong_mod(rem: int, m: int) -> Congruence =
-    if m < 0 {
-        cong_bottom()
-    } else if m == 0 {
-        cong_const(rem)
-    } else {
-        Congruence(rem: rem_euclid(rem, m) else #divByZero -> 0, modulus: m)
-    };
+/// Constructs a canonical `Congruence` for `rem (mod m)`, reducing `rem` into `0..<m`.
+cong_mod(rem: int, m: int) -> Congruence = if m < 0 { cong_bottom() } else if m == 0 {
+  cong_const(rem)
+} else { Congruence(rem: rem_euclid(rem, m) else #divByZero -> 0, modulus: m) };
 
+/// Returns `true` iff congruence `c` represents the empty set (`modulus < 0`).
 cong_is_empty(c: Congruence) -> bool = c.modulus < 0;
 
-cong_contains(c: Congruence, x: int) -> bool =
-    if c.modulus < 0 {
-        false
-    } else if c.modulus == 0 {
-        x == c.rem
-    } else {
-        (rem_euclid(x, c.modulus) else #divByZero -> -1) == c.rem
-    };
+/// Returns `true` iff integer `x` satisfies congruence `c`.
+cong_contains(c: Congruence, x: int) -> bool = if c.modulus < 0 { false } else if c.modulus == 0 {
+  x == c.rem
+} else { match rem_euclid(x, c.modulus) { #divByZero -> false, r -> r == c.rem } };
 
-cong_meet(a: Congruence, b: Congruence) -> Congruence =
-    if a.modulus < 0 || b.modulus < 0 {
-        cong_bottom()
-    } else if a.modulus == 0 {
-        if cong_contains(b, a.rem) { a } else { cong_bottom() }
-    } else if b.modulus == 0 {
-        if cong_contains(a, b.rem) { b } else { cong_bottom() }
-    } else {
-        match crt(a.rem, a.modulus, b.rem, b.modulus) {
-            #incompatibleModuli -> cong_bottom(),
-            res -> Congruence(rem: res.rem, modulus: res.modulus),
-        }
-    };
+/// Exact greatest lower bound (intersection) of congruences `a` and `b` via CRT.
+cong_meet(a: Congruence, b: Congruence) -> Congruence = if a.modulus < 0 || b.modulus < 0 {
+  cong_bottom()
+} else if a.modulus == 0 { if cong_contains(b, a.rem) { a } else { cong_bottom() } } else if b.modulus == 0 {
+  if cong_contains(a, b.rem) { b } else { cong_bottom() }
+} else {
+  match crt(a.rem, a.modulus, b.rem, b.modulus) {
+    #incompatibleModuli -> cong_bottom(),
+    res -> Congruence(rem: res.rem, modulus: res.modulus),
+  }
+};
 
 // --- Canonical IEEE 754 `f64` Helpers ---
 
+/// Returns `true` iff IEEE 754 float `x` is NaN (`x != x`).
 f64_is_nan(x: f64) -> bool = x != x;
-f64_is_inf(x: f64) -> bool = x == (1.0 / 0.0) || x == (-1.0 / 0.0);
 
-/// IEEE 754 `totalOrder`: `-0.0 < +0.0` (via `1.0/a` yielding `-inf < +inf`), NaN above `+inf`.
-f64_total_cmp(a: f64, b: f64) -> Ordering =
-    if f64_is_nan(a) {
-        if f64_is_nan(b) { #eq } else { #gt }
-    } else if f64_is_nan(b) {
-        #lt
-    } else if a == 0.0 && b == 0.0 {
-        compare(1.0 / a, 1.0 / b)
-    } else {
-        compare(a, b)
-    };
+/// Returns `true` iff IEEE 754 float `x` is `+inf` or `-inf`.
+f64_is_inf(x: f64) -> bool = x == 1.0 / 0.0 || x == -1.0 / 0.0;
 
-f64_approx_eq(a: f64, b: f64, eps: f64) -> bool =
-    !f64_is_nan(a) && !f64_is_nan(b) && abs_diff(a, b) <= eps;
-
-// --- Tensor Shape, Stride, Broadcasting, Quantization & AD Ergonomics ---
-
-struct TensorShape {
-    dims: [int],
-}
-
-shape_new(dims: [int]) -> TensorShape = TensorShape(dims: dims);
-shape_rank(s: TensorShape) -> int = s.dims.len;
-
-shape_numel(s: TensorShape) -> int = loop {
-    initial i = 0;
-    initial prod = 1;
-    while i < s.dims.len;
-    local d = s.dims[i] else #outOfBounds -> 0;
-    prod' = prod * (if d < 0 { 0 } else { d });
-    i' = i + 1;
-}.prod;
-
-/// Row-major contiguous stride vector (`O(rank)`), computed right-to-left then reversed.
-contiguous_strides(s: TensorShape) -> [int] = {
-    local r = s.dims.len;
-    if r == 0 {
-        []
-    } else {
-        local rev = loop {
-            initial i = r - 1;
-            initial stride = 1;
-            initial acc = [];
-            while i >= 0;
-            local d = s.dims[i] else #outOfBounds -> 1;
-            acc' = acc.push(stride);
-            stride' = stride * (if d <= 0 { 1 } else { d });
-            i' = i - 1;
-        }.acc;
-        loop {
-            initial j = rev.len - 1;
-            initial out = [];
-            while j >= 0;
-            out' = out.push(rev[j] else #outOfBounds -> 1);
-            j' = j - 1;
-        }.out
-    }
+/// IEEE 754 `totalOrder` comparison: `-0.0 < +0.0` (via `1.0 / a` giving `-inf < +inf`) and
+/// NaN ordered strictly above `+inf`.
+f64_total_cmp(a: f64, b: f64) -> Ordering = if f64_is_nan(a) {
+  if f64_is_nan(b) { #eq } else { #gt }
+} else if f64_is_nan(b) { #lt } else if a == 0.0 && b == 0.0 { compare(1.0 / a, 1.0 / b) } else {
+  compare(a, b)
 };
+
+/// Returns `true` iff neither `a` nor `b` is NaN and `|a - b| <= eps`.
+f64_approx_eq(a: f64, b: f64, eps: f64) -> bool = !f64_is_nan(a) && !f64_is_nan(b) && abs_diff(a, b) <= eps;
+
+// --- Tensor Shape, Stride, Broadcasting, Quantization, and AD Ergonomics ---
+
+/// Multi-dimensional tensor extent vector `[d_0, d_1, ..., d_{r-1}]`.
+struct TensorShape { dims: [int] }
+
+/// Wraps extent array `dims` into a `TensorShape`.
+shape_new(dims: [int]) -> TensorShape = TensorShape(dims:);
+
+/// Returns the tensor rank (number of axes) of `s`.
+shape_rank(s: TensorShape) -> int[0..] = s.dims.len;
+
+/// Returns the total element count of `s` (clamping negative dimensions to `0`).
+shape_numel(s: TensorShape) -> int[0..] = shape_numel_raw(s.dims);
+
+/// Computes row-major contiguous strides for `s` in `O(rank)` time.
+contiguous_strides(s: TensorShape) -> [int] = contiguous_strides_raw(s.dims);
 
 /// Right-aligned NumPy-style broadcasting (`O(max(rank_a, rank_b))`); `#shapeMismatch` on conflict.
-broadcast_shapes(a: TensorShape, b: TensorShape) -> TensorShape | #shapeMismatch = {
-    local ra = a.dims.len;
-    local rb = b.dims.len;
-    local out_r = max(ra, rb);
-    local st = loop {
-        initial i = 0;
-        initial ok = true;
-        initial dims = [];
-        while i < out_r && ok;
-        local ia = i - (out_r - ra);
-        local ib = i - (out_r - rb);
-        local da = if ia < 0 { 1 } else { a.dims[ia] else #outOfBounds -> 1 };
-        local db = if ib < 0 { 1 } else { b.dims[ib] else #outOfBounds -> 1 };
-        local compat = da >= 0 && db >= 0 && (da == db || da == 1 || db == 1);
-        local out_d = if da == 1 { db } else { da };
-        ok' = compat;
-        dims' = if compat { dims.push(out_d) } else { dims };
-        i' = i + 1;
-    };
-    if st.ok { TensorShape(dims: st.dims) } else { #shapeMismatch }
+broadcast_shapes(a: TensorShape, b: TensorShape) -> TensorShape | #shapeMismatch = match broadcast_dims_raw(
+  a.dims,
+  b.dims,
+) {
+  #shapeMismatch -> #shapeMismatch,
+  dims -> TensorShape(dims:),
 };
 
-flat_index(strides: [int], coords: [int]) -> int | #rankMismatch =
-    if strides.len != coords.len {
-        #rankMismatch
-    } else {
-        loop {
-            initial i = 0;
-            initial off = 0;
-            while i < strides.len;
-            local s = strides[i] else #outOfBounds -> 0;
-            local c = coords[i] else #outOfBounds -> 0;
-            off' = off + s * c;
-            i' = i + 1;
-        }.off
-    };
+/// Computes linear offset `sum_i strides[i] * coords[i]`; returns `#rankMismatch` if ranks differ.
+flat_index(strides: [int], coords: [int]) -> int | #rankMismatch = flat_index_raw(strides, coords);
 
-/// Low-bit integer, sub-byte floating-point, and Q(m, n) fixed-point quantization formats.
-type QuantFormat =
-    #i1
-    | #t1_58
-    | #i2
-    | #i4
-    | #i8
-    | #fp4
-    | #fp6
-    | #fp8
-    | #mxfp
-    | #nvfp4
-    | #fixed(int_bits: int, frac_bits: int);
+/// Low-bit integer, sub-byte floating-point, and `Q(m, n)` fixed-point quantization formats.
+type QuantFormat = #i1
+  | #t1_58
+  | #i2
+  | #i4
+  | #i8
+  | #fp4
+  | #fp6
+  | #fp8
+  | #mxfp
+  | #nvfp4
+  | #fixed(int_bits: int, frac_bits: int);
 
+/// Returns the bit width per quantized element for `fmt`.
 quant_bits(fmt: QuantFormat) -> int = match fmt {
-    #i1 -> 1,
-    #t1_58 -> 2,
-    #i2 -> 2,
-    #i4 -> 4,
-    #i8 -> 8,
-    #fp4 -> 4,
-    #fp6 -> 6,
-    #fp8 -> 8,
-    #mxfp -> 8,
-    #nvfp4 -> 4,
-    #fixed(m, n) -> m + n,
+  #i1 -> 1,
+  #t1_58 -> 2,
+  #i2 -> 2,
+  #i4 -> 4,
+  #i8 -> 8,
+  #fp4 -> 4,
+  #fp6 -> 6,
+  #fp8 -> 8,
+  #mxfp -> 8,
+  #nvfp4 -> 4,
+  #fixed(m, n) -> m + n,
 };
 
-quant_packed_bytes(fmt: QuantFormat, elems: int) -> int =
-    if elems <= 0 {
-        0
-    } else {
-        (elems * quant_bits(fmt) + 7) div 8
-    };
+/// Returns the ceiling byte storage required to pack `elems` values of format `fmt`.
+quant_packed_bytes(fmt: QuantFormat, elems: int) -> int = if elems <= 0 { 0 } else {
+  (elems * quant_bits(fmt) + 7) div 8
+};
 
-// Exact binary `int -> f64` conversion (`O(log |n|)`).
-int_to_f64(n: int) -> f64 =
-    if n == 0 {
-        0.0
-    } else if n < 0 {
-        -int_to_f64(-n)
-    } else {
-        loop {
-            initial rem = n;
-            initial bit_val = 1.0;
-            initial acc = 0.0;
-            while rem > 0;
-            acc' = if (rem mod 2) != 0 { acc + bit_val } else { acc };
-            bit_val' = bit_val * 2.0;
-            rem' = rem div 2;
-        }.acc
-    };
+/// Exact binary `int -> f64` conversion in `O(log |n|)` steps.
+int_to_f64(n: int) -> f64 = int_to_f64_impl(n);
 
+/// Affine dequantization `(q - zero_point) * scale`.
 dequant_affine(q: int, scale: f64, zero_point: int) -> f64 = int_to_f64(q - zero_point) * scale;
 
-// Automatic differentiation mode & Griewank-Walther binomial Revolve budget.
+/// Automatic differentiation propagation mode (forward JVP, reverse VJP, Hessian-vector HVP).
 type AdMode = #jvp | #vjp | #hvp;
+
+/// Differentiability status at piecewise-smooth points (e.g. `abs(0.0)`).
 type GradKink = #smooth | #notDifferentiable;
 
-// Exact binomial Revolve capacity `C(snaps + reps, snaps)` (`O(min(snaps, reps))`).
-revolve_max_steps(snaps: int, reps: int) -> int =
-    if snaps < 0 || reps < 0 {
-        0
-    } else if snaps == 0 || reps == 0 {
-        1
-    } else {
-        local k = min(snaps, reps);
-        local n = snaps + reps;
-        loop {
-            initial i = 1;
-            initial acc = 1;
-            while i <= k;
-            acc' = ((acc * (n - k + i)) div i) else #divByZero -> acc;
-            i' = i + 1;
-        }.acc
-    };
+/// Exact Griewank-Walther binomial Revolve step capacity `C(snaps + reps, snaps)`.
+revolve_max_steps(snaps: int, reps: int) -> int[0..] = revolve_max_steps_impl(snaps, reps);
 
-// --- Hardware-PMU 1x-vs-8x Scaling Ratio Predicates ---
+// --- Hardware-PMU `1x`-vs-`8x` Scaling Ratio Predicates ---
 
-scaling_within_preferred(base: f64, scaled: f64) -> bool =
-    base > 0.0 && scaled >= 0.0 && (scaled / base) <= 9.0;
+/// Returns `true` iff `scaled / base <= 9.0` (preferred linear `1x -> 8x` scaling bound).
+scaling_within_preferred(base: f64, scaled: f64) -> bool = base > 0.0
+  && scaled >= 0.0
+  && scaled / base <= 9.0;
 
-scaling_within_hard_cap(base: f64, scaled: f64) -> bool =
-    base > 0.0 && scaled >= 0.0 && (scaled / base) < 10.5;
+/// Returns `true` iff `scaled / base < 10.5` (hard cap on linear `1x -> 8x` scaling).
+scaling_within_hard_cap(base: f64, scaled: f64) -> bool = base > 0.0 && scaled >= 0.0 && scaled / base < 10.5;
 
-scaling_is_o1(base: f64, scaled: f64) -> bool =
-    base > 0.0 && scaled >= 0.0 && (scaled / base) <= 1.5;
+/// Returns `true` iff `scaled / base <= 1.5` (`O(1)` constant-work `1x -> 8x` bound).
+scaling_is_o1(base: f64, scaled: f64) -> bool = base > 0.0 && scaled >= 0.0 && scaled / base <= 1.5;
 
-scaling_is_ologn(base: f64, scaled: f64) -> bool =
-    base > 0.0 && scaled >= 0.0 && (scaled / base) <= 2.0
-test {
-    (100.0, 180.0) -> true,
-    (100.0, 250.0) -> false,
+/// Returns `true` iff `scaled / base <= 2.0` (`O(log N)` sublinear `1x -> 8x` bound).
+scaling_is_ologn(base: f64, scaled: f64) -> bool = base > 0.0 && scaled >= 0.0 && scaled / base <= 2.0 test {
+  (100.0, 180.0) -> true,
+  (100.0, 250.0) -> false,
 }

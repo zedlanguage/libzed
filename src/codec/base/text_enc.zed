@@ -1,0 +1,279 @@
+// Pure RFC 4648 Hex/Base64, RFC 8259 JSON escape, and RFC 4180 CSV kernels
+// (`libzed::codec::base::text_enc`, `PortCaps = []`).
+//
+// Built directly on Zed prelude text primitives (`byte_to_hex`, `ascii_str`, `text_escape_needed`,
+// `text_csv_needs_quote`) and balanced binary rope reduction (`join_chunks`) so every encoder runs
+// in strict `O(N)` work with `O(log N)` rope depth and zero linear `++` chains inside loops.
+
+import src.codec.crc.{codec_empty, codec_get_u8};
+
+/// Joins string chunks `parts[lo..hi]` in balanced binary order (`O(N)` work, `O(log N)` depth).
+local join_range(parts: [Utf8String], lo: int, hi: int) -> Utf8String = if lo >= hi { "" } else if lo + 1
+  == hi { parts[lo] else #outOfBounds -> "" } else {
+  mid = lo + (hi - lo) div 2;
+  join_range(parts, lo, mid) ++ join_range(parts, mid, hi)
+};
+
+/// Joins an array of string fragments into a single balanced `Utf8String`.
+local join_chunks(parts: [Utf8String]) -> Utf8String = join_range(parts, 0, parts.len);
+
+/// Returns an empty typed `[Utf8String]` accumulator.
+local empty_strs() -> [Utf8String] = [];
+
+/// Maps a single ASCII hex digit (`0-9`, `A-F`, `a-f`) to `0..=15`, or `#invalidHex` otherwise.
+local hex_digit_val(b: int) -> int[0..=15] | #invalidHex = if b is int[48..=57] {
+  bitAnd(b - 48, 15)
+} else if b is int[65..=70] { bitAnd(b - 55, 15) } else if b is int[97..=102] { bitAnd(b - 87, 15) } else {
+  #invalidHex
+};
+
+/// Formats a 16-bit code unit `v` (`0..=65535`) as exactly four lowercase hex digits (`O(1)`).
+local u16_to_hex4(v: int[0..=65535]) -> Utf8String = byte_to_hex(shr(v, 8)) ++ byte_to_hex(bitAnd(v, 255));
+
+/// Converts printable ASCII (`32..=126`) and tab/LF/CR (`9, 10, 13`) to a 1-byte string (`"?"` else).
+local safe_ascii_char(b: int) -> Utf8String = if b is int[32..=126] || b == 9 || b == 10 || b == 13 {
+  ascii_str(b)
+} else { "?" };
+
+// --- 1. Strict RFC 4648 Hexadecimal Codec ---
+
+/// Encodes each byte of `data` (masked to `0..=255`) as two lowercase ASCII hex digits.
+hex_encode_bytes(data: [int]) -> Utf8String {
+  parts = loop {
+    initial i = 0;
+    initial .acc = empty_strs();
+    while i < data.len;
+    // Prelude `byte_to_hex` formats `int[0..=255]` directly via `hex_nibble`.
+    acc' = acc.push(byte_to_hex(codec_get_u8(data, i)));
+    i' = i + 1;
+  }.acc;
+  join_chunks(parts)
+}
+
+/// Decodes strict even-length ASCII hexadecimal bytes into raw bytes, or returns `BadEncoding`.
+hex_decode_bytes(ascii_hex: [int]) -> [int] | BadEncoding = if ascii_hex.len mod 2 != 0 {
+  codec_bad_encoding(ascii_hex.len, "hex", "odd hex length")
+} else {
+  st = loop {
+    initial i = 0;
+    initial .out = codec_empty();
+    // `bad_pos` records the exact invalid digit index when `has_err` latches true.
+    initial .has_err = false;
+    initial .bad_pos = 0;
+    while i < ascii_hex.len && !has_err;
+    b0 = ascii_hex[i] else #outOfBounds -> 0;
+    b1 = ascii_hex[i + 1] else #outOfBounds -> 0;
+    match hex_digit_val(b0) {
+      #invalidHex -> {
+        has_err' = true;
+        bad_pos' = i;
+      },
+      h0 -> match hex_digit_val(b1) {
+        #invalidHex -> {
+          has_err' = true;
+          bad_pos' = i + 1;
+        },
+        h1 -> {
+          out' = out.push(bitOr(shl(h0, 4), h1));
+        },
+      },
+    };
+    i' = i + 2;
+  };
+  if st.has_err { codec_bad_encoding(st.bad_pos, "hex", "invalid hex digit") } else { st.out }
+};
+
+// --- 2. Strict RFC 4648 Base64 Codec ---
+
+/// Maps a 6-bit Base64 sextet (`0..=63`) to its RFC 4648 standard alphabet character via `ascii_str`.
+local b64_char(v: int[0..=63]) -> Utf8String {
+  // Alphabet: `0..=25 -> 'A'..'Z'`, `26..=51 -> 'a'..'z'`, `52..=61 -> '0'..'9'`,
+  // `62 -> '+'`, and `63 -> '/'`.
+  code = if v < 26 { 65 + v } else if v < 52 { 71 + v } else if v < 62 { v - 4 } else if v == 62 { 43 } else {
+    47
+  };
+  ascii_str(code)
+}
+
+/// Decodes a single RFC 4648 Base64 character byte to `0..=63`, or `#invalidB64` if outside alphabet.
+local b64_digit_val(b: int) -> int[0..=63] | #invalidB64 = if b is int[65..=90] {
+  bitAnd(b - 65, 63)
+} else if b is int[97..=122] { bitAnd(b - 71, 63) } else if b is int[48..=57] { bitAnd(b + 4, 63) } else {
+  match b { 43 -> 62, 47 -> 63, _ -> #invalidB64 }
+};
+
+/// Encodes `data` bytes into strict RFC 4648 Base64 with `=` padding to a 4-character boundary.
+base64_encode_bytes(data: [int]) -> Utf8String {
+  parts = loop {
+    initial i = 0;
+    initial .acc = empty_strs();
+    while i < data.len;
+    // Pack up to 3 input bytes (24 bits) into four 6-bit Base64 characters.
+    rem = data.len - i;
+    b0 = codec_get_u8(data, i);
+    b1 = if rem >= 2 { codec_get_u8(data, i + 1) } else { 0 };
+    b2 = if rem >= 3 { codec_get_u8(data, i + 2) } else { 0 };
+    triple = bitOr(bitOr(shl(b0, 16), shl(b1, 8)), b2);
+    c0 = b64_char(bitAnd(shr(triple, 18), 63));
+    c1 = b64_char(bitAnd(shr(triple, 12), 63));
+    c2 = if rem >= 2 { b64_char(bitAnd(shr(triple, 6), 63)) } else { "=" };
+    c3 = if rem >= 3 { b64_char(bitAnd(triple, 63)) } else { "=" };
+    acc' = acc.push(c0 ++ c1 ++ c2 ++ c3);
+    i' = i + 3;
+  }.acc;
+  join_chunks(parts)
+}
+
+/// Decodes one 4-character Base64 quantum `(c0, c1, c2, c3)`, appending 1..=3 bytes onto `out`.
+local b64_decode_quad(out: [int], c0: int, c1: int, c2: int, c3: int, is_last: bool) -> [int] | #invalidB64 {
+  // Trailing `==` (1 output byte) or `=` (2 output bytes) is permitted only on the final quantum.
+  pad2 = is_last && c2 == 61 && c3 == 61;
+  pad1 = is_last && c2 != 61 && c3 == 61;
+  match b64_digit_val(c0) {
+    #invalidB64 -> #invalidB64,
+    v0 -> match b64_digit_val(c1) {
+      #invalidB64 -> #invalidB64,
+      v1 -> {
+        v2_opt = if pad2 { 0 } else { b64_digit_val(c2) };
+        match v2_opt {
+          #invalidB64 -> #invalidB64,
+          v2 -> {
+            v3_opt = if pad2 || pad1 { 0 } else { b64_digit_val(c3) };
+            match v3_opt {
+              #invalidB64 -> #invalidB64,
+              v3 -> {
+                triple = bitOr(bitOr(shl(v0, 18), shl(v1, 12)), bitOr(shl(v2, 6), v3));
+                o1 = out.push(bitAnd(shr(triple, 16), 255));
+                o2 = if !pad2 { o1.push(bitAnd(shr(triple, 8), 255)) } else { o1 };
+                if !pad2 && !pad1 { o2.push(bitAnd(triple, 255)) } else { o2 }
+              },
+            }
+          },
+        }
+      },
+    },
+  }
+}
+
+/// Decodes strict RFC 4648 Base64 (length multiple of 4, valid alphabet & terminal `=` padding).
+base64_decode_bytes(enc: [int]) -> [int] | BadEncoding = if enc.len mod 4 != 0 {
+  codec_bad_encoding(enc.len, "base64", "length not a multiple of 4")
+} else {
+  st = loop {
+    initial i = 0;
+    initial .out = codec_empty();
+    initial .has_err = false;
+    initial .bad_pos = 0;
+    while i < enc.len && !has_err;
+    c0 = enc[i] else #outOfBounds -> 0;
+    c1 = enc[i + 1] else #outOfBounds -> 0;
+    c2 = enc[i + 2] else #outOfBounds -> 0;
+    c3 = enc[i + 3] else #outOfBounds -> 0;
+    match b64_decode_quad(out, c0, c1, c2, c3, i + 4 == enc.len) {
+      #invalidB64 -> {
+        has_err' = true;
+        bad_pos' = i;
+      },
+      next_out -> {
+        out' = next_out;
+      },
+    };
+    i' = i + 4;
+  };
+  if st.has_err { codec_bad_encoding(st.bad_pos, "base64", "invalid base64 alphabet or padding") } else {
+    st.out
+  }
+};
+
+// --- 3. RFC 8259 JSON String Escaping ---
+
+/// Escapes a single Unicode scalar `b` for RFC 8259 JSON string literals.
+///
+/// Rejects out-of-range code points and UTF-16 surrogates (`U+D800..=U+DFFF`) to `\\ufffd`,
+/// emits short escapes (`\"`, `\\`, `\n`, `\r`, `\t`), UTF-16 surrogate pairs for astral scalars
+/// (`U+10000..=U+10FFFF`), and `\uXXXX` for control/non-ASCII/bidi/noncharacter scalars.
+local json_escape_scalar(b: int) -> Utf8String = if b < 0 || b > 1114111 || b is int[55296..=57343] {
+  "\\ufffd"
+} else {
+  match b {
+    34 -> "\\\"",
+    92 -> "\\\\",
+    10 -> "\\n",
+    13 -> "\\r",
+    9 -> "\\t",
+    _ -> if b >= 65536 {
+      // Encode astral scalar `b >= 0x10000` as a UTF-16 high/low surrogate pair.
+      u = b - 65536;
+      hi = 55296 + bitAnd(shr(u, 10), 1023);
+      lo = 56320 + bitAnd(u, 1023);
+      "\\u" ++ u16_to_hex4(hi) ++ "\\u" ++ u16_to_hex4(lo)
+    } else if b < 32 || b >= 127 || text_escape_needed(b) {
+      // Control characters, DEL, and non-ASCII BMP scalars use canonical `\uXXXX`.
+      "\\u" ++ u16_to_hex4(b)
+    } else {
+      // Printable ASCII `32..=126` (excluding `"` and `\`) emits directly via `ascii_str`.
+      ascii_str(b)
+    },
+  }
+};
+
+/// Escapes an ASCII/Unicode scalar sequence for RFC 8259 JSON string literals in `O(N)`.
+json_escape_bytes(bs: [int]) -> Utf8String {
+  parts = loop {
+    initial i = 0;
+    initial .acc = empty_strs();
+    while i < bs.len;
+    b = bs[i] else #outOfBounds -> 0;
+    acc' = acc.push(json_escape_scalar(b));
+    i' = i + 1;
+  }.acc;
+  join_chunks(parts)
+}
+
+// --- 4. RFC 4180 CSV Row & Field Encoders ---
+
+/// Encodes one CSV field byte slice using delimiter `sep` and quote byte `quote`.
+///
+/// Wraps the field in `quote` delimiters and doubles internal `quote` characters whenever any byte
+/// triggers prelude `text_csv_needs_quote(b, sep, quote)`.
+csv_encode_field_bytes(field: [int], sep: int, quote: int) -> Utf8String {
+  // First pass: check whether any character forces RFC 4180 quoting.
+  needs_q = loop {
+    initial i = 0;
+    initial .q = false;
+    while i < field.len && !q;
+    b = field[i] else #outOfBounds -> 0;
+    q' = text_csv_needs_quote(b, sep, quote);
+    i' = i + 1;
+  }.q;
+  // Second pass: collect character fragments (doubling quotes inside quoted fields).
+  parts = loop {
+    initial i = 0;
+    initial .acc = empty_strs();
+    while i < field.len;
+    b = field[i] else #outOfBounds -> 0;
+    ch = safe_ascii_char(b);
+    acc' = acc.push(if needs_q && b == quote { ch ++ ch } else { ch });
+    i' = i + 1;
+  }.acc;
+  body = join_chunks(parts);
+  if needs_q {
+    qch = safe_ascii_char(quote);
+    qch ++ body ++ qch
+  } else { body }
+}
+
+/// Encodes an array of CSV field byte slices into a single delimited RFC 4180 row string.
+csv_encode_row_bytes(fields: [[int]], sep: int, quote: int) -> Utf8String {
+  sep_s = safe_ascii_char(sep);
+  parts = loop {
+    initial i = 0;
+    initial .acc = empty_strs();
+    while i < fields.len;
+    f = fields[i] else #outOfBounds -> codec_empty();
+    cell = csv_encode_field_bytes(f, sep, quote);
+    acc' = if i == 0 { acc.push(cell) } else { acc.push(sep_s).push(cell) };
+    i' = i + 1;
+  }.acc;
+  join_chunks(parts)
+}

@@ -1,0 +1,284 @@
+// LZMA1 range-coded chunk state machine (`libzed::codec::lzma2::chunk`, `PortCaps = []`).
+//
+// Decodes a complete LZMA1 range-coded chunk (`0x00` lead byte + 4-byte BE initial `code` +
+// literal/match/rep symbols up to `uncomp_len` + exact `code == 0` end-of-chunk verification).
+// Bundles range state `rc = (pos, range, code, probs)` and repeat queue `reps = (r0, r1, r2, r3)`
+// into compact tuples so every helper stays concise and cycle-free with `src.codec.lzma2`.
+
+import src.codec.crc.{codec_get_u8, codec_u32_be};
+
+import src.codec.lzma2.rc.{
+  lz_dec_bit_raw,
+  lz_dec_dist_raw,
+  lz_dec_len_raw,
+  lz_dec_literal_raw,
+  lz_rc_norm_raw,
+};
+
+/// Appends `mlen` bytes copied from 0-based backward distance `dist` (`acc.len - dist - 1`).
+///
+/// Copies one byte per step so overlapping LZ77 runs (`dist + 1 < mlen`) repeat accurately.
+local lz_copy_dict(out: [int], dist: int, mlen: int) -> [int] = loop {
+  initial k = 0;
+  initial .acc = out;
+  while k < mlen;
+  acc' = acc.push(codec_get_u8(acc, acc.len - dist - 1));
+  k' = k + 1;
+}.acc;
+
+/// Decodes a new `(length, distance)` match, rotates `(r0..r3) -> (dist, r0, r1, r2)`, and steps state.
+///
+/// Returns `(next_rc, next_out, next_state, next_reps, ok)` (`ok == false` on error).
+local lz_step_match(
+  data: [int],
+  end_pos: int,
+  rc: (int, int, int, [int]),
+  out: [int],
+  state: int,
+  reps: (int, int, int, int),
+  pos_state: int,
+  dict_start: int,
+  target_len: int,
+) -> ((int, int, int, [int]), [int], int, (int, int, int, int), bool) {
+  // Decode match length (`base = 819`) followed by length-conditioned distance.
+  match lz_dec_len_raw(data, end_pos, rc, 819, pos_state) {
+    #badXz -> (rc, out, state, reps, false),
+    lp -> match lz_dec_dist_raw(data, end_pos, lp[0], lp[1]) {
+      #badXz -> (rc, out, state, reps, false),
+      dp -> {
+        mlen = lp[1];
+        dist = dp[1];
+        // Reject out-of-dictionary distances and matches overflowing `target_len`.
+        if dist >= out.len - dict_start || out.len + mlen > target_len {
+          (dp[0], out, state, reps, false)
+        } else {
+          // Copy matched span and shift `(dist, r0, r1, r2)` into the LRU repeat distance queue.
+          nout = lz_copy_dict(out, dist, mlen);
+          // LZMA1 match state transition: literal states `0..6 -> 7`, match/rep states `7..11 -> 10`.
+          nstate = if state < 7 { 7 } else { 10 };
+          (dp[0], nout, nstate, (dist, reps[0], reps[1], reps[2]), true)
+        }
+      },
+    },
+  }
+}
+
+/// Finishes a repeated-distance match (`reps[0]`) by decoding its length from `probs[1333..]`.
+///
+/// Copies `mlen` bytes from `reps[0]` and transitions LZMA1 state to `8` (from literal) or `11`.
+local lz_finish_rep(
+  data: [int],
+  end_pos: int,
+  rc: (int, int, int, [int]),
+  out: [int],
+  state: int,
+  reps: (int, int, int, int),
+  pos_state: int,
+  dict_start: int,
+  target_len: int,
+) -> ((int, int, int, [int]), [int], int, (int, int, int, int), bool) {
+  // Decode repeat match length (`base = 1333`), validate bounds, and copy from distance `reps[0]`.
+  match lz_dec_len_raw(data, end_pos, rc, 1333, pos_state) {
+    #badXz -> (rc, out, state, reps, false),
+    lp -> {
+      mlen = lp[1];
+      if reps[0] >= out.len - dict_start || out.len + mlen > target_len {
+        // Reject out-of-dictionary repeat offset or match extending past chunk `target_len`.
+        (lp[0], out, state, reps, false)
+      } else {
+        // Copy `mlen` bytes at `reps[0]` and transition state `0..6 -> 8`, `7..11 -> 11`.
+        nout = lz_copy_dict(out, reps[0], mlen);
+        nstate = if state < 7 { 8 } else { 11 };
+        (lp[0], nout, nstate, reps, true)
+      }
+    },
+  }
+}
+
+/// Dispatches an LZMA1 repeated-distance symbol (`isRepG0`, `isRep0Long`, `isRepG1`, `isRepG2`).
+///
+/// Short-rep (`isRepG0 == 0 && isRep0Long == 0`) copies 1 byte at `reps[0]` (state `9`/`11`); all
+/// other branches rotate the chosen repeat distance to slot 0 and invoke `lz_finish_rep`.
+local lz_step_rep(
+  data: [int],
+  end_pos: int,
+  rc: (int, int, int, [int]),
+  out: [int],
+  state: int,
+  reps: (int, int, int, int),
+  pos_state: int,
+  dict_start: int,
+  target_len: int,
+) -> ((int, int, int, [int]), [int], int, (int, int, int, int), bool) {
+  // `isRepG0` at `204 + state` selects `rep0` (0) vs `rep1..rep3` (1).
+  match lz_dec_bit_raw(data, end_pos, rc, 204 + state) {
+    #badXz -> (rc, out, state, reps, false),
+    g0 -> if g0[1] == 0 {
+      // `isRep0Long` at `240 + state*16 + pos_state`: `0` = 1-byte short rep, `1` = long rep0.
+      match lz_dec_bit_raw(data, end_pos, g0[0], 240 + state * 16 + pos_state) {
+        #badXz -> (rc, out, state, reps, false),
+        r0l -> if r0l[1] == 0 {
+          if reps[0] >= out.len - dict_start || out.len >= target_len {
+            // Short-rep offset points before dictionary start or chunk is already full.
+            (r0l[0], out, state, reps, false)
+          } else {
+            // Copy single byte at `reps[0]` and transition state `0..6 -> 9`, `7..11 -> 11`.
+            b = codec_get_u8(out, out.len - reps[0] - 1);
+            ns = if state < 7 { 9 } else { 11 };
+            (r0l[0], out.push(b), ns, reps, true)
+          }
+        } else { lz_finish_rep(data, end_pos, r0l[0], out, state, reps, pos_state, dict_start, target_len) },
+      }
+    } else {
+      // `isRepG1` at `216 + state` selects `rep1` (0) vs `rep2`/`rep3` (1).
+      match lz_dec_bit_raw(data, end_pos, g0[0], 216 + state) {
+        #badXz -> (rc, out, state, reps, false),
+        g1 -> if g1[1] == 0 {
+          // Promote `rep1` to `rep0` while preserving relative order of `(rep0, rep2, rep3)`.
+          r_rot = (reps[1], reps[0], reps[2], reps[3]);
+          lz_finish_rep(data, end_pos, g1[0], out, state, r_rot, pos_state, dict_start, target_len)
+        } else {
+          // `isRepG2` at `228 + state` selects `rep2` (0) vs `rep3` (1).
+          match lz_dec_bit_raw(data, end_pos, g1[0], 228 + state) {
+            #badXz -> (rc, out, state, reps, false),
+            g2 -> {
+              // Promote `rep2` or `rep3` to `rep0` and shift earlier distances right by one.
+              r_rot = if g2[1] == 0 { (reps[2], reps[0], reps[1], reps[3]) } else {
+                (reps[3], reps[0], reps[1], reps[2])
+              };
+              lz_finish_rep(data, end_pos, g2[0], out, state, r_rot, pos_state, dict_start, target_len)
+            },
+          }
+        },
+      }
+    },
+  }
+}
+
+/// Decodes one LZMA1 literal byte using previous-byte and dictionary-alignment context.
+///
+/// Updates the LZMA1 state (`0..3 -> 0`, `4..9 -> state - 3`, `10..11 -> state - 6`).
+local lz_step_literal(
+  data: [int],
+  end_pos: int,
+  rc: (int, int, int, [int]),
+  out: [int],
+  state: int,
+  reps: (int, int, int, int),
+  dict_start: int,
+  lp_mask: int,
+  lc_s: int[0..],
+  lc_r: int[0..],
+) -> ((int, int, int, [int]), [int], int, (int, int, int, int), bool) {
+  // Select literal sub-table `((pos & lp_mask) << lc) + (prev >> (8 - lc))`.
+  prev = if out.len <= dict_start { 0 } else { codec_get_u8(out, out.len - 1) };
+  lstate = shl(bitAnd(out.len - dict_start, lp_mask), lc_s) + shr(prev, lc_r);
+  mb = if state >= 7 && reps[0] < out.len - dict_start { codec_get_u8(out, out.len - reps[0] - 1) } else {
+    0
+  };
+  match lz_dec_literal_raw(data, end_pos, rc, 1847 + lstate * 768, state >= 7, mb) {
+    #badXz -> (rc, out, state, reps, false),
+    lit -> {
+      ns = if state < 4 { 0 } else if state < 10 { state - 3 } else { state - 6 };
+      (lit[0], out.push(lit[1]), ns, reps, true)
+    },
+  }
+}
+
+/// Decodes one LZMA1 symbol (`isMatch` -> literal vs `isRep` -> match or repeated distance).
+local lz_step_symbol(
+  data: [int],
+  end_pos: int,
+  rc: (int, int, int, [int]),
+  out: [int],
+  state: int,
+  reps: (int, int, int, int),
+  dict_start: int,
+  target_len: int,
+  pb_mask: int,
+  lp_mask: int,
+  lc_s: int[0..],
+  lc_r: int[0..],
+) -> ((int, int, int, [int]), [int], int, (int, int, int, int), bool) {
+  ps = bitAnd(out.len - dict_start, pb_mask);
+  // `isMatch` at `state*16 + ps`: `0` = literal byte, `1` = match or repeated distance.
+  match lz_dec_bit_raw(data, end_pos, rc, state * 16 + ps) {
+    #badXz -> (rc, out, state, reps, false),
+    b0 -> if b0[1] == 0 {
+      lz_step_literal(data, end_pos, b0[0], out, state, reps, dict_start, lp_mask, lc_s, lc_r)
+    } else {
+      // `isRep` at `192 + state`: `0` = fresh match, `1` = repeated distance.
+      match lz_dec_bit_raw(data, end_pos, b0[0], 192 + state) {
+        #badXz -> (rc, out, state, reps, false),
+        b1 -> if b1[1] == 0 {
+          lz_step_match(data, end_pos, b1[0], out, state, reps, ps, dict_start, target_len)
+        } else { lz_step_rep(data, end_pos, b1[0], out, state, reps, ps, dict_start, target_len) },
+      }
+    },
+  }
+}
+
+/// Decodes one LZMA1 range-coded chunk and validates leading `0x00` plus trailing `code == 0`.
+///
+/// Returns `(next_probs, next_out, next_state, next_reps)` or `#badXz` on framing/range failure.
+lz_decode_chunk_raw(
+  data: [int],
+  c_pos: int[0..],
+  c_len: int[0..],
+  uncomp_len: int[0..],
+  lc: int,
+  lp: int,
+  pb: int,
+  probs_in: [int],
+  out_in: [int],
+  dict_start: int,
+  st_in: int,
+  reps_in: (int, int, int, int),
+) -> ([int], [int], int, (int, int, int, int))
+  | #badXz = // Every range-coded LZMA1 chunk starts with `0x00` followed by a 4-byte big-endian `code`.
+if c_len < 5 || c_pos + c_len > data.len || codec_get_u8(data, c_pos) != 0 { #badXz } else {
+  end_pos = c_pos + c_len;
+  target_len = out_in.len + uncomp_len;
+  // Precompute masks and non-negative shift amounts from LZMA1 properties `(lc, lp, pb)`.
+  pb_mask = shl(1, max(0, pb)) - 1;
+  lp_mask = shl(1, max(0, lp)) - 1;
+  lc_s = if lc >= 0 { lc } else { 0 };
+  lc_rem = 8 - lc;
+  lc_r = if lc_rem >= 0 { lc_rem } else { 0 };
+  rc0 = (c_pos + 5, 4294967295, codec_u32_be(data, c_pos + 1), probs_in);
+  // Decode LZMA1 symbols until `out.len` reaches `target_len` or an error stops the chunk.
+  fin = loop {
+    initial .rc = rc0;
+    initial .out = out_in;
+    initial .state = st_in;
+    initial .reps = reps_in;
+    initial .ok = true;
+    while out.len < target_len && ok;
+    step = lz_step_symbol(
+      data,
+      end_pos,
+      rc,
+      out,
+      state,
+      reps,
+      dict_start,
+      target_len,
+      pb_mask,
+      lp_mask,
+      lc_s,
+      lc_r,
+    );
+    rc' = step[0];
+    out' = step[1];
+    state' = step[2];
+    reps' = step[3];
+    ok' = step[4];
+  };
+  if !fin.ok { #badXz } else {
+    // Final renormalization must consume the exact chunk length and leave `code == 0`.
+    match lz_rc_norm_raw(data, end_pos, fin.rc[0], fin.rc[1], fin.rc[2]) {
+      #badXz -> #badXz,
+      nr -> if nr[2] != 0 || nr[0] != end_pos { #badXz } else { (fin.rc[3], fin.out, fin.state, fin.reps) },
+    }
+  }
+};
