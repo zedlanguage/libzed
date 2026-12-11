@@ -348,7 +348,7 @@ type TimerEntry = eop_tc.TimerEntry;
 /// Result of hanging-clock detection (`#progressing | #idle | #clockHang`).
 type HangCheck = eop_tc.HangCheck;
 
-/// Deterministic programmable virtual clock backed by a stable radix-sorted timer queue.
+/// Deterministic programmable virtual clock backed by a Bentley-Saxe logarithmic sorted-run queue.
 type TestClock = eop_tc.TestClock;
 
 /// Deterministic `SplitMix64` PRNG with hostile constant-output mode.
@@ -375,10 +375,10 @@ test_clock_pending = eop_tc.test_clock_pending;
 /// Peeks earliest scheduled timer timestamp or `#none`.
 test_clock_peek_next_ms = eop_tc.test_clock_peek_next_ms;
 
-/// Schedules a timer at absolute timestamp `fire_at_ms` in `O(log n)`.
+/// Schedules a timer at absolute timestamp `fire_at_ms` in `O(1)` amortized (`O(log n)` worst-case merge).
 test_clock_schedule_at = eop_tc.test_clock_schedule_at;
 
-/// Schedules a timer `delay_ms` after `now_ms` in `O(log n)`.
+/// Schedules a timer `delay_ms` after `now_ms` in `O(1)` amortized (`O(log n)` worst-case merge).
 test_clock_schedule_after = eop_tc.test_clock_schedule_after;
 
 /// Advances virtual time instantaneously by `delta_ms` and fires due timers in order.

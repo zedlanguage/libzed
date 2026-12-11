@@ -3,8 +3,8 @@
 //
 // Provides:
 // - `O(V + E)` FIFO Kahn topological dependency resolution with fail-closed diagnostics for
-//   `#missingProvider(key)`, `#ambiguousProvider(key)`, and `#cyclicDependency(path)` (shortest
-//   directed dependency cycle extracted via `src.algo.graph.shortest_cycle`).
+//   `#missingProvider(key)`, `#ambiguousProvider(key)`, and `#cyclicDependency(path)` (canonical
+//   directed dependency cycle through the smallest cyclic layer via `src.algo.graph.shortest_cycle`).
 // - Deterministic `O(V + E)` iterative ASCII dependency-tree visualization (`wire_render_tree`) with
 //   shared-node deduplication so diamond DAGs never expand exponentially.
 // - Typed external configuration parsing (`parse_config_env`, `parse_config_lines`) and schema-driven
@@ -16,7 +16,7 @@ import src.core.ds.{fill_bools};
 
 import src.sys.fs.paths.{fs_str_to_u8};
 
-import src.text.text.{ascii_u8_to_str, dec_u8_to_int, join_str, repeat_str, u8_index_of, u8_trim_ascii};
+import src.text.text.{dec_u8_to_int, join_str, repeat_str};
 
 // --- 1. Declarative Service Dependency Graph (`WireGraph` / `LayerSpec`) ---
 
@@ -69,20 +69,23 @@ wire_layer(name: Utf8String, provides: Utf8String, requires: [Utf8String]) -> La
 /// Creates an empty `WireGraph`.
 wire_graph_new() -> WireGraph = WireGraph(layers: [], provider_of: Map(), ambiguous_keys: []);
 
-/// Registers `spec` in `g` (`O(1)` amortized); duplicate `provides` keys trigger `#ambiguousProvider`.
+/// Registers `spec` in `g` (`O(1)` amortized); duplicate non-empty `provides` trigger `#ambiguousProvider`.
 ///
-/// Structural guard ensures `g` is passed owned so Perceus mutates `layers`/`provider_of` at `RC = 1`.
-wire_add_layer(g: WireGraph, spec: LayerSpec) -> WireGraph = if len(spec.provides) == 0 { g } else {
+/// Layers with empty `provides` (`""`, e.g., root application consumers) are still registered so their
+/// `requires` are validated fail-closed during `wire_resolve`.
+wire_add_layer(g: WireGraph, spec: LayerSpec) -> WireGraph {
   layers = g.layers;
   prov = g.provider_of;
   amb = g.ambiguous_keys;
   id = layers.len;
   key = spec.provides;
   next_layers = layers.push(spec);
-  if prov.contains(key) {
+  if len(key) == 0 {
+    WireGraph(layers: next_layers, provider_of: prov, ambiguous_keys: amb)
+  } else if prov.contains(key) {
     WireGraph(layers: next_layers, provider_of: prov, ambiguous_keys: amb.push(key))
   } else { WireGraph(layers: next_layers, provider_of: prov.set(key, id), ambiguous_keys: amb) }
-};
+}
 
 /// Resolves every `requires` key into flat dependency edges (`O(V + E)`), failing on missing providers.
 ///
@@ -179,7 +182,7 @@ local wire_kahn_order(n: int[0..], offsets: [int], targets: [int], indeg0: [int]
   }.order
 }
 
-/// Extracts the canonical shortest dependency cycle (`[A, B, ..., A]`) in `O(V + E)` when cyclic.
+/// Extracts the canonical cycle through the smallest cyclic layer (`[A, B, ..., A]`) in `O(V + E)`.
 local wire_cycle_names(g: WireGraph, req_srcs: [int], req_dsts: [int]) -> [Utf8String] {
   n = g.layers.len;
   // Reverse `provider -> dependent` into `dependent -> provider` so path reads "A requires B requires A".
@@ -334,20 +337,23 @@ parse_config_env(pairs: [(Utf8String, Utf8String)]) -> Utf8String ->? Utf8String
   };
 }.m;
 
-/// Parses `"KEY=VALUE"` lines into a raw key-value map, trimming ASCII whitespace and ignoring blanks/`#`.
+/// Parses `"KEY=VALUE"` lines into a raw key-value map, preserving full UTF-8 and ignoring blanks/`#`.
 parse_config_lines(lines: [Utf8String]) -> Utf8String ->? Utf8String = loop i {
   initial .m: Utf8String ->? Utf8String = Map();
   while i < lines.len;
   raw_line = lines[i] else #outOfBounds -> "";
-  bs = u8_trim_ascii(fs_str_to_u8(raw_line));
-  if bs.len > 0 && (bs[0] else #outOfBounds -> 0) != 35 {
-    // Split on first `'='` (`61`); skip malformed lines lacking a non-empty key.
-    eq_pos = u8_index_of(bs, 61) else #notFound -> -1;
-    if eq_pos > 0 {
-      k_bs = u8_trim_ascii(bs.slice(0, eq_pos));
-      v_bs = u8_trim_ascii(bs.slice(eq_pos + 1, bs.len));
-      if k_bs.len > 0 {
-        m' = m.set(ascii_u8_to_str(k_bs), ascii_u8_to_str(v_bs));
+  trimmed = raw_line.trim();
+  if trimmed.byte_len > 0 && (trimmed.byte_at(0) else #outOfBounds -> 0) != 35 {
+    // Split on `'='` while preserving any subsequent `'='` inside values and full UTF-8 scalars.
+    parts = trimmed.split("=");
+    if parts.len >= 2 {
+      k_str = (parts[0] else #outOfBounds -> "").trim();
+      v_raw = if parts.len == 2 {
+        parts[1] else #outOfBounds -> ""
+      } else { join_str(parts.slice(1, parts.len), "=") };
+      v_str = v_raw.trim();
+      if k_str.byte_len > 0 {
+        m' = m.set(k_str, v_str);
       };
     };
   };
@@ -414,8 +420,9 @@ bind_config(specs: [ConfigFieldSpec], env: Utf8String ->? Utf8String) -> BoundCo
           err' = #intOutOfRange(key: k, val: v, min_val: lo, max_val: hi);
         },
         parsed -> {
+          already = vals.contains(sp.key);
           vals' = vals.set(sp.key, parsed);
-          cnt' = cnt + 1;
+          cnt' = cnt + (if already then 0 else 1);
         },
       },
     };

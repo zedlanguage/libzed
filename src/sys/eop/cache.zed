@@ -41,6 +41,7 @@ struct SingleflightCache {
   flight_index: int ->? int,
   flight_active: [bool],
   flight_waiters: [[int]],
+  free_flight_slots: [int],
   in_flight_count: int[0..],
   // Observable metrics.
   hits: int[0..],
@@ -75,9 +76,17 @@ local sf_next_pow2(n: int) -> int[16..] = loop {
 }.p;
 
 /// Strictly `O(1)` zero-allocation integer key mixer returning a bucket index in `0..=mask`.
+///
+/// Mixes the sign bit via ZigZag encoding so `-k` and `+k` map to distinct buckets while keeping all
+/// intermediates inside small-int bounds (zero BigInt allocation even for large 64-bit keys).
 sf_hash_slot_o1(key: int, mask: int[0..]) -> int[0..] {
-  h = bitXor(abs(key) * 2654435761 + 17, shr(abs(key), 13));
-  max(0, bitAnd(abs(h), mask))
+  sign_bit = if key < 0 then 1 else 0;
+  mag = if key < 0 then -(key + 1) else key;
+  lo = bitAnd(mag, 536870911);
+  hi = bitAnd(shr(mag, 29), 536870911);
+  u = bitXor(lo * 2 + sign_bit, hi);
+  h = bitXor(bitAnd(u, 536870911) * 2654435761 + 17, shr(u, 13));
+  max(0, bitAnd(h, mask))
 }
 
 /// Tail-recursive zero-allocation linear probe returning `slot_id >= 0` or `#notFound`.
@@ -244,6 +253,7 @@ sf_cache_new(max_entries: int[1..], default_ttl_ms: int[1..]) -> SingleflightCac
     flight_index: Map(),
     flight_active: [],
     flight_waiters: empty_w,
+    free_flight_slots: [],
     in_flight_count: 0,
     hits: 0,
     misses: 0,
@@ -267,6 +277,26 @@ sf_cache_peek_o1(c: SingleflightCache, key: int, now_ms: int[0..]) -> int | #mis
   }
 };
 
+/// Closes the active in-flight entry for `key`, recycling its slot and returning `(cache, waiters)`.
+local sf_close_flight(c: SingleflightCache, key: int) -> (
+  SingleflightCache,
+  [int],
+) = match c.flight_index.get(key) {
+  #notFound -> (c, []),
+  fid -> {
+    ws = c.flight_waiters[fid] else #outOfBounds -> [];
+    empty_row: [int] = [];
+    next_c = c with {
+      flight_index = c.flight_index.remove(key),
+      flight_active = sf_set_b(c.flight_active, fid, false),
+      flight_waiters = sf_set_iv(c.flight_waiters, fid, empty_row),
+      free_flight_slots = c.free_flight_slots.push(fid),
+      in_flight_count = max(0, c.in_flight_count - 1),
+    };
+    (next_c, ws)
+  },
+};
+
 /// Stores `(key, value)` with expiry `now_ms + effective_ttl` in `O(1)` amortized, evicting LRU if full.
 sf_cache_put(
   c: SingleflightCache,
@@ -275,13 +305,14 @@ sf_cache_put(
   now_ms: int[0..],
   ttl_ms: int[0..],
 ) -> SingleflightCache {
-  eff_ttl = if ttl_ms > 0 then ttl_ms else c.default_ttl_ms;
+  cb = sf_close_flight(c, key)[0];
+  eff_ttl = if ttl_ms > 0 then ttl_ms else cb.default_ttl_ms;
   exp = now_ms + eff_ttl;
-  mask = max(0, c.ht.len - 1);
+  mask = max(0, cb.ht.len - 1);
   start = sf_hash_slot_o1(key, mask);
-  match sf_ht_find_rec(c.ht, c.keys, mask, key, start, 0) {
+  match sf_ht_find_rec(cb.ht, cb.keys, mask, key, start, 0) {
     #notFound -> {
-      c0 = if c.live_count >= c.max_entries { sf_evict_lru_tail(c) } else { c };
+      c0 = if cb.live_count >= cb.max_entries { sf_evict_lru_tail(cb) } else { cb };
       // Rehash if load would exceed 50% (preserving `O(1)` average probe chains).
       ht0 = if (c0.live_count + 1) * 2 >= c0.ht.len {
         sf_ht_rehash(c0.keys, c0.alive, sf_next_pow2(c0.ht.len * 2))
@@ -324,7 +355,7 @@ sf_cache_put(
       }
     },
     sid -> {
-      c1 = c with { vals = sf_set_i(c.vals, sid, value), expires_at = sf_set_i(c.expires_at, sid, exp) };
+      c1 = cb with { vals = sf_set_i(cb.vals, sid, value), expires_at = sf_set_i(cb.expires_at, sid, exp) };
       sf_touch_slot(c1, sid)
     },
   }
@@ -349,7 +380,20 @@ sf_cache_acquire(c: SingleflightCache, key: int, caller_id: int, now_ms: int[0..
   } else {
     // Cold or expired: coalesce onto an existing active flight or elect this caller as sole leader.
     match c.flight_index.get(key) {
-      #notFound -> {
+      #notFound -> if c.free_flight_slots.len > 0 {
+        popped = match c.free_flight_slots.pop() { #empty -> ([], 0), p -> p };
+        fid = max(0, popped[1]);
+        next_c = c with {
+          flight_index = c.flight_index.set(key, fid),
+          flight_active = sf_set_b(c.flight_active, fid, true),
+          flight_waiters = sf_set_iv(c.flight_waiters, fid, [caller_id]),
+          free_flight_slots = popped[0],
+          in_flight_count = c.in_flight_count + 1,
+          misses = c.misses + 1,
+          upstream_fetches = c.upstream_fetches + 1,
+        };
+        (next_c, #fetchLeader(flight_id: fid))
+      } else {
         fid = c.flight_waiters.len;
         next_c = c with {
           flight_index = c.flight_index.set(key, fid),
@@ -376,25 +420,6 @@ sf_cache_acquire(c: SingleflightCache, key: int, caller_id: int, now_ms: int[0..
   }
 }
 
-/// Closes the active in-flight entry for `key`, returning `(updated_cache, all_waiter_ids)`.
-local sf_close_flight(c: SingleflightCache, key: int) -> (
-  SingleflightCache,
-  [int],
-) = match c.flight_index.get(key) {
-  #notFound -> (c, []),
-  fid -> {
-    ws = c.flight_waiters[fid] else #outOfBounds -> [];
-    empty_row: [int] = [];
-    next_c = c with {
-      flight_index = c.flight_index.remove(key),
-      flight_active = sf_set_b(c.flight_active, fid, false),
-      flight_waiters = sf_set_iv(c.flight_waiters, fid, empty_row),
-      in_flight_count = max(0, c.in_flight_count - 1),
-    };
-    (next_c, ws)
-  },
-};
-
 /// Completes a singleflight fetch for `key`, caching `value` with TTL and returning all coalesced waiters.
 sf_cache_complete(
   c: SingleflightCache,
@@ -403,8 +428,8 @@ sf_cache_complete(
   now_ms: int[0..],
   ttl_ms: int[0..],
 ) -> (SingleflightCache, [int]) {
-  c1 = sf_cache_put(c, key, value, now_ms, ttl_ms);
-  sf_close_flight(c1, key)
+  (c0, ws) = sf_close_flight(c, key);
+  (sf_cache_put(c0, key, value, now_ms, ttl_ms), ws)
 }
 
 /// Aborts an in-flight fetch for `key` without caching any value, releasing all waiting callers.

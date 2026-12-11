@@ -13,7 +13,7 @@ import src.sys.eop.schedule.{Schedule, sched_step};
 // --- 1. Deterministic Milli-Token `RateLimiter` (`O(1)`) ---
 
 /// Admission verdict emitted by `rate_limiter_try_acquire`.
-type RateLimitDecision = #allowed | #rateLimited(retry_after_ms: int[0..]);
+type RateLimitDecision = #allowed | #rateLimited(retry_after_ms: int[0..]) | #exceedsCapacity;
 
 /// Exact integer token-bucket rate limiter (`1` token = `1000` milli-tokens so `1 token/sec * 1 ms = 1`).
 struct RateLimiter {
@@ -103,29 +103,41 @@ rate_limiter_can_acquire_o1(
 );
 
 /// Attempts to consume `cost` tokens at `now_ms`, returning `(next_limiter, decision)` in `O(1)`.
+///
+/// Fails closed with `#exceedsCapacity` when `cost > rl.capacity` so callers never livelock waiting for
+/// an impossible token budget.
 rate_limiter_try_acquire(rl: RateLimiter, now_ms: int[0..], cost: int[1..]) -> (
   RateLimiter,
   RateLimitDecision,
 ) {
   avail_m = rl_refilled_milli(rl, now_ms);
   next_ts = max(rl.last_refill_ms, now_ms);
-  need_m = cost * 1000;
-  if avail_m >= need_m {
-    next_rl = rl with {
-      tokens_milli = max(0, avail_m - need_m),
-      last_refill_ms = next_ts,
-      allowed_count = rl.allowed_count + 1,
-    };
-    (next_rl, #allowed)
-  } else {
-    deficit = need_m - avail_m;
-    retry_ms = max(1, (deficit + rl.refill_per_sec - 1) div rl.refill_per_sec);
+  if cost > rl.capacity {
     next_rl = rl with {
       tokens_milli = avail_m,
       last_refill_ms = next_ts,
       rejected_count = rl.rejected_count + 1,
     };
-    (next_rl, #rateLimited(retry_after_ms: retry_ms))
+    (next_rl, #exceedsCapacity)
+  } else {
+    need_m = cost * 1000;
+    if avail_m >= need_m {
+      next_rl = rl with {
+        tokens_milli = max(0, avail_m - need_m),
+        last_refill_ms = next_ts,
+        allowed_count = rl.allowed_count + 1,
+      };
+      (next_rl, #allowed)
+    } else {
+      deficit = need_m - avail_m;
+      retry_ms = max(1, (deficit + rl.refill_per_sec - 1) div rl.refill_per_sec);
+      next_rl = rl with {
+        tokens_milli = avail_m,
+        last_refill_ms = next_ts,
+        rejected_count = rl.rejected_count + 1,
+      };
+      (next_rl, #rateLimited(retry_after_ms: retry_ms))
+    }
   }
 }
 

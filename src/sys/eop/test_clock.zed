@@ -1,11 +1,12 @@
 // Programmable deterministic virtual `TestClock`, `TestRandom`, and composable `TestAspect`
 // descriptors (`libzed::sys::eop::test_clock`, `PortCaps = []`).
 //
-// - `TestClock`: lazy stable-radix-sorted timer queue (`src.core.ds.radix_sort_pairs`) ordered by
-//   `(fire_at_ms, timer_id)` so scheduling is `O(1)` amortized, batch firing `n` timers is `O(n)`
-//   linear work & memory, `test_clock_adjust` advances virtual time instantaneously (24 hours in
-//   `0 ms` wall time), and `test_clock_detect_hang` fails closed when blocked waiters exist with
-//   zero advanceable deadlines.
+// - `TestClock`: Bentley-Saxe logarithmic sorted-run priority queue (`src.core.ds.radix_sort_pairs` +
+//   geometrically decreasing sorted runs `|r_{k-1}| > |r_k|`) ordered by `(fire_at_ms, timer_id)` so
+//   scheduling is `O(1)` amortized, batch flushes are `O(n)`, interleaved `test_clock_adjust` is worst-case
+//   `O(k log n)` (strictly `O(n log n)` total across any schedule/adjust interleaving, zero `O(n^2)`),
+//   virtual time advances instantaneously (24 hours in `0 ms` wall time), and `test_clock_detect_hang` fails
+//   closed when blocked waiters exist with zero advanceable deadlines.
 // - `TestRandom`: seeded `SplitMix64` PRNG (`src.core.hash`) + hostile constant-RNG mode.
 // - `TestAspect`: composable descriptors (`#timeout`, `#repeatN`, `#flakyRetry`, `#seeded`,
 //   `#hostileClockBackwards`, `#hostileConstRng`) folded cleanly into `TestRunConfig`.
@@ -14,7 +15,7 @@ import src.core.ds.{iota_ints, radix_sort_pairs};
 
 import src.core.hash.{SplitMix64, prng_new, prng_next, prng_range, prng_split};
 
-// --- 1. Programmable Deterministic Virtual `TestClock` (Stable Radix-Sorted Queue) ---
+// --- 1. Programmable Deterministic Virtual `TestClock` (Logarithmic Sorted-Run Queue) ---
 
 /// Fired timer notification emitted by `test_clock_adjust` in strict `(fire_at_ms, id)` order.
 struct TimerEntry { id: int[0..], fire_at_ms: int[0..], tag: int }
@@ -22,14 +23,15 @@ struct TimerEntry { id: int[0..], fire_at_ms: int[0..], tag: int }
 /// Result of hanging-clock detection over pending timers and blocked waiters.
 type HangCheck = #progressing(next_fire_ms: int[0..]) | #idle | #clockHang(blocked_waiters: int[1..]);
 
-/// Deterministic virtual clock backed by a sorted front queue plus an `O(1)` staging buffer
-/// flushed stably in `O(n)` via `radix_sort_pairs` (preserving exact `(fire_at_ms, id)` order).
+/// Deterministic virtual clock backed by Bentley-Saxe logarithmic sorted runs (`<= log2(N) + 1` runs)
+/// plus an `O(1)` staging buffer flushed stably via `radix_sort_pairs` (`O(n log n)` worst-case).
 struct TestClock {
   local _tag: #testClock = #testClock,
   now_ms: int[0..],
   next_timer_id: int[0..],
-  sorted: [TimerEntry],
-  sorted_head: int[0..],
+  runs: [[TimerEntry]],
+  heads: [int],
+  live_sorted: int[0..],
   pending: [TimerEntry],
   pending_min_ms: int[0..],
   fired_count: int[0..],
@@ -38,6 +40,11 @@ struct TestClock {
 
 /// Fallback empty `TimerEntry` used strictly in unreachable `#outOfBounds` arms.
 local empty_timer() -> TimerEntry = TimerEntry(id: 0, fire_at_ms: 0, tag: 0);
+
+/// Bounds-checked Perceus `RC = 1` in-place `int` update.
+local tc_set_i(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
 
 /// Strict total order on timers: earlier `fire_at_ms` first, breaking ties by smaller `id`.
 local timer_less(a: TimerEntry, b: TimerEntry) -> bool = a.fire_at_ms < b.fire_at_ms
@@ -60,62 +67,129 @@ local sort_pending_timers(pending: [TimerEntry]) -> [TimerEntry] = if pending.le
   }.out
 };
 
-/// Merges two ascending timer slices (`a[a_head..]` and `b`) in `O(|a| + |b|)` time and memory.
-local merge_sorted_timers(a: [TimerEntry], a_head: int[0..], b: [TimerEntry]) -> [TimerEntry] = if a_head
-  >= a.len { b } else if b.len == 0 {
-  if a_head == 0 { a } else { a.slice(a_head, a.len) }
-} else {
-  loop {
-    initial ia = a_head;
-    initial ib = 0;
-    initial .out: [TimerEntry] = [];
-    while ia < a.len || ib < b.len;
-    if ia >= a.len {
-      out' = out.push(b[ib] else #outOfBounds -> empty_timer());
-      ib' = ib + 1;
-    } else if ib >= b.len {
-      out' = out.push(a[ia] else #outOfBounds -> empty_timer());
+/// Merges two ascending timer slices `a[ah..]` and `b[bh..]` in `O(|a| + |b|)`.
+local merge_run_slices(a: [TimerEntry], ah: int, b: [TimerEntry], bh: int) -> [TimerEntry] = loop {
+  initial ia = max(0, ah);
+  initial ib = max(0, bh);
+  initial .out: [TimerEntry] = [];
+  while ia < a.len || ib < b.len;
+  if ia >= a.len {
+    out' = out.push(b[ib] else #outOfBounds -> empty_timer());
+    ib' = ib + 1;
+  } else if ib >= b.len {
+    out' = out.push(a[ia] else #outOfBounds -> empty_timer());
+    ia' = ia + 1;
+  } else {
+    ta = a[ia] else #outOfBounds -> empty_timer();
+    tb = b[ib] else #outOfBounds -> empty_timer();
+    if timer_less(ta, tb) {
+      out' = out.push(ta);
       ia' = ia + 1;
     } else {
-      ta = a[ia] else #outOfBounds -> empty_timer();
-      tb = b[ib] else #outOfBounds -> empty_timer();
-      if timer_less(ta, tb) {
-        out' = out.push(ta);
-        ia' = ia + 1;
-      } else {
-        out' = out.push(tb);
-        ib' = ib + 1;
-      };
+      out' = out.push(tb);
+      ib' = ib + 1;
     };
-  }.out
+  };
+}.out;
+
+/// Appends sorted run `new_run` onto `(runs, heads)` maintaining geometric `|r_{k-1}| > |r_k|` sizes
+/// (Bentley-Saxe invariant: `<= log2(N) + 1` runs, `O(N log N)` worst-case merges, zero `O(N^2)`).
+local push_and_balance_runs(runs0: [[TimerEntry]], heads0: [int], new_run: [TimerEntry]) -> (
+  [[TimerEntry]],
+  [int],
+) = if new_run.len == 0 { (runs0, heads0) } else {
+  st = loop {
+    initial .rs = runs0.push(new_run);
+    initial .hs = heads0.push(0);
+    while rs.len >= 2;
+    k = rs.len;
+    r_last: [TimerEntry] = rs[k - 1] else #outOfBounds -> [];
+    h_last = hs[k - 1] else #outOfBounds -> 0;
+    r_prev: [TimerEntry] = rs[k - 2] else #outOfBounds -> [];
+    h_prev = hs[k - 2] else #outOfBounds -> 0;
+    if r_last.len - h_last >= r_prev.len - h_prev {
+      merged = merge_run_slices(r_prev, h_prev, r_last, h_last);
+      rs' = rs.slice(0, k - 2).push(merged);
+      hs' = hs.slice(0, k - 2).push(0);
+    } else {
+      break;
+    };
+  };
+  (st.rs, st.hs)
 };
 
+/// Returns the index of the run with the earliest head timer (`-1` if all runs are exhausted) in `O(log N)`.
+local min_run_index(runs: [[TimerEntry]], heads: [int]) -> int = loop i {
+  initial .best = -1;
+  initial .best_t = empty_timer();
+  while i < runs.len;
+  r: [TimerEntry] = runs[i] else #outOfBounds -> [];
+  h = heads[i] else #outOfBounds -> 0;
+  if h < r.len {
+    cand = r[h] else #outOfBounds -> empty_timer();
+    if best < 0 || timer_less(cand, best_t) {
+      best' = i;
+      best_t' = cand;
+    };
+  };
+}.best;
+
+/// Drops exhausted runs and compacts half-consumed runs in `O(#runs) = O(log N)`.
+local compact_empty_runs(runs: [[TimerEntry]], heads: [int]) -> ([[TimerEntry]], [int]) {
+  st = loop i {
+    initial .rs: [[TimerEntry]] = [];
+    initial .hs: [int] = [];
+    while i < runs.len;
+    r: [TimerEntry] = runs[i] else #outOfBounds -> [];
+    h = heads[i] else #outOfBounds -> 0;
+    if h < r.len {
+      if h >= 64 && h * 2 >= r.len {
+        rs' = rs.push(r.slice(h, r.len));
+        hs' = hs.push(0);
+      } else {
+        rs' = rs.push(r);
+        hs' = hs.push(h);
+      };
+    };
+  };
+  (st.rs, st.hs)
+}
+
 /// Creates a deterministic `TestClock` initialized at virtual timestamp `start_ms`.
-test_clock_new(start_ms: int[0..]) -> TestClock = TestClock(
-  now_ms: start_ms,
-  next_timer_id: 0,
-  sorted: [],
-  sorted_head: 0,
-  pending: [],
-  pending_min_ms: 0,
-  fired_count: 0,
-  blocked_waiters: 0,
-);
+test_clock_new(start_ms: int[0..]) -> TestClock {
+  empty_runs: [[TimerEntry]] = [];
+  TestClock(
+    now_ms: start_ms,
+    next_timer_id: 0,
+    runs: empty_runs,
+    heads: [],
+    live_sorted: 0,
+    pending: [],
+    pending_min_ms: 0,
+    fired_count: 0,
+    blocked_waiters: 0,
+  )
+}
 
 /// Returns the current virtual clock timestamp in milliseconds (`O(1)`).
 test_clock_now(clk: TestClock) -> int[0..] = clk.now_ms;
 
 /// Returns the count of pending scheduled timers in `clk` (`O(1)`).
-test_clock_pending(clk: TestClock) -> int[0..] = max(0, clk.sorted.len - clk.sorted_head) + clk.pending.len;
+test_clock_pending(clk: TestClock) -> int[0..] = clk.live_sorted + clk.pending.len;
 
-/// Peeks the earliest scheduled timer timestamp in `O(1)` (`#none` when empty).
+/// Peeks the earliest scheduled timer timestamp in `O(log n)` (`#none` when empty).
 test_clock_peek_next_ms(clk: TestClock) -> int[0..] | #none {
-  has_s = clk.sorted_head < clk.sorted.len;
+  mi = min_run_index(clk.runs, clk.heads);
+  has_s = mi >= 0;
   has_p = clk.pending.len > 0;
   if !has_s && !has_p { #none } else if has_s && !has_p {
-    (clk.sorted[clk.sorted_head] else #outOfBounds -> empty_timer()).fire_at_ms
+    r: [TimerEntry] = clk.runs[mi] else #outOfBounds -> [];
+    h = clk.heads[mi] else #outOfBounds -> 0;
+    (r[h] else #outOfBounds -> empty_timer()).fire_at_ms
   } else if !has_s && has_p { clk.pending_min_ms } else {
-    s_ms = (clk.sorted[clk.sorted_head] else #outOfBounds -> empty_timer()).fire_at_ms;
+    r: [TimerEntry] = clk.runs[mi] else #outOfBounds -> [];
+    h = clk.heads[mi] else #outOfBounds -> 0;
+    s_ms = (r[h] else #outOfBounds -> empty_timer()).fire_at_ms;
     min(s_ms, clk.pending_min_ms)
   }
 }
@@ -141,34 +215,40 @@ test_clock_schedule_after(
 ) -> (TestClock, int[0..]) = test_clock_schedule_at(clk, clk.now_ms + delay_ms, tag);
 
 /// Advances virtual time instantaneously by `delta_ms` and fires every due timer (`fire_at_ms <= target`)
-/// in deterministic `(fire_at_ms, id)` order (`O(n)` batch flush via stable radix sort).
+/// in deterministic `(fire_at_ms, id)` order (`O(k log n)` worst-case, `O(n)` batch flush).
 test_clock_adjust(clk: TestClock, delta_ms: int[0..]) -> (TestClock, [TimerEntry]) {
   target_ms = clk.now_ms + delta_ms;
-  // Flush staging buffer only when at least one pending timer is due (`pending_min_ms <= target_ms`).
   need_flush = clk.pending.len > 0 && clk.pending_min_ms <= target_ms;
-  merged = if need_flush {
-    merge_sorted_timers(clk.sorted, clk.sorted_head, sort_pending_timers(clk.pending))
-  } else { clk.sorted };
-  start_h: int[0..] = if need_flush { 0 } else { clk.sorted_head };
+  (runs1, heads1) = if need_flush {
+    push_and_balance_runs(clk.runs, clk.heads, sort_pending_timers(clk.pending))
+  } else { (clk.runs, clk.heads) };
+  live1: int[0..] = clk.live_sorted + (if need_flush then clk.pending.len else 0);
   rem_pending: [TimerEntry] = if need_flush { [] } else { clk.pending };
   rem_pmin: int[0..] = if need_flush { 0 } else { clk.pending_min_ms };
-  // Drain every due timer from the sorted prefix in strict ascending `(fire_at_ms, id)` order.
   st = loop {
-    initial .h: int[0..] = start_h;
+    initial .hs = heads1;
     initial .fired: [TimerEntry] = [];
-    while h < merged.len && (merged[h] else #outOfBounds -> empty_timer()).fire_at_ms <= target_ms;
-    fired' = fired.push(merged[h] else #outOfBounds -> empty_timer());
-    h' = h + 1;
+    while true;
+    mi = min_run_index(runs1, hs);
+    if mi < 0 {
+      break;
+    };
+    r: [TimerEntry] = runs1[mi] else #outOfBounds -> [];
+    h = hs[mi] else #outOfBounds -> 0;
+    cand = r[h] else #outOfBounds -> empty_timer();
+    if cand.fire_at_ms <= target_ms {
+      fired' = fired.push(cand);
+      hs' = tc_set_i(hs, mi, h + 1);
+    } else {
+      break;
+    };
   };
-  // Compact `sorted` once completely drained (or when half the backing buffer is consumed).
-  final_sorted: [TimerEntry] = if st.h >= merged.len { [] } else if st.h >= 64 && st.h * 2 >= merged.len {
-    merged.slice(st.h, merged.len)
-  } else { merged };
-  final_head: int[0..] = if st.h >= merged.len || st.h >= 64 && st.h * 2 >= merged.len { 0 } else { st.h };
+  (runs2, heads2) = compact_empty_runs(runs1, st.hs);
   next_clk = clk with {
     now_ms = target_ms,
-    sorted = final_sorted,
-    sorted_head = final_head,
+    runs = runs2,
+    heads = heads2,
+    live_sorted = max(0, live1 - st.fired.len),
     pending = rem_pending,
     pending_min_ms = rem_pmin,
     fired_count = clk.fired_count + st.fired.len,
@@ -305,8 +385,13 @@ test_aspects_compose(aspects: [TestAspect]) -> TestRunConfig = loop i {
   cfg' = test_aspect_apply(cfg, asp);
 }.cfg;
 
-/// Executes `body(clock, rng, attempt)` honoring composed `TestAspect`s (`repeatN`, `flakyRetry`, `seeded`,
-/// `hostileConstRng`) deterministically with zero ambient I/O.
+/// Executes `body(clock, rng, attempt)` honoring all composed `TestAspect`s (`timeout`, `repeatN`,
+/// `flakyRetry`, `seeded`, `hostileClockBackwards`, `hostileConstRng`) deterministically with zero I/O.
+///
+/// Each executed invocation consumes `1 ms` of simulated virtual time against `cfg.timeout_ms` (when `> 0`),
+/// setting `timed_out: true` and halting fail-closed once budget is exceeded. When `cfg.clock_backwards_ms`
+/// is non-zero, the virtual clock starts elevated and steps backwards by `cfg.clock_backwards_ms` on every
+/// subsequent invocation via `test_clock_hostile_backwards`.
 test_aspect_run(
   aspects: [TestAspect],
   body: (TestClock, TestRandom, int[0..]) -> bool,
@@ -315,31 +400,45 @@ test_aspect_run(
   base_rng = if cfg.hostile_const_rng {
     test_random_const(cfg.const_rng_val)
   } else { test_random_new(cfg.seed) };
+  init_now: int[0..] = cfg.clock_backwards_ms * (cfg.repeat_count + cfg.flaky_retries);
   st = loop rep {
     initial .all_ok = true;
+    initial .timed_out = false;
     initial .runs: int[0..] = 0;
     initial .retries: int[0..] = 0;
-    while rep < cfg.repeat_count && all_ok;
+    initial .cur_now: int[0..] = init_now;
+    while rep < cfg.repeat_count && all_ok && !timed_out;
     rep_rng = test_random_split(base_rng, rep);
-    // Retry each repetition up to `cfg.flaky_retries` times on failure.
     att_res = loop att {
       initial .ok = false;
+      initial .to = false;
       initial .used: int[0..] = 0;
       initial .tried: int[0..] = 0;
-      while att <= cfg.flaky_retries && !ok;
-      clk = test_clock_new(0);
-      r = test_random_split(rep_rng, att);
-      passed_now = body(clk, r, att);
-      tried' = tried + 1;
-      if passed_now {
-        ok' = true;
-      } else if att < cfg.flaky_retries {
-        used' = used + 1;
+      initial .now_v: int[0..] = cur_now;
+      while att <= cfg.flaky_retries && !ok && !to;
+      elapsed_before = runs + tried;
+      if cfg.timeout_ms > 0 && elapsed_before >= cfg.timeout_ms {
+        to' = true;
+      } else {
+        clk = test_clock_new(now_v);
+        r = test_random_split(rep_rng, att);
+        passed_now = body(clk, r, att);
+        tried' = tried + 1;
+        now_v' = if cfg.clock_backwards_ms > 0 {
+          test_clock_hostile_backwards(clk, cfg.clock_backwards_ms)
+        } else { now_v + 1 };
+        if passed_now {
+          ok' = true;
+        } else if att < cfg.flaky_retries {
+          used' = used + 1;
+        };
       };
     };
     runs' = runs + att_res.tried;
     retries' = retries + att_res.used;
-    all_ok' = att_res.ok;
+    cur_now' = att_res.now_v;
+    timed_out' = att_res.to;
+    all_ok' = att_res.ok && !att_res.to;
   };
-  TestAspectOutcome(passed: st.all_ok, runs: st.runs, retries_used: st.retries, timed_out: false)
+  TestAspectOutcome(passed: st.all_ok, runs: st.runs, retries_used: st.retries, timed_out: st.timed_out)
 }

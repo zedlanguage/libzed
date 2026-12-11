@@ -201,7 +201,7 @@ local sched_exp_rec(
   factor: int[1..],
   max_ms: int[0..],
   rem: int[0..],
-) -> int[0..] = if rem <= 0 || cur >= max_ms { cur } else {
+) -> int[0..] = if rem <= 0 || cur >= max_ms { cur } else if cur > max_ms div factor { max_ms } else {
   nxt = cur * factor;
   sched_exp_rec(if nxt >= max_ms then max_ms else nxt, factor, max_ms, rem - 1)
 };
@@ -224,8 +224,10 @@ local apply_jitter_step(delay_ms: int[0..], pct: int[0..=100], state: int[0..]) 
   draw = prng_next(SplitMix64(state:));
   next_st = max(0, draw[0].state);
   if delay_ms == 0 || pct == 0 { (next_st, delay_ms) } else {
-    lo = delay_ms * (100 - pct) div 100;
-    hi = delay_ms * (100 + pct) div 100;
+    q = delay_ms div 100;
+    r = delay_ms mod 100;
+    lo = q * (100 - pct) + r * (100 - pct) div 100;
+    hi = q * (100 + pct) + r * (100 + pct) div 100;
     span = hi - lo + 1;
     off = if span <= 1 then 0 else draw[1] mod span;
     (next_st, max(0, lo + off))
