@@ -478,13 +478,14 @@ test_eop_clock_bentley_saxe_and_backwards() -> bool {
     c_b = loop k {
       initial .c = clk;
       while k < sz;
-      c' = eop.test_clock_schedule_at(c, if k == 0 then 1 else 200, j * 100 + k)[0];
+      c' = eop.test_clock_schedule_at(c, if k == 0 then 0 else if k == 1 then 1 else 200, j * 100 + k)[0];
     }.c;
     clk' = eop.test_clock_adjust(c_b, 0)[0];
   }.clk;
   (c_dr, fired_dr) = eop.test_clock_adjust(c_bs, 1);
-  run_back.passed && run_back.retries_used == 4 && c_bs.runs.len <= 11
-    && fired_dr.len == 32 && c_dr.runs.len <= 11 && c_dr.live_sorted == 1056
+  run_back.passed && run_back.retries_used == 4 && c_bs.pending.len == 0 && c_bs.runs.len >= 1
+    && c_bs.runs.len <= 11 && fired_dr.len == 32 && c_dr.runs.len >= 1 && c_dr.runs.len <= 11
+    && c_dr.live_sorted == 1024
 }
 
 /// Standalone entry point running all eight `src.sys.eop` verification suites.

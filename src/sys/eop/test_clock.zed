@@ -51,7 +51,13 @@ local timer_less(a: TimerEntry, b: TimerEntry) -> bool = a.fire_at_ms < b.fire_a
   || a.fire_at_ms == b.fire_at_ms && a.id < b.id;
 
 /// Stably sorts `pending` by `fire_at_ms` in `O(m)` via `radix_sort_pairs` (preserving `id` order).
-local sort_pending_timers(pending: [TimerEntry]) -> [TimerEntry] = if pending.len <= 1 { pending } else {
+local sort_pending_timers(pending: [TimerEntry]) -> [TimerEntry] = if pending.len <= 1 {
+  pending
+} else if pending.len == 2 {
+  t0 = pending[0] else #outOfBounds -> empty_timer();
+  t1 = pending[1] else #outOfBounds -> empty_timer();
+  if timer_less(t0, t1) then pending else [t1, t0]
+} else {
   keys = loop i {
     initial .out: [int] = [];
     while i < pending.len;
