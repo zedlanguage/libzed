@@ -1,2 +1,31 @@
-
+# Zed compiler cache and generated build/coverage artifacts.
 .zed-cache/
+/build/
+/target/
+/scratch/
+
+# Generated ZedDoc HTML.
+/docs/api/
+zeddoc/
+
+# Compiled objects, archives, native ELFs, and Wasm modules.
+*.o
+*.a
+*.elf
+*.wasm
+
+# Profiling and coverage artifacts.
+*.profraw
+*.profdata
+lcov.info
+perf.data
+perf.data.old
+flamegraph.svg
+
+# Editors and operating systems.
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store

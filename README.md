@@ -1,15 +1,16 @@
 # `libzed` — The Standard Library of the Zed Programming Language
 
 `libzed` is the pure-Zed standard library layered cleanly atop the embedded Zed
-prelude (`core`, `math`, `codec`, `codec_bin`, `codec_text`, `algebras`,
-`linalg`).
+prelude (`core`, `math`, `text`, `interval_set`, `algebras`, `linalg`, `codec`,
+`codec_text`, `codec_bin`).
 
 ## Domain Directory Layout (`src/`)
 
-All `46` standard-library modules are organized under 8 domain directories (zero
-flat `src/*.zed` files). Every pure module carries zero ambient capabilities;
-only capability-safe I/O modules receive explicit least-privilege grants in
-`zed.manifest`.
+All `48` top-level standard-library modules (`118` total `.zed` files under
+`src/`, including internal submodules) are organized under 8 domain directories
+(zero flat `src/*.zed` files). Every pure module carries zero ambient
+capabilities; only capability-safe I/O modules receive explicit least-privilege
+grants in [`zed.manifest`](zed.manifest).
 
 ### `src/core/` — Nominal Brands, Data Structures, Hashing & Interning
 - `src/core/brand.zed`: Zero-byte `#semantic brand(#tag)` nominal handle facets (`ArenaIdx`, `NodeIdx`, `EdgeIdx`, `SymIdx`, `FileIdx`, `ByteOff`, `LineIdx`, `DiagIdx`, `WorkId`, `TxMark`, `SeedKey`, `FrameTag`).
@@ -34,9 +35,10 @@ only capability-safe I/O modules receive explicit least-privilege grants in
 - `src/text/diag.zed`: Immutable `DiagDoc`/`DiagBag`, verified closed repair menus, non-overlapping `FixPlan` builder, control-character sanitizer, and deterministic plain / ANSI / JSON renderers.
 - `src/text/log.zed` (`grants: stdio, clock, log`): Level-filtered structured `LogRecord`/`LogSink` with monotonic sequence IDs, deterministic logical clock, plain / JSON formatters, and capability-checked OS clock (`clockNow`/`now`/`wallTime`), log (`logWrite`), and explicit `MainArgs` stdio entrypoints.
 
-### `src/sys/` — Caches, CLI, Capability-Safe I/O, Hardware PMU & Deterministic Parallelism
+### `src/sys/` — Caches, CLI, Effect-Oriented Workflows, Capability-Safe I/O, Hardware PMU & Deterministic Parallelism
 - `src/sys/cache.zed`: Content-addressed open-addressed flat cache, bounded LRU cache, and refcount-GC eviction cache.
 - `src/sys/cli.zed`: Pure deterministic CLI subcommand/flag/option parser (`--long`, `-s`, `--`, repeated flags, `--flag=value` splitting, SymSpell typo suggestions, and usage renderer).
+- `src/sys/eop.zed` (pure; submodules `src/sys/eop/{schedule,workflow,resilience,cache,wire,test_clock}.zed`): Effect-Oriented Programming (EOP) workflow and resilience SDK — composable flat-arena `Schedule` algebra, deferred workflow combinators (`retry_with`, `repeat_with`, `timeout_check`, `timed`, `or_else`, `or_else_fail`, `tap_error`, `collect_all_successes`), shareable `RateLimiter`, `Bulkhead`, and `CircuitBreaker` state machines, singleflight bounded-LRU TTL `SingleflightCache`, acyclic `WireGraph` dependency assembler, and deterministic `TestClock`/`TestRandom`/`TestAspect` testing primitives.
 - `src/sys/fs.zed` (`grants: fs`): Lexical path normalization with `#pathTraversal` rejection, segment-boundary prefix checks, `FsCap` allowlist, deterministic `VirtualFs`, transactional `AtomicStage` with BLAKE3 digest guards, and capability-checked OS filesystem port entrypoints (`readFile`, `writeFile`, `fileExists`, `readDir`, `os_fs_stage_write_verify`).
 - `src/sys/parallel.zed` (pure): Cost-guarded `ForkMode` admission, balanced `0..<n` chunk partitioning, explicit `WorkBudget`, amortized-`O(1)` FIFO `WorkQueue`, Kahn level-synchronized DAG waves, canonical balanced-tree associative reductions, and multicore parallel `&&&`/`|||` cost-guarded combinators (`par_and`, `par_or`, `par_all_guarded`, `par_any_guarded`, `par_all_slice`, `par_any_slice`, `par_chunk_reduce_add`).
 - `src/sys/pmu.zed` (`grants: pmu`): Capability-checked hardware PMU counter handle registry (`MAX_OPEN_PMU_HANDLES = 64`, ABA-safe generational slots, idempotent double-close, strict `@pure`/`@cryptosafe` exclusion, `#pmuUnavailable`/`#pmuMultiplexed` fail-closed validation), heap-allocation telemetry helpers, exact integer-ratio `1x -> 8x` scaling verdict evaluator (`<= 9.0x` preferred, `< 10.5x` hard cap, `<= 1.5x` `O(1)` `#expectZero`, `<= 2.0x` `O(log n)`), benchmark name classification, and `zedc.bench.v1` JSON formatter.
@@ -56,7 +58,12 @@ only capability-safe I/O modules receive explicit least-privilege grants in
 
 ## Architecture & Verification
 
-- Full 22-crate inventory and complexity contracts: `docs/bootstrap_manifest.md`
-- Post-bootstrap push-down extraction plan: `docs/extract_plan.md`
-- Package manifest & capability grants: `zed.manifest`
-- Verification & benchmark suites: `tests/ds_math_test.zed`, `tests/text_diag_test.zed`, `tests/io_sys_test.zed`, `tests/io_sys_live.zed`, `tests/pmu_test.zed`, `tests/all_test.zed`, `tests/bench_drivers.zed`, `tests/pushdown_test.zed`, `tests/pushdown_bench.zed`, `tests/codec_archive_test.zed`, `tests/codec_archive_bench.zed`, `tests/vfs_test.zed`, and `tests/vfs_bench.zed`
+- Full 22-crate inventory and complexity contracts: [`docs/bootstrap_manifest.md`](docs/bootstrap_manifest.md)
+- Post-bootstrap push-down extraction plan: [`docs/extract_plan.md`](docs/extract_plan.md)
+- Package manifest & capability grants: [`zed.manifest`](zed.manifest)
+- License: [`LICENSE`](LICENSE)
+- Verification & benchmark suites (`17` entrypoints, `21` total `.zed` files under `tests/` including `*/cases.zed` submodules):
+  - Core, math, text & diagnostics: `tests/ds_math_test.zed`, `tests/text_diag_test.zed`, `tests/all_test.zed`, `tests/bench_drivers.zed`
+  - Capability-safe I/O, PMU & EOP workflows: `tests/io_sys_test.zed`, `tests/io_sys_live.zed`, `tests/pmu_test.zed`, `tests/eop_test.zed`, `tests/eop_bench.zed`
+  - Push-down algorithms & hardening: `tests/pushdown_test.zed`, `tests/pushdown_bench.zed`, `tests/hardening_test.zed`, `tests/hardening_bench.zed`
+  - Compression, archives & VFS: `tests/codec_archive_test.zed`, `tests/codec_archive_bench.zed`, `tests/vfs_test.zed`, `tests/vfs_bench.zed`
