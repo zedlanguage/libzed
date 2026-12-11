@@ -2,7 +2,7 @@
 // descriptors (`libzed::sys::eop::test_clock`, `PortCaps = []`).
 //
 // - `TestClock`: Bentley-Saxe logarithmic sorted-run priority queue (`src.core.ds.radix_sort_pairs` +
-//   geometrically decreasing sorted runs `|r_{k-1}| > |r_k|`) ordered by `(fire_at_ms, timer_id)` so
+//   geometrically decreasing sorted runs `|r_{k-1}| > 2 * |r_k|`) ordered by `(fire_at_ms, timer_id)` so
 //   scheduling is `O(1)` amortized, batch flushes are `O(n)`, interleaved `test_clock_adjust` is worst-case
 //   `O(k log n)` (strictly `O(n log n)` total across any schedule/adjust interleaving, zero `O(n^2)`),
 //   virtual time advances instantaneously (24 hours in `0 ms` wall time), and `test_clock_detect_hang` fails
@@ -92,64 +92,87 @@ local merge_run_slices(a: [TimerEntry], ah: int, b: [TimerEntry], bh: int) -> [T
   };
 }.out;
 
-/// Appends sorted run `new_run` onto `(runs, heads)` maintaining geometric `|r_{k-1}| > |r_k|` sizes
+/// Appends sorted run `new_run` onto `(runs, heads)` maintaining geometric `|r_{k-1}| > 2 * |r_k|` sizes
 /// (Bentley-Saxe invariant: `<= log2(N) + 1` runs, `O(N log N)` worst-case merges, zero `O(N^2)`).
 local push_and_balance_runs(runs0: [[TimerEntry]], heads0: [int], new_run: [TimerEntry]) -> (
   [[TimerEntry]],
   [int],
-) = if new_run.len == 0 { (runs0, heads0) } else {
+) = if new_run.len == 0 { (runs0, heads0) } else { balance_tail_run(runs0.push(new_run), heads0.push(0)) };
+
+/// Returns the index of the run with the earliest head timer (`-1` if all runs are exhausted) in `O(log N)`.
+local min_run_index(runs: [[TimerEntry]], heads: [int]) -> int {
+  empty_r: [TimerEntry] = [];
+  empty_t = empty_timer();
+  loop i {
+    initial .best = -1;
+    initial .best_t = empty_t;
+    while i < runs.len;
+    r = runs[i] else #outOfBounds -> empty_r;
+    h = heads[i] else #outOfBounds -> 0;
+    if h < r.len {
+      cand = r[h] else #outOfBounds -> empty_t;
+      if best < 0 || timer_less(cand, best_t) {
+        best' = i;
+        best_t' = cand;
+      };
+    };
+  }.best
+}
+
+/// Drops exhausted runs, compacts half-consumed runs, and restores the geometric `|r_{k-1}| > 2 * |r_k|`
+/// Bentley-Saxe invariant; fast-paths with zero allocations when all runs are already balanced.
+local compact_empty_runs(runs: [[TimerEntry]], heads: [int]) -> ([[TimerEntry]], [int]) {
+  empty_r: [TimerEntry] = [];
+  needs_work = loop i {
+    initial .dirty = false;
+    initial .prev_rem = 0;
+    while i < runs.len && !dirty;
+    r = runs[i] else #outOfBounds -> empty_r;
+    h = heads[i] else #outOfBounds -> 0;
+    rem = r.len - h;
+    if rem <= 0 || (h >= 64 && h * 2 >= r.len) || (i > 0 && rem * 2 >= prev_rem) {
+      dirty' = true;
+    } else {
+      prev_rem' = rem;
+    };
+  }.dirty;
+  if !needs_work { (runs, heads) } else {
+    st = loop i {
+      initial .rs: [[TimerEntry]] = [];
+      initial .hs: [int] = [];
+      while i < runs.len;
+      r = runs[i] else #outOfBounds -> empty_r;
+      h = heads[i] else #outOfBounds -> 0;
+      if h < r.len {
+        live_r = if h == 0 { r } else if h >= 64 && h * 2 >= r.len { r.slice(h, r.len) } else { r };
+        live_h = if h >= 64 && h * 2 >= r.len { 0 } else { h };
+        (rs_next, hs_next) = balance_tail_run(rs.push(live_r), hs.push(live_h));
+        rs' = rs_next;
+        hs' = hs_next;
+      };
+    };
+    (st.rs, st.hs)
+  }
+}
+
+/// Restores `|r_{k-1}| > 2 * |r_k|` at the top of `(runs0, heads0)` by merging adjacent violating runs.
+local balance_tail_run(runs0: [[TimerEntry]], heads0: [int]) -> ([[TimerEntry]], [int]) {
+  empty_r: [TimerEntry] = [];
   st = loop {
-    initial .rs = runs0.push(new_run);
-    initial .hs = heads0.push(0);
+    initial .rs = runs0;
+    initial .hs = heads0;
     while rs.len >= 2;
     k = rs.len;
-    r_last: [TimerEntry] = rs[k - 1] else #outOfBounds -> [];
+    r_last = rs[k - 1] else #outOfBounds -> empty_r;
     h_last = hs[k - 1] else #outOfBounds -> 0;
-    r_prev: [TimerEntry] = rs[k - 2] else #outOfBounds -> [];
+    r_prev = rs[k - 2] else #outOfBounds -> empty_r;
     h_prev = hs[k - 2] else #outOfBounds -> 0;
-    if r_last.len - h_last >= r_prev.len - h_prev {
+    if (r_last.len - h_last) * 2 >= r_prev.len - h_prev {
       merged = merge_run_slices(r_prev, h_prev, r_last, h_last);
       rs' = rs.slice(0, k - 2).push(merged);
       hs' = hs.slice(0, k - 2).push(0);
     } else {
       break;
-    };
-  };
-  (st.rs, st.hs)
-};
-
-/// Returns the index of the run with the earliest head timer (`-1` if all runs are exhausted) in `O(log N)`.
-local min_run_index(runs: [[TimerEntry]], heads: [int]) -> int = loop i {
-  initial .best = -1;
-  initial .best_t = empty_timer();
-  while i < runs.len;
-  r: [TimerEntry] = runs[i] else #outOfBounds -> [];
-  h = heads[i] else #outOfBounds -> 0;
-  if h < r.len {
-    cand = r[h] else #outOfBounds -> empty_timer();
-    if best < 0 || timer_less(cand, best_t) {
-      best' = i;
-      best_t' = cand;
-    };
-  };
-}.best;
-
-/// Drops exhausted runs and compacts half-consumed runs in `O(#runs) = O(log N)`.
-local compact_empty_runs(runs: [[TimerEntry]], heads: [int]) -> ([[TimerEntry]], [int]) {
-  st = loop i {
-    initial .rs: [[TimerEntry]] = [];
-    initial .hs: [int] = [];
-    while i < runs.len;
-    r: [TimerEntry] = runs[i] else #outOfBounds -> [];
-    h = heads[i] else #outOfBounds -> 0;
-    if h < r.len {
-      if h >= 64 && h * 2 >= r.len {
-        rs' = rs.push(r.slice(h, r.len));
-        hs' = hs.push(0);
-      } else {
-        rs' = rs.push(r);
-        hs' = hs.push(h);
-      };
     };
   };
   (st.rs, st.hs)
@@ -400,7 +423,7 @@ test_aspect_run(
   base_rng = if cfg.hostile_const_rng {
     test_random_const(cfg.const_rng_val)
   } else { test_random_new(cfg.seed) };
-  init_now: int[0..] = cfg.clock_backwards_ms * (cfg.repeat_count + cfg.flaky_retries);
+  init_now: int[0..] = cfg.clock_backwards_ms * (cfg.repeat_count * (cfg.flaky_retries + 1));
   st = loop rep {
     initial .all_ok = true;
     initial .timed_out = false;

@@ -454,28 +454,45 @@ test_eop_test_clock_random_and_aspects() -> bool {
   // Enforce `#timeout` (positive within budget, negative exceeding budget) & `#hostileClockBackwards`.
   run_to_ok = eop.test_aspect_run([#timeout(budget_ms: 3), #repeatN(count: 3)], (_c, _r, _a) -> true);
   run_to_hit = eop.test_aspect_run([#timeout(budget_ms: 2), #repeatN(count: 5)], (_c, _r, _a) -> true);
-  run_back = eop.test_aspect_run(
-    [#flakyRetry(max_retries: 2), #hostileClockBackwards(jump_ms: 50)],
-    (clk, _r, att) -> if att == 0 {
-      eop.test_clock_now(clk) == 150 && false
-    } else if att == 1 { eop.test_clock_now(clk) == 100 && false } else { eop.test_clock_now(clk) == 50 },
-  );
   asp_ok = cfg.timeout_ms == 5000 && cfg.repeat_count == 2 && cfg.flaky_retries == 2
     && cfg.has_seed && cfg.seed == 42 && cfg.clock_backwards_ms == 50
     && cfg.hostile_const_rng && cfg.const_rng_val == 9
     && run_pass.passed && !run_pass.timed_out && run_pass.retries_used == 4 && !run_fail.passed
     && run_to_ok.passed && !run_to_ok.timed_out && run_to_ok.runs == 3
-    && !run_to_hit.passed && run_to_hit.timed_out && run_to_hit.runs == 2
-    && run_back.passed && run_back.retries_used == 2;
+    && !run_to_hit.passed && run_to_hit.timed_out && run_to_hit.runs == 2;
 
   prog_ok && peek_ok && ord1 && ord2 && hang_ok && unhang_ok && back_ok && rng_ok && asp_ok
 }
 
-/// Standalone entry point running all seven `src.sys.eop` verification suites.
+/// Verifies geometric Bentley-Saxe `<= log2(N) + 1` run counts across decreasing batches/drains and
+/// multi-repeat `#hostileClockBackwards` headroom (`init_now = jump * repeat * (retries + 1)`).
+test_eop_clock_bentley_saxe_and_backwards() -> bool {
+  run_back = eop.test_aspect_run(
+    [#repeatN(count: 2), #flakyRetry(max_retries: 2), #hostileClockBackwards(jump_ms: 50)],
+    (clk, _r, att) -> eop.test_clock_now(clk) >= 50 && att == 2,
+  );
+  c_bs = loop j {
+    initial .clk = eop.test_clock_new(0);
+    while j < 32;
+    sz = 65 - j * 2;
+    c_b = loop k {
+      initial .c = clk;
+      while k < sz;
+      c' = eop.test_clock_schedule_at(c, if k == 0 then 1 else 200, j * 100 + k)[0];
+    }.c;
+    clk' = eop.test_clock_adjust(c_b, 0)[0];
+  }.clk;
+  (c_dr, fired_dr) = eop.test_clock_adjust(c_bs, 1);
+  run_back.passed && run_back.retries_used == 4 && c_bs.runs.len <= 11
+    && fired_dr.len == 32 && c_dr.runs.len <= 11 && c_dr.live_sorted == 1056
+}
+
+/// Standalone entry point running all eight `src.sys.eop` verification suites.
 main() -> bool = test_eop_schedule_algebra()
   && test_eop_workflow_combinators()
   && test_eop_resilience_machines()
   && test_eop_singleflight_cache()
   && test_eop_wire_layers()
   && test_eop_config_binding()
-  && test_eop_test_clock_random_and_aspects();
+  && test_eop_test_clock_random_and_aspects()
+  && test_eop_clock_bentley_saxe_and_backwards();

@@ -115,6 +115,38 @@ bench_alloc_clock_interleaved(n: int) -> int {
   st.clk.fired_count + st.total
 }
 
+/// `O(n log n)` `MustAllocate` (`<= 9.0x` / `< 10.5x`): builds decreasing-size batches (`2k, 2k-2, ...`)
+/// plus interleaved `schedule_at` + `adjust` draining (guards against `Theta(N^1.5)` non-geometric runs).
+bench_alloc_clock_decreasing_batches(n: int) -> int {
+  cnt = max(16, n);
+  k_runs = loop k {
+    initial .m = 2;
+    while (m + 1) * (m + 2) <= cnt;
+    m' = m + 1;
+  }.m;
+  c_built = loop j {
+    initial .clk = test_clock_new(0);
+    while j < k_runs;
+    sz = (k_runs - j) * 2;
+    c_b = loop r {
+      initial .c = clk;
+      while r < sz;
+      c' = test_clock_schedule_at(c, if r == 0 then 0 else 200, j * 1000 + r)[0];
+    }.c;
+    clk' = test_clock_adjust(c_b, 0)[0];
+  }.clk;
+  st = loop i {
+    initial .clk = c_built;
+    initial .total = 0;
+    while i < cnt;
+    c1 = test_clock_schedule_at(clk, 0, i)[0];
+    (c2, fired) = test_clock_adjust(c1, 0);
+    clk' = c2;
+    total' = total + fired.len;
+  };
+  st.clk.fired_count + st.total
+}
+
 /// `O(n)` `MustAllocate` (`<= 9.0x`): populates `n` entries through a bounded `max_entries = n / 2`
 /// `SingleflightCache` (exercising LRU eviction, backward-shift delete, and flight-slot recycling).
 bench_alloc_cache_singleflight(n: int) -> int {
@@ -237,7 +269,9 @@ test_eop_bench_smoke_and_neg_controls() -> bool {
     p -> len(wire_render_tree(p)) > 10,
   };
   w_ok = bench_alloc_wire_resolve(16) > 20 && tree_ok;
-  t_ok = bench_alloc_clock_timers(16) == 32 && bench_alloc_clock_interleaved(16) == 32;
+  t_ok = bench_alloc_clock_timers(16) == 32
+    && bench_alloc_clock_interleaved(16) == 32
+    && bench_alloc_clock_decreasing_batches(16) > 32;
   c_ok = bench_alloc_cache_singleflight(16) > 8000;
   r_ok = bench_alloc_resilience_ops(16) == 48;
   o1_ok = bench_o1_resilience_hotpath(64) >= 0
