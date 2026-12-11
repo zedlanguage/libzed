@@ -1,8 +1,8 @@
 // bzip2 forward compression transforms (`libzed::codec::bzip2::transform`, `PortCaps = []`).
 //
 // Implements the three pre-entropy encoding stages of bzip2: RLE1 (runs of >= 4 identical bytes),
-// `O(N log N)` prefix-doubling cyclic Burrows-Wheeler Transform (BWT) with stable counting sort,
-// and Move-To-Front (MTF) fused with bijective base-2 RLE2 (`RUNA = 0`, `RUNB = 1`). Zero cycles.
+// `O(N log N)` prefix-doubling cyclic Burrows-Wheeler Transform (BWT) with stable counting sort, and
+// Move-To-Front (MTF) fused with bijective base-2 RLE2 (`RUNA = 0`, `RUNB = 1`). Zero cycles.
 
 import src.codec.crc.{codec_empty, codec_get_u8, codec_set_i, codec_zeros};
 
@@ -17,8 +17,8 @@ local bz_push_n(out: [int], ch: int, count: int) -> [int] = loop {
 
 /// Applies bzip2 RLE1 encoding: runs of length `>= 4` emit `c, c, c, c, (run - 4)` (max run 255).
 ///
-/// Short runs of 1..=3 bytes are emitted verbatim. Splitting runs at 255 guarantees the trailing
-/// extra-count byte always fits in a single unsigned octet (`0..=251`).
+/// Short runs of 1..=3 bytes are emitted verbatim. Splitting runs at 255 guarantees the trailing extra-count
+/// byte always fits in a single unsigned octet (`0..=251`).
 bz_rle1_encode(data: [int]) -> [int] {
   n = data.len;
   loop {
@@ -45,8 +45,8 @@ bz_rle1_encode(data: [int]) -> [int] {
 
 /// Performs one stable counting-sort pass of cyclic suffix indices `sa` by `rank[(idx + shift) mod n]`.
 ///
-/// Runs in `O(n + alpha)` time using three flat passes: frequency histogram, exclusive prefix
-/// offsets, and left-to-right stable scatter.
+/// Runs in `O(n + alpha)` time using three flat passes: frequency histogram, exclusive prefix offsets, and
+/// left-to-right stable scatter.
 local bz_radix_pass(sa: [int], rank: [int], shift: int, alpha: int) -> [int] {
   n = sa.len;
   if n <= 0 { sa } else {
@@ -110,8 +110,8 @@ local bz_bwt_rerank(s2: [int], rank: [int], k: int, n: int) -> ([int], int) {
 
 /// Computes the `O(N log N)` cyclic forward Burrows-Wheeler Transform via prefix doubling.
 ///
-/// Returns `(orig_ptr, last_col)` where `orig_ptr` is the sorted row index of rotation `0` and
-/// `last_col[r]` is `s[(sa[r] + n - 1) mod n]`.
+/// Returns `(orig_ptr, last_col)` where `orig_ptr` is the sorted row index of rotation `0` and `last_col[r]`
+/// is `s[(sa[r] + n - 1) mod n]`.
 bz_bwt_forward(s: [int]) -> (int, [int]) {
   n = s.len;
   if n <= 1 { (0, s) } else {
@@ -160,8 +160,8 @@ bz_bwt_forward(s: [int]) -> (int, [int]) {
 
 /// Encodes a positive zero-run length in bzip2 bijective base-2 (`RUNA = 0`, `RUNB = 1`).
 ///
-/// Repeatedly decrements `r` by 1 and pushes `r & 1`, producing the exact LSB-first digit sequence
-/// decoded by `bz_decode_block_syms_raw`.
+/// Repeatedly decrements `r` by 1 and pushes `r & 1`, producing the exact LSB-first digit sequence decoded by
+/// `bz_decode_block_syms_raw`.
 local bz_push_run(syms: [int], run_len: int[0..]) -> [int] = if run_len <= 0 { syms } else {
   loop {
     initial r = run_len;

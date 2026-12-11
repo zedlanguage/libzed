@@ -1,9 +1,9 @@
 // Pure-Zed RFC 1951 DEFLATE encoder and decoder facade (`libzed::codec::deflate`, `PortCaps = []`).
 //
 // Decodes all three RFC 1951 block types (stored, fixed Huffman, dynamic Huffman + LZ77) under
-// caller-supplied output limits, and encodes via linear-time `O(N)` 3-byte hash-table LZ77 with
-// fixed Huffman coding (choosing stored blocks whenever shorter). Heavy inflate and compress
-// algorithms live in `src.codec.deflate.{inflate,compress}` with zero import cycles.
+// caller-supplied output limits, and encodes via linear-time `O(N)` 3-byte hash-table LZ77 with fixed Huffman
+// coding (choosing stored blocks whenever shorter). Heavy inflate and compress algorithms live in
+// `src.codec.deflate.{inflate,compress}` with zero import cycles.
 
 import src.codec.deflate.compress.{def_compress_raw};
 
@@ -14,8 +14,8 @@ struct DeflateOut { bytes: [int], next_pos: int }
 
 /// Inflates an RFC 1951 DEFLATE stream from `start_pos` up to `max_out` bytes.
 ///
-/// Returns `DeflateOut(bytes, next_pos)` on success, `#badDeflate` on malformed framing or
-/// out-of-window back-references, or `#limitExceeded` if expansion would exceed `max_out`.
+/// Returns `DeflateOut(bytes, next_pos)` on success, `#badDeflate` on malformed framing or out-of-window
+/// back-references, or `#limitExceeded` if expansion would exceed `max_out`.
 def_inflate(data: [int], start_pos: int, max_out: int) -> DeflateOut
   | #badDeflate
   | #limitExceeded = match def_inflate_raw(data, start_pos, max_out) {

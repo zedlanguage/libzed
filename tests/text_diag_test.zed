@@ -1,7 +1,6 @@
-// Verification suite covering `src.text.{text,diag}`, `src.codec.base`, `src.core.intern`,
-// and `src.sys.cli` (`PortCaps = []`): RFC 3629 UTF-8 validation, spans, `O(log L)` line
-// indices, SymSpell typo suggestions, binary/hex/Base64/JSON/CSV codecs, radix fix plans,
-// and pure deterministic CLI parsing.
+// Verification suite covering `src.text.{text,diag}`, `src.codec.base`, `src.core.intern`, and `src.sys.cli`
+// (`PortCaps = []`): RFC 3629 UTF-8 validation, spans, `O(log L)` line indices, SymSpell typo suggestions,
+// binary/hex/Base64/JSON/CSV codecs, radix fix plans, and pure deterministic CLI parsing.
 
 import src.codec.base.{
   base64_decode_u8,
@@ -133,8 +132,8 @@ import src.text.text.{
 
 // --- 1. UTF-8 Validation, LineIndex & Span Tests ---
 
-/// Verifies RFC 3629 UTF-8 validation, scalar boundary clamping, `LineIndex`, spans,
-/// and pure ASCII/int helpers in `src.text.text`.
+/// Verifies RFC 3629 UTF-8 validation, scalar boundary clamping, `LineIndex`, spans, and pure ASCII/int
+/// helpers in `src.text.text`.
 test_text_utf8_and_spans() -> bool {
   // 3-byte UTF-8 "€" = [226, 130, 172]; surrogate [237, 160, 128] and >U+10FFFF must fail.
   euro_buf = [65, 226, 130, 172, 66];
@@ -192,8 +191,8 @@ test_text_utf8_and_spans() -> bool {
 
 // --- 2. String Interner, Rolling Hash & SymSpell Tests ---
 
-/// Verifies `StringInterner`, rolling delete hashes, SymSpell insertion/transposition
-/// suggestions, bounded Damerau-Levenshtein, `SymMap`, and `SymSet`.
+/// Verifies `StringInterner`, rolling delete hashes, SymSpell insertion/transposition suggestions, bounded
+/// Damerau-Levenshtein, `SymMap`, and `SymSet`.
 test_intern_and_symspell() -> bool {
   r1 = interner_intern(interner_new(), "compiler");
   r2 = interner_intern(r1[0], "cprefix");
@@ -244,8 +243,8 @@ test_intern_and_symspell() -> bool {
 
 // --- 3. Binary, Hex, Base64, JSON & CSV Codec Tests ---
 
-/// Verifies framed binary `u64`/ULEB128/SLEB128 roundtrips, exact magic-mismatch offset
-/// reporting, and strict RFC 4648 Hex/Base64 encode/decode error offsets.
+/// Verifies framed binary `u64`/ULEB128/SLEB128 roundtrips, exact magic-mismatch offset reporting, and strict
+/// RFC 4648 Hex/Base64 encode/decode error offsets.
 local check_binary_and_base_codecs() -> bool {
   // Pack big-endian `u64`, unsigned LEB128 (`16384`), and negative SLEB128 (`-98765`).
   big_u64 = bitOr(shl(305419896, 32), 2596069104);
@@ -328,8 +327,8 @@ local mk_safe_repair_doc(
   repairs: [RepairOption(title: rep_title, safety: #machineSafe, edits:)],
 );
 
-/// Verifies diagnostic bag counts, `--deny-warnings` fatality, safety filtering, and
-/// plain / ANSI / JSON diagnostic renderers.
+/// Verifies diagnostic bag counts, `--deny-warnings` fatality, safety filtering, and plain / ANSI / JSON
+/// diagnostic renderers.
 local check_basic_diag_and_render() -> bool {
   sm_pair = source_map_add(source_map_new(), "unit.zed", [102, 40, 41, 32, 61, 32, 49, 59]);
   sm = sm_pair[0];
@@ -386,8 +385,8 @@ local mk_one_edit_doc(
   repl: Utf8String,
 ) -> DiagDoc = mk_safe_repair_doc(code, title, sp, rep_title, [TextEdit(span: sp, replacement: repl)]);
 
-/// Verifies multi-file overlap rejection, identical point-insertion conflicts, self-overlap
-/// disqualification, and nested outer/inner span conflicts in `build_fix_plan`.
+/// Verifies multi-file overlap rejection, identical point-insertion conflicts, self-overlap disqualification,
+/// and nested outer/inner span conflicts in `build_fix_plan`.
 local check_multifile_fix_plan() -> bool {
   sp_f0_a = span_new(file_idx(0), 0, 1);
   sp_f0_disj = span_new(file_idx(0), 10, 15);
@@ -442,8 +441,8 @@ local check_multifile_fix_plan() -> bool {
   mf_plan.entries.len == 4 && mf_plan.skipped_overlapping == 5
 }
 
-/// Verifies `parse_cli`, unknown subcommand rejection, `--flag=val` splitting, SymSpell
-/// typo hints, and deterministic `--help` rendering.
+/// Verifies `parse_cli`, unknown subcommand rejection, `--flag=val` splitting, SymSpell typo hints, and
+/// deterministic `--help` rendering.
 local check_cli_parser_and_suggest() -> bool {
   // Declarative command spec covering bool, single-value, repeatable flags, and 2 subcommands.
   spec = CommandSpec(

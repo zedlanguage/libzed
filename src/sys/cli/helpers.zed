@@ -30,8 +30,8 @@ local cli_utf8_u8_to_str(bs: [int]) -> Utf8String {
     if b0 is int[0..=127] {
       out' = out.push(from_codepoint(b0));
       i' = i + 1;
-    } else if slen >= 2 && i + slen <= bs.len {
-      mask0 = if slen == 2 { 31 } else if slen == 3 { 15 } else { 7 };
+    } else if slen is int[2..=4] && i + slen <= bs.len {
+      mask0 = match slen { 2 -> 31, 3 -> 15, 4 -> 7 };
       dec = loop {
         initial k = 1;
         initial .cp = bitAnd(b0, mask0);
@@ -43,7 +43,7 @@ local cli_utf8_u8_to_str(bs: [int]) -> Utf8String {
         k' = k + 1;
       };
       cp = dec.cp;
-      min_cp = if slen == 2 { 128 } else if slen == 3 { 2048 } else { 65536 };
+      min_cp = match slen { 2 -> 128, 3 -> 2048, 4 -> 65536 };
       if dec.ok && cp >= min_cp && cp is int[0..=55295, 57344..=1114111] {
         out' = out.push(from_codepoint(cp));
         i' = i + slen;

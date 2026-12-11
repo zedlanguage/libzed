@@ -1,10 +1,10 @@
 // Pure-Zed bzip2 decoder facade (`libzed::codec::bzip2_dec`, `PortCaps = []`).
 //
 // Preserves the public `BzBitR` and `BzHuff` structs along with `bz_br_new`, `bz_br_bits`, and
-// `bz2_decode_limited` (supporting concatenated `BZh1..BZh9` streams, multi-table canonical
-// Huffman, bijective base-2 RLE2/MTF, `O(N)` LF-mapping inverse BWT, RLE1, and per-block plus
-// combined MSB CRC-32 validation). Heavy decoding kernels live in
-// `src.codec.bzip2_dec.{bits,tables,bwt,block}` with zero import cycles.
+// `bz2_decode_limited` (supporting concatenated `BZh1..BZh9` streams, multi-table canonical Huffman,
+// bijective base-2 RLE2/MTF, `O(N)` LF-mapping inverse BWT, RLE1, and per-block plus combined MSB CRC-32
+// validation). Heavy decoding kernels live in `src.codec.bzip2_dec.{bits,tables,bwt,block}` with zero import
+// cycles.
 
 import src.codec.bzip2_dec.bits.{bz_br_bits_raw};
 
@@ -43,8 +43,8 @@ local bz_parse_stream_level(data: [int], pos: int) -> int = if pos + 4 <= data.l
 
 /// Decodes one or more concatenated bzip2 streams (`BZh1..BZh9`) under `max_out` and `max_ratio` caps.
 ///
-/// Fails closed with `#badBzip2` on invalid framing/magic/tables, `#corruptChecksum` on per-block
-/// or combined MSB CRC-32 mismatch, and `#limitExceeded` when output size or ratio exceeds caps.
+/// Fails closed with `#badBzip2` on invalid framing/magic/tables, `#corruptChecksum` on per-block or combined
+/// MSB CRC-32 mismatch, and `#limitExceeded` when output size or ratio exceeds caps.
 bz2_decode_limited(data: [int], max_out: int, max_ratio: int) -> [int]
   | #badBzip2
   | #corruptChecksum
@@ -59,11 +59,11 @@ bz2_decode_limited(data: [int], max_out: int, max_ratio: int) -> [int]
   st = loop {
     initial pos = 0;
     initial .out = codec_empty();
-    initial .err = 0;
+    initial .err: int[0..=3] = 0;
     while pos < data.len && err == 0;
     // Each concatenated stream starts with its own 4-byte `BZh1..BZh9` header.
     lvl = bz_parse_stream_level(data, pos);
-    if lvl < 1 || lvl > 9 {
+    if lvl is not int[1..=9] {
       err' = 1;
     } else {
       // Block size limit is `level * 100_000` bytes (`100 KB .. 900 KB`).
@@ -76,5 +76,5 @@ bz2_decode_limited(data: [int], max_out: int, max_ratio: int) -> [int]
     }
   };
   // Map loop error code back to the exact typed bzip2 error union.
-  match st.err { 1 -> #badBzip2, 2 -> #corruptChecksum, 3 -> #limitExceeded, _ -> st.out }
+  match st.err { 0 -> st.out, 1 -> #badBzip2, 2 -> #corruptChecksum, 3 -> #limitExceeded }
 };

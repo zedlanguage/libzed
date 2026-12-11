@@ -3,9 +3,9 @@
 //
 // Zero monadic wrapper ceremony: workflows are ordinary Zed thunks (`WorkflowThunk` / `AttemptThunk`)
 // composed with `Schedule` retries/repeats, deadline timeout checks, timing instrumentation, fallback
-// recovery (`or_else`, `or_else_fail`), non-intrusive error tapping (`tap_error`), and `O(n)`
-// partial-success fan-out (`collect_all_successes`). Retry combinators explicitly document and
-// enforce idempotent-action contracts (`EffectContract`).
+// recovery (`or_else`, `or_else_fail`), non-intrusive error tapping (`tap_error`), and `O(n)` partial-success
+// fan-out (`collect_all_successes`). Retry combinators explicitly document and enforce idempotent-action
+// contracts (`EffectContract`).
 
 import src.sys.eop.schedule.{Schedule, sched_step};
 
@@ -54,7 +54,12 @@ contract_allows_retry(contract: EffectContract) -> bool = match contract {
 local is_retryable_err(err: EopError) -> bool = match err {
   #notIdempotent -> false,
   #cancelled -> false,
-  _ -> true,
+  #timeout -> true,
+  #retryExhausted -> true,
+  #rateLimited(_) -> true,
+  #bulkheadFull -> true,
+  #circuitOpen(_) -> true,
+  #err(_) -> true,
 };
 
 /// Unreachable fallback thunk for bounds-checked array indexing inside `collect_all_successes`.
@@ -83,8 +88,8 @@ local split_outcome(res: int | EopError) -> (bool, int, EopError) = match res {
 retry_with(schedule: Schedule, action: WorkflowThunk, clock_step: int[0..] -> int[0..]) -> WorkflowRun
   | EopError = retry_attempts(schedule, #idempotentWrite, _attempt -> action(), clock_step);
 
-/// Contract-gated retry over a plain `WorkflowThunk`: fails closed immediately with `#notIdempotent`
-/// when `contract` is `#nonIdempotentWrite`, without executing any retry attempt.
+/// Contract-gated retry over a plain `WorkflowThunk`: fails closed immediately with `#notIdempotent` when
+/// `contract` is `#nonIdempotentWrite`, without executing any retry attempt.
 retry_with_contract(
   schedule: Schedule,
   contract: EffectContract,
@@ -96,9 +101,9 @@ retry_with_contract(
 
 /// Contract-gated retry over an attempt-indexed thunk (`attempt -> int | EopError`).
 ///
-/// Fails closed immediately with `#notIdempotent` if `contract` is `#nonIdempotentWrite`; otherwise
-/// invokes `action(attempt)` starting at `attempt = 0`, stepping `schedule` and `clock_step(delay_ms)`
-/// between retryable failures until success or `#stop`.
+/// Fails closed immediately with `#notIdempotent` if `contract` is `#nonIdempotentWrite`; otherwise invokes
+/// `action(attempt)` starting at `attempt = 0`, stepping `schedule` and `clock_step(delay_ms)` between
+/// retryable failures until success or `#stop`.
 retry_attempts(
   schedule: Schedule,
   contract: EffectContract,
@@ -150,8 +155,8 @@ retry_attempts(
 repeat_with(schedule: Schedule, action: WorkflowThunk, clock_step: int[0..] -> int[0..]) -> WorkflowRun
   | EopError = repeat_attempts(schedule, _attempt -> action(), clock_step);
 
-/// Repeats an attempt-indexed thunk (`attempt -> int | EopError`) while it succeeds and `schedule`
-/// continues, returning the final `WorkflowRun` (last value, total executions, total elapsed ms).
+/// Repeats an attempt-indexed thunk (`attempt -> int | EopError`) while it succeeds and `schedule` continues,
+/// returning the final `WorkflowRun` (last value, total executions, total elapsed ms).
 repeat_attempts(schedule: Schedule, action: AttemptThunk, clock_step: int[0..] -> int[0..]) -> WorkflowRun
   | EopError {
   st = loop {
@@ -253,8 +258,8 @@ collect_all_successes(actions: [WorkflowThunk]) -> CollectOutcome {
   CollectOutcome(successes: st.oks, failures: st.errs)
 }
 
-/// Maps a raw C/FFI status code (`0` = ok, `-1` = `#timeout`, other non-zero = `#err(err_msg)`)
-/// into a typed Zed failure-atom union (`int | EopError`).
+/// Maps a raw C/FFI status code (`0` = ok, `-1` = `#timeout`, other non-zero = `#err(err_msg)`) into a typed
+/// Zed failure-atom union (`int | EopError`).
 ffi_attempt(status_code: int, value: int, err_msg: Utf8String) -> int | EopError = if status_code == 0 {
   value
 } else if status_code == -1 { #timeout } else { #err(msg: err_msg) };

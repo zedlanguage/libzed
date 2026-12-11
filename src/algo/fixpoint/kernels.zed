@@ -1,9 +1,9 @@
-// Bellman-Ford UTVPI feasibility solver and Bourdoncle WTO chaotic interval-fixpoint
-// kernels (`libzed::algo::fixpoint::kernels`, `PortCaps = []`).
+// Bellman-Ford UTVPI feasibility solver and Bourdoncle WTO chaotic interval-fixpoint kernels
+// (`libzed::algo::fixpoint::kernels`, `PortCaps = []`).
 //
-// Isolated as a pure array/domain submodule importing only `src.core.ds`, `src.algo.graph`,
-// and `src.math.num` so `src.algo.fixpoint` remains cycle-free and well under 500 LOC /
-// 80 LOC-per-function budgets. All `.set` updates use `-> []` for Perceus `RC = 1`.
+// Isolated as a pure array/domain submodule importing only `src.core.ds`, `src.algo.graph`, and
+// `src.math.num` so `src.algo.fixpoint` remains cycle-free and well under 500 LOC / 80 LOC-per-function
+// budgets. All `.set` updates use `-> []` for Perceus `RC = 1`.
 
 import src.algo.graph.{DiGraph, WtoElem, bourdoncle_wto, digraph_node_count, digraph_reverse};
 
@@ -70,8 +70,8 @@ local iv_eq(a: IntInterval, b: IntInterval) -> bool = bound_eq(a.lo, b.lo) && bo
 
 // --- Bounded Bellman-Ford Difference-Constraint Feasibility Solver ---
 
-/// Runs up to `min(n, max_rounds)` Bellman-Ford edge-relaxation rounds over zero-initialized
-/// potentials, returning feasible potentials, `#infeasible` (negative cycle), or `#fuelExhausted`.
+/// Runs up to `min(n, max_rounds)` Bellman-Ford edge-relaxation rounds over zero-initialized potentials,
+/// returning feasible potentials, `#infeasible` (negative cycle), or `#fuelExhausted`.
 utvpi_bellman_ford_raw(n: int[0..], srcs: [int], dsts: [int], weights: [int], max_rounds: int) -> [int]
   | #infeasible
   | #fuelExhausted = if max_rounds < 1 { #fuelExhausted } else if n == 0 { [] } else {
@@ -93,8 +93,10 @@ utvpi_bellman_ford_raw(n: int[0..], srcs: [int], dsts: [int], weights: [int], ma
       w = fp_get(weights, ei, 0);
       cand = fp_get(d, u, 0) + w;
       cur = fp_get(d, v, 0);
-      d' = if cand < cur { fp_set(d, v, cand) } else { d };
-      ch' = ch || cand < cur;
+      if cand < cur {
+        d' = fp_set(d, v, cand);
+        ch' = true;
+      };
       ei' = ei + 1;
     };
     dist' = relax.d;
@@ -169,8 +171,10 @@ local wto_sweep_once(
     is_h = fp_get(is_head, u, 0) == 1;
     next_iv = if is_h && do_widen { iv_widen(prev, transferred) } else { iv_join(prev, transferred) };
     diff = !iv_eq(prev, next_iv);
-    st' = if diff { iv_set(st, u, next_iv) } else { st };
-    ch' = ch || diff;
+    if diff {
+      st' = iv_set(st, u, next_iv);
+      ch' = true;
+    };
     k' = k + 1;
   };
   (sweep.st, sweep.ch)

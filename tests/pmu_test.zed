@@ -180,11 +180,8 @@ test_pmu_multiplexing_and_heap_telemetry() -> bool {
 
 // --- 4. Exact `1x -> 8x` Scaling Verdicts & Fail-Closed Negative Controls ---
 
-/// Verifies every `1x -> 8x` threshold (`<= 1.5x` O(1), `<= 2.0x` O(log n), `<= 9.0x` preferred, `< 10.5x`
-/// hard cap) and negative controls (quadratic work, 1-byte `ExpectZero`, zero `MustAllocate`, heap leak, zero
-/// work, and multiplexed samples).
-test_pmu_scaling_verdicts_and_negatives() -> bool {
-  // Positive passing regimes:
+/// Verifies positive passing `1x -> 8x` scaling regimes and threshold constants.
+local check_pmu_positive_regimes() -> bool {
   v_o1 = bench_eval_scaling(
     ScalingInput(small_work: 1000, large_work: 1500, small_bytes: 0, large_bytes: 0, live_after: 0),
     #o1,
@@ -205,7 +202,24 @@ test_pmu_scaling_verdicts_and_negatives() -> bool {
     #nlogn,
     #mustAllocate,
   );
+  bench_scale_factor() == 8
+    && bench_preferred_ratio_x10() == 90
+    && bench_hard_limit_ratio_x10() == 105
+    && bench_o1_limit_ratio_x10() == 15
+    && bench_ologn_limit_ratio_x10() == 20
+    && v_o1 is #passPreferred
+    && v_log is #passPreferred
+    && v_lin_pref is #passPreferred
+    && v_nlogn_hard is #passHardCap
+    && bench_verdict_passed(v_o1)
+    && bench_verdict_passed(v_nlogn_hard)
+    && bench_verdict_code(v_o1) == 0
+}
 
+/// Verifies every `1x -> 8x` threshold (`<= 1.5x` O(1), `<= 2.0x` O(log n), `<= 9.0x` preferred, `< 10.5x`
+/// hard cap) and negative controls (quadratic work, 1-byte `ExpectZero`, zero `MustAllocate`, heap leak, zero
+/// work, and multiplexed samples).
+test_pmu_scaling_verdicts_and_negatives() -> bool {
   // Negative controls (MUST fail closed):
   v_quad = bench_eval_scaling(
     ScalingInput(small_work: 1000, large_work: 64000, small_bytes: 0, large_bytes: 0, live_after: 0),
@@ -256,19 +270,7 @@ test_pmu_scaling_verdicts_and_negatives() -> bool {
     #linear,
     #expectZero,
   );
-
-  bench_scale_factor() == 8
-    && bench_preferred_ratio_x10() == 90
-    && bench_hard_limit_ratio_x10() == 105
-    && bench_o1_limit_ratio_x10() == 15
-    && bench_ologn_limit_ratio_x10() == 20
-    && v_o1 is #passPreferred
-    && v_log is #passPreferred
-    && v_lin_pref is #passPreferred
-    && v_nlogn_hard is #passHardCap
-    && bench_verdict_passed(v_o1)
-    && bench_verdict_passed(v_nlogn_hard)
-    && bench_verdict_code(v_o1) == 0
+  check_pmu_positive_regimes()
     && v_quad is #failWorkRegression
     && v_o1_over is #failWorkRegression
     && v_log_over is #failWorkRegression

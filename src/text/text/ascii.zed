@@ -1,10 +1,9 @@
-// Pure ASCII character classification, case folding, base-10/base-16 formatting
-// and parsing, and balanced-rope string joining (`src.text.text.ascii`, `PortCaps = []`).
+// Pure ASCII character classification, case folding, base-10/base-16 formatting and parsing, and
+// balanced-rope string joining (`src.text.text.ascii`, `PortCaps = []`).
 //
-// Delegated to by the public `src.text.text` facade so every formatting and
-// lexical helper stays modular, strictly iterative (`O(N)` / `O(log N)`), and
-// free of brute-force match ladders via prelude `ascii_str`, `dec_digit`, and
-// `hex_nibble`.
+// Delegated to by the public `src.text.text` facade so every formatting and lexical helper stays modular,
+// strictly iterative (`O(N)` / `O(log N)`), and free of brute-force match ladders via prelude `ascii_str`,
+// `dec_digit`, and `hex_nibble`.
 
 // --- ASCII Character Predicates & Case Folding (`O(1)`) ---
 
@@ -18,16 +17,16 @@ ascii_is_lower(b: int) -> bool = b is int[97..=122];
 ascii_is_upper(b: int) -> bool = b is int[65..=90];
 
 /// Returns `true` when `b` is an ASCII alphabetic letter (`'A'..'Z'` or `'a'..'z'`).
-ascii_is_alpha(b: int) -> bool = ascii_is_lower(b) || ascii_is_upper(b);
+ascii_is_alpha(b: int) -> bool = b is int[65..=90, 97..=122];
 
 /// Returns `true` when `b` is an ASCII letter or decimal digit.
-ascii_is_alnum(b: int) -> bool = ascii_is_alpha(b) || ascii_is_digit(b);
+ascii_is_alnum(b: int) -> bool = b is int[48..=57, 65..=90, 97..=122];
 
 /// Returns `true` when `b` can start an ASCII identifier (`[A-Za-z_]`, `'_' == 95`).
-ascii_is_ident_start(b: int) -> bool = ascii_is_alpha(b) || b == 95;
+ascii_is_ident_start(b: int) -> bool = b is int[65..=90, 95, 97..=122];
 
 /// Returns `true` when `b` can continue an ASCII identifier (`[A-Za-z0-9_]`).
-ascii_is_ident_continue(b: int) -> bool = ascii_is_alnum(b) || b == 95;
+ascii_is_ident_continue(b: int) -> bool = b is int[48..=57, 65..=90, 95, 97..=122];
 
 /// Returns `true` when `b` is ASCII whitespace: TAB (`9`), LF (`10`), CR (`13`), or SP (`32`).
 ascii_is_space(b: int) -> bool = b is int[9..=10, 13, 32];
@@ -42,28 +41,28 @@ ascii_fold_lower(b: int) -> int = if ascii_is_upper(b) { b + 32 } else { b };
 ascii_fold_upper(b: int) -> int = if ascii_is_lower(b) { b - 32 } else { b };
 
 /// Decodes one ASCII hex digit into its nibble value `0..=15`, or fails with `#invalidHex`.
-ascii_decode_hex_val(b: int) -> int | #invalidHex = if b >= 48 && b <= 57 {
+ascii_decode_hex_val(b: int) -> int[0..=15] | #invalidHex = if b is int[48..=57] {
   // Decimal digits `'0'..'9'` map to `0..=9`.
-  b - 48
-} else if b >= 65 && b <= 70 {
+  bitAnd(b - 48, 15)
+} else if b is int[65..=70] {
   // Uppercase `'A'..'F'` (`65..=70`) map to `10..=15`.
-  b - 55
-} else if b >= 97 && b <= 102 {
+  bitAnd(b - 55, 15)
+} else if b is int[97..=102] {
   // Lowercase `'a'..'f'` (`97..=102`) map to `10..=15`.
-  b - 87
+  bitAnd(b - 87, 15)
 } else { #invalidHex };
 
 // --- Printable ASCII & Balanced String Assembly ---
 
-/// Maps a printable ASCII byte (`32..=126`) or TAB/LF/CR (`9`, `10`, `13`) to a
-/// 1-byte `Utf8String` via prelude `ascii_str`, substituting `"?"` for all other values.
+/// Maps a printable ASCII byte (`32..=126`) or TAB/LF/CR (`9`, `10`, `13`) to a 1-byte `Utf8String` via
+/// prelude `ascii_str`, substituting `"?"` for all other values.
 ascii_format_byte(b: int) -> Utf8String = if b is int[9..=10, 13, 32..=126] {
   // Interval test proves `b` is inside valid 7-bit ASCII (`0..=127`).
   ascii_str(b)
 } else { "?" };
 
-/// Joins `parts` with `sep` using pairwise balanced tree reduction (`O(N)` concats,
-/// `O(log N)` rope height) so callers avoid linear left-leaning string accumulation.
+/// Joins `parts` with `sep` using pairwise balanced tree reduction (`O(N)` concats, `O(log N)` rope height)
+/// so callers avoid linear left-leaning string accumulation.
 ascii_join_str(parts: [Utf8String], sep: Utf8String) -> Utf8String = if parts.len == 0 {
   ""
 } else if parts.len == 1 { parts[0] else #outOfBounds -> "" } else {
@@ -92,8 +91,8 @@ ascii_join_str(parts: [Utf8String], sep: Utf8String) -> Utf8String = if parts.le
   reduced[0] else #outOfBounds -> ""
 };
 
-/// Repeats `s` `count` times via binary doubling (`O(log count)` rope nodes).
-/// Returns `""` whenever `count <= 0` or `s` is empty.
+/// Repeats `s` `count` times via binary doubling (`O(log count)` rope nodes). Returns `""` whenever
+/// `count <= 0` or `s` is empty.
 ascii_repeat_str(s: Utf8String, count: int) -> Utf8String = if count <= 0 || len(s) == 0 { "" } else {
   // Invariant: `out ++ (chunk repeated rem times) == s repeated count times`.
   loop {
@@ -102,16 +101,20 @@ ascii_repeat_str(s: Utf8String, count: int) -> Utf8String = if count <= 0 || len
     initial .out = "";
     while rem > 0;
     // Include the current power-of-two chunk when the low bit of `rem` is set.
-    out' = if rem mod 2 != 0 { out ++ chunk } else { out };
+    if rem mod 2 != 0 {
+      out' = out ++ chunk;
+    };
     next_rem = rem div 2;
     // Only double `chunk` if another iteration remains, avoiding an unused allocation.
-    chunk' = if next_rem > 0 { chunk ++ chunk } else { chunk };
+    if next_rem > 0 {
+      chunk' = chunk ++ chunk;
+    };
     rem' = next_rem;
   }.out
 };
 
-/// Converts an array of ASCII byte values into a `Utf8String` in `O(N)` via array
-/// fragment collection followed by a single balanced join.
+/// Converts an array of ASCII byte values into a `Utf8String` in `O(N)` via array fragment collection
+/// followed by a single balanced join.
 ascii_format_u8_array(bs: [int]) -> Utf8String {
   // Collect one 1-byte string per entry into a flat array.
   frags = loop {
@@ -137,8 +140,8 @@ ascii_bytes_to_u8(bs: Bytes) -> [int] = loop {
 
 // --- Pure Integer & Hexadecimal Formatting / Parsing ---
 
-/// Reverses a `[Utf8String]` digit array collected least-significant-first and joins
-/// all digits into a single balanced `Utf8String` in `O(D)` work.
+/// Reverses a `[Utf8String]` digit array collected least-significant-first and joins all digits into a single
+/// balanced `Utf8String` in `O(D)` work.
 local join_reversed_digits(rev: [Utf8String]) -> Utf8String {
   ordered = loop {
     initial i = rev.len - 1;
@@ -169,8 +172,8 @@ ascii_int_to_dec(n: int) -> Utf8String = if n < 0 {
   "-" ++ format_dec_nonneg(abs(n))
 } else { format_dec_nonneg(n) };
 
-/// Lowercase hexadecimal formatting for non-negative integers (`O(log16 n)`),
-/// returning `"0"` for `n <= 0` and delegating each nibble to prelude `hex_nibble`.
+/// Lowercase hexadecimal formatting for non-negative integers (`O(log16 n)`), returning `"0"` for `n <= 0`
+/// and delegating each nibble to prelude `hex_nibble`.
 ascii_int_to_hex(n: int) -> Utf8String = if n <= 0 { "0" } else {
   // Extract nibbles least-significant-first; `rem > 0` proves `rem mod 16` is in `0..=15`.
   rev = loop {
@@ -190,8 +193,8 @@ ascii_int_to_hex_padded(n: int, min_width: int) -> Utf8String {
   ascii_repeat_str("0", pad) ++ raw
 }
 
-/// Parses a signed base-10 integer (`[+-]?[0-9]+`) from ASCII byte values (`[int]`),
-/// returning `#invalidInt` on empty input, bare sign, or any non-digit byte.
+/// Parses a signed base-10 integer (`[+-]?[0-9]+`) from ASCII byte values (`[int]`), returning `#invalidInt`
+/// on empty input, bare sign, or any non-digit byte.
 ascii_parse_dec_u8(bs: [int]) -> int | #invalidInt = if bs.len == 0 { #invalidInt } else {
   first = bs[0] else #outOfBounds -> 0;
   neg = first == 45;
@@ -210,7 +213,9 @@ ascii_parse_dec_u8(bs: [int]) -> int | #invalidInt = if bs.len == 0 { #invalidIn
       b = bs[i] else #outOfBounds -> 0;
       d_ok = ascii_is_digit(b);
       ok' = d_ok;
-      acc' = if d_ok { acc * 10 + (b - 48) } else { acc };
+      if d_ok {
+        acc' = acc * 10 + (b - 48);
+      };
       i' = i + 1;
     };
     if !st.ok { #invalidInt } else if neg { -st.acc } else { st.acc }

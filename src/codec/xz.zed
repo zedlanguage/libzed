@@ -1,9 +1,9 @@
 // Pure-Zed `.xz` v1.0.4 stream encoder and decoder (`libzed::codec::xz`, `PortCaps = []`).
 //
-// Decodes single and concatenated multi-stream `.xz` files with LZMA2/LZMA1 blocks, CRC32 and
-// CRC64-ECMA integrity checks, index & footer verification, and anti-bomb limits; encodes
-// canonical CRC64-ECMA `.xz` streams compatible with standard `unxz`. Heavy VLI, check, block,
-// index, and footer helpers live in `src.codec.xz.{vli_check,block}` with zero import cycles.
+// Decodes single and concatenated multi-stream `.xz` files with LZMA2/LZMA1 blocks, CRC32 and CRC64-ECMA
+// integrity checks, index & footer verification, and anti-bomb limits; encodes canonical CRC64-ECMA `.xz`
+// streams compatible with standard `unxz`. Heavy VLI, check, block, index, and footer helpers live in
+// `src.codec.xz.{vli_check,block}` with zero import cycles.
 
 import src.codec.crc.{
   codec_append,
@@ -35,8 +35,8 @@ local xz_has_stream_header(data: [int], pos: int) -> bool = pos + 12 <= data.len
 
 /// Decodes all consecutive blocks of one `.xz` stream starting at `start` until the `0x00` index.
 ///
-/// Accumulates decoded bytes into `out_in` and records each block's `(unpadded, uncompressed)`
-/// sizes for subsequent stream-index verification.
+/// Accumulates decoded bytes into `out_in` and records each block's `(unpadded, uncompressed)` sizes for
+/// subsequent stream-index verification.
 local xz_decode_stream_blocks(
   data: [int],
   start: int[0..],
@@ -52,7 +52,7 @@ local xz_decode_stream_blocks(
     initial .ups = codec_empty();
     initial .ucs = codec_empty();
     initial b_done = false;
-    initial .b_err = 0;
+    initial .b_err: int[0..=3] = 0;
     while !b_done && b_err == 0;
     if p >= data.len {
       // Stream ended before reaching the `0x00` index indicator byte.
@@ -88,13 +88,13 @@ local xz_decode_stream_blocks(
     }
   };
   match blks.b_err {
-    1 -> #badXz,
-    2 -> #corruptChecksum,
-    3 -> #limitExceeded,
-    _ -> {
+    0 -> {
       idx_p = blks.p;
       if idx_p >= 0 { (idx_p, blks.acc, blks.ups, blks.ucs) } else { #badXz }
     },
+    1 -> #badXz,
+    2 -> #corruptChecksum,
+    3 -> #limitExceeded,
   }
 }
 
@@ -113,7 +113,7 @@ local xz_decode_one_stream(data: [int], pos: int[0..], out: [int], eff_max: int,
   ctype = codec_get_u8(data, pos + 7);
   match xz_check_size(ctype) {
     #badXz -> #badXz,
-    _ -> match xz_decode_stream_blocks(data, pos + 12, ctype, out, eff_max, max_ratio) {
+    _csz -> match xz_decode_stream_blocks(data, pos + 12, ctype, out, eff_max, max_ratio) {
       #badXz -> #badXz,
       #corruptChecksum -> #corruptChecksum,
       #limitExceeded -> #limitExceeded,
@@ -128,8 +128,8 @@ local xz_decode_one_stream(data: [int], pos: int[0..], out: [int], eff_max: int,
 
 /// Decodes one or more concatenated `.xz` v1.0.4 streams enforcing `max_out`, `max_ratio`, and CRCs.
 ///
-/// Fails closed with `#badXz` on malformed framing/filters/padding, `#corruptChecksum` on header,
-/// block, index, or footer checksum mismatch, and `#limitExceeded` when output or ratio caps trip.
+/// Fails closed with `#badXz` on malformed framing/filters/padding, `#corruptChecksum` on header, block,
+/// index, or footer checksum mismatch, and `#limitExceeded` when output or ratio caps trip.
 xz_decode_limited(data: [int], max_out: int, max_ratio: int) -> [int]
   | #badXz
   | #corruptChecksum
@@ -144,7 +144,7 @@ xz_decode_limited(data: [int], max_out: int, max_ratio: int) -> [int]
   st = loop {
     initial pos = 0;
     initial .out = codec_empty();
-    initial .err = 0;
+    initial .err: int[0..=3] = 0;
     while pos < data.len && err == 0;
     p0 = if pos >= 0 { pos } else { 0 };
     match xz_decode_one_stream(data, p0, out, eff_max, max_ratio) {
@@ -163,7 +163,7 @@ xz_decode_limited(data: [int], max_out: int, max_ratio: int) -> [int]
       },
     }
   };
-  match st.err { 1 -> #badXz, 2 -> #corruptChecksum, 3 -> #limitExceeded, _ -> st.out }
+  match st.err { 0 -> st.out, 1 -> #badXz, 2 -> #corruptChecksum, 3 -> #limitExceeded }
 };
 
 /// Default-budget `.xz` decode (64 MiB max output, 100x max compression ratio).

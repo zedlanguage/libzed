@@ -1,9 +1,9 @@
 // Stable 8-bit LSD radix sort kernels (`libzed::core::ds::radix`, `PortCaps = []`).
 //
-// Sorts parallel `(keys, vals)` arrays in `O(N * byte_width)` time with zero comparison blowup.
-// Signed keys are biased to non-negative values before sorting and unshifted afterward. Every
-// histogram, prefix-sum, and scatter `.set` uses an empty-array unreachable arm (`-> []`) so
-// Perceus preserves `RC = 1` in-place mutation across all buckets and output slots.
+// Sorts parallel `(keys, vals)` arrays in `O(N * byte_width)` time with zero comparison blowup. Signed keys
+// are biased to non-negative values before sorting and unshifted afterward. Every histogram, prefix-sum, and
+// scatter `.set` uses an empty-array unreachable arm (`-> []`) so Perceus preserves `RC = 1` in-place
+// mutation across all buckets and output slots.
 
 import src.core.ds.arrays.{fill_ints_raw};
 
@@ -51,8 +51,10 @@ local radix_pass_u8(keys: [int], vals: [int], shift_bits: int[0..]) -> ([int], [
     b = bitAnd(shr(k, shift_bits), 255);
     dst = pos[b] else #outOfBounds -> 0;
     // Write `(k, v)` to `dst` and bump `pos[b]`; guard bounds so `-> []` is unreachable.
-    out_k' = if dst >= 0 && dst < n { out_k.set(dst, k) else #outOfBounds -> [] } else { out_k };
-    out_v' = if dst >= 0 && dst < n { out_v.set(dst, v) else #outOfBounds -> [] } else { out_v };
+    if dst >= 0 && dst < n {
+      out_k' = out_k.set(dst, k) else #outOfBounds -> [];
+      out_v' = out_v.set(dst, v) else #outOfBounds -> [];
+    };
     pos' = pos.set(b, dst + 1) else #outOfBounds -> [];
     i' = i + 1;
   };
@@ -86,8 +88,8 @@ local radix_shift_keys(ks: [int], delta: int) -> [int] = if delta == 0 { ks } el
   }.out
 };
 
-/// Stably sorts parallel `(keys, vals)` arrays (clamped to `min(keys.len, vals.len)`)
-/// by arbitrary signed or non-negative integer `keys` in `O(N * byte_width)` time.
+/// Stably sorts parallel `(keys, vals)` arrays (clamped to `min(keys.len, vals.len)`) by arbitrary signed or
+/// non-negative integer `keys` in `O(N * byte_width)` time.
 radix_sort_pairs_impl(keys: [int], vals: [int]) -> ([int], [int]) {
   // Clamp both slices to their shared prefix length before sorting.
   n = min(keys.len, vals.len);

@@ -1,15 +1,15 @@
-// Container-agnostic VFS mount, `O(1)` format sniffer, cost-driven entry materialization,
-// and spill-budget enforcement (`libzed::vfs::container`, `PortCaps = []`).
+// Container-agnostic VFS mount, `O(1)` format sniffer, cost-driven entry materialization, and spill-budget
+// enforcement (`libzed::vfs::container`, `PortCaps = []`).
 //
 // Exports:
-//   - `VfsState`: mutable session state threading `VfsAllowance`, `VfsCachePolicy`,
-//     `VfsTracker` telemetry, two-tier `VfsSliceCache`, and monotonic spill handle IDs.
+//   - `VfsState`: mutable session state threading `VfsAllowance`, `VfsCachePolicy`, `VfsTracker` telemetry,
+//     two-tier `VfsSliceCache`, and monotonic spill handle IDs.
 //   - `vfs_sniff_slice`: strictly `O(1)` zero-allocation container format sniffer.
-//   - `vfs_open_slice`: sniffs and mounts ZIP, TAR, RAR5, or compressed `.tar.{gz,bz2,xz}`
-//     into a unified `VfsMount`, caching decompressed `.tar` images across nested lookups.
-//   - `vfs_open_entry`: resolves a normalized entry path to an `O(1)` zero-copy `VfsSlice`
-//     when stored, or executes cost-driven StreamDirect / MemoryCache / TempFileSpill
-//     decompression with anti-bomb ratio checks and CRC-32 validation.
+//   - `vfs_open_slice`: sniffs and mounts ZIP, TAR, RAR5, or compressed `.tar.{gz,bz2,xz}` into a unified
+//     `VfsMount`, caching decompressed `.tar` images across nested lookups.
+//   - `vfs_open_entry`: resolves a normalized entry path to an `O(1)` zero-copy `VfsSlice` when stored, or
+//     executes cost-driven StreamDirect / MemoryCache / TempFileSpill decompression with anti-bomb ratio
+//     checks and CRC-32 validation.
 //
 // Pure, zero ambient capabilities (`PortCaps = []`).
 
@@ -47,8 +47,8 @@ import src.vfs.tar_view.{vfs_mount_tar};
 
 import src.vfs.zip_view.{VfsEntryRec, VfsMount, vfs_empty_entry_rec, vfs_mount_lookup, vfs_mount_zip};
 
-/// Mutable VFS session state threading inflation allowance, cache policy, telemetry, and LRU cache.
-/// Every container open and entry materialization threads `VfsState` purely without global state.
+/// Mutable VFS session state threading inflation allowance, cache policy, telemetry, and LRU cache. Every
+/// container open and entry materialization threads `VfsState` purely without global state.
 struct VfsState {
   /// Cumulative anti-bomb budget (nesting depth, inflated bytes, ratio caps, FD limits).
   allowance: VfsAllowance,
@@ -62,16 +62,16 @@ struct VfsState {
   next_spill_id: int,
 }
 
-/// Computes the tighter of the policy spill cap and the spill LRU tier's physical capacity
-/// so spill accounting never admits an entry that the cache tier would immediately reject.
+/// Computes the tighter of the policy spill cap and the spill LRU tier's physical capacity so spill
+/// accounting never admits an entry that the cache tier would immediately reject.
 local vfs_eff_max_spill(st: VfsState) -> int = min(st.policy.max_spill_bytes, st.cache.spill.cap_bytes);
 
 /// Strictly `O(1)`, zero-alloc magic sniffer over `s` (TAR requires `len >= 512` + valid checksum).
 vfs_sniff_slice(s: VfsSlice) -> int = vfs_sniff_format_id(s);
 
-/// Opens a compressed `.tar.gz`, `.tar.bz2`, or `.tar.xz` container slice `s`, checking the
-/// two-tier LRU cache keyed by `(slice_identity(s), "tar")` before inflating under the shared
-/// `VfsAllowance` byte and compression-ratio limits.
+/// Opens a compressed `.tar.gz`, `.tar.bz2`, or `.tar.xz` container slice `s`, checking the two-tier LRU
+/// cache keyed by `(slice_identity(s), "tar")` before inflating under the shared `VfsAllowance` byte and
+/// compression-ratio limits.
 local vfs_open_compressed_tar(comp_kind: int, s: VfsSlice, st: VfsState) -> (VfsMount, VfsState)
   | #badTar
   | #badGzip
@@ -202,9 +202,9 @@ vfs_open_slice(s: VfsSlice, st: VfsState) -> (VfsMount, VfsState)
   }
 }
 
-/// Handles compressed (non-stored) entry materialization after `vfs_decide_materialization`
-/// selects `StreamDirect`, `MemCache`, or `TempSpill`: enforces compression-ratio bounds,
-/// consults the LRU cache when `plan` is cacheable, decompresses on miss, and records telemetry.
+/// Handles compressed (non-stored) entry materialization after `vfs_decide_materialization` selects
+/// `StreamDirect`, `MemCache`, or `TempSpill`: enforces compression-ratio bounds, consults the LRU cache when
+/// `plan` is cacheable, decompresses on miss, and records telemetry.
 local vfs_open_compressed_entry(m: VfsMount, rec: VfsEntryRec, plan: int, st: VfsState) -> (
   VfsSlice,
   VfsState,
@@ -258,8 +258,8 @@ local vfs_open_compressed_entry(m: VfsMount, rec: VfsEntryRec, plan: int, st: Vf
   },
 };
 
-/// Opens `raw_path` from `m`: `O(1)` zero-copy `VfsSlice` when stored, else cost-driven
-/// StreamDirect / MemoryCache / TempFileSpill with CRC-32 and anti-bomb ratio checks.
+/// Opens `raw_path` from `m`: `O(1)` zero-copy `VfsSlice` when stored, else cost-driven StreamDirect /
+/// MemoryCache / TempFileSpill with CRC-32 and anti-bomb ratio checks.
 vfs_open_entry(m: VfsMount, raw_path: [int], hint: int, expected_reads: int, st: VfsState) -> (
   VfsSlice,
   VfsState,

@@ -80,8 +80,8 @@ bin_decode_u32(data: [int], pos: int, is_big: bool) -> int {
 
 /// Decodes an unsigned LEB128 varint starting at `data[start_pos]` up to 70 bits (10 bytes).
 ///
-/// Returns `(next_pos, value)` on success, `#eof` on truncated input, or `#overflow` when the
-/// continuation bit stays set past bit shift `63` (`shift >= 70`).
+/// Returns `(next_pos, value)` on success, `#eof` on truncated input, or `#overflow` when the continuation
+/// bit stays set past bit shift `63` (`shift >= 70`).
 bin_decode_uleb128(data: [int], start_pos: int) -> (int, int) | #eof | #overflow {
   st = loop {
     initial .p = start_pos;
@@ -89,7 +89,7 @@ bin_decode_uleb128(data: [int], start_pos: int) -> (int, int) | #eof | #overflow
     initial .acc = 0;
     initial done = false;
     // Closed status domain: `0 = running/ok`, `1 = #eof`, `2 = #overflow`.
-    initial .err = 0;
+    initial .err: int[0..=2] = 0;
     while !done && err == 0;
     eof = p >= data.len;
     overflow = shift >= 70;
@@ -105,5 +105,5 @@ bin_decode_uleb128(data: [int], start_pos: int) -> (int, int) | #eof | #overflow
     done' = !eof && !overflow && bitAnd(b, 128) == 0;
     shift' = shift + 7;
   };
-  match st.err { 1 -> #eof, 2 -> #overflow, _ -> (st.p, st.acc) }
+  match st.err { 0 -> (st.p, st.acc), 1 -> #eof, 2 -> #overflow }
 }

@@ -1,10 +1,9 @@
-// Incremental dependency DAG, glitch-free dirty-cone propagation with Adapton early cutoff,
-// and 5-tier `ChangeStratum` + 4-axis reactivity budget planning (`libzed::algo::incremental`,
-// `PortCaps = []`).
+// Incremental dependency DAG, glitch-free dirty-cone propagation with Adapton early cutoff, and 5-tier
+// `ChangeStratum` + 4-axis reactivity budget planning (`libzed::algo::incremental`, `PortCaps = []`).
 //
-// Pure, zero compiler dependencies, strictly iterative. Heavy min-heap wave propagation and
-// validation kernels live in `src.algo.incremental.wave` while this module retains the full
-// public struct and function API.
+// Pure, zero compiler dependencies, strictly iterative. Heavy min-heap wave propagation and validation
+// kernels live in `src.algo.incremental.wave` while this module retains the full public struct and function
+// API.
 
 import src.algo.graph.{DiGraph, digraph_from_edges, digraph_reverse, topo_sort};
 
@@ -18,8 +17,8 @@ import src.algo.incremental.wave.{
 
 import src.core.ds.{fill_ints};
 
-// --- 1. 5-Tier `ChangeStratum` Lattice and 4-Axis Budget Profiles ---
-// Strata: `0 = Static, 1 = InitOnce, 2 = LoopInvariant, 3 = WaveReactive, 4 = HotTransient`.
+// --- 1. 5-Tier `ChangeStratum` Lattice and 4-Axis Budget Profiles --- Strata:
+// `0 = Static, 1 = InitOnce, 2 = LoopInvariant, 3 = WaveReactive, 4 = HotTransient`.
 
 /// Stratum `0`: compile-time static constant.
 stratum_static() -> int[0..=4] = 0;
@@ -92,8 +91,8 @@ inc_o1_stratum_lookup(stratum: int, profile_id: int, is_secret: bool) -> int {
 
 // --- 2. Acyclic Incremental Dependency DAG & Wave Propagation ---
 
-/// Acyclic incremental dependency graph with CSR forward/reverse adjacency, topological
-/// ranks, node opcodes (`0=Input, 1=Add, 2=Mul, 3=Mod, 4=Clamp`), and epoch dedup stamps.
+/// Acyclic incremental dependency graph with CSR forward/reverse adjacency, topological ranks, node opcodes
+/// (`0=Input, 1=Add, 2=Mul, 3=Mod, 4=Clamp`), and epoch dedup stamps.
 struct IncDag {
   local _tag: #incDag = #incDag,
   node_count: int[0..],
@@ -121,8 +120,8 @@ struct WaveStats {
 /// Enqueue output bundle pairing updated min-heap arrays with the epoch stamp table.
 struct IncEnqOut { qn: [int], qr: [int], qse: [int] }
 
-/// Validates bounds/acyclicity (`#invalidDag` / `#cyclic`), builds CSR + transpose graphs,
-/// and evaluates the initial topological wave across all nodes.
+/// Validates bounds/acyclicity (`#invalidDag` / `#cyclic`), builds CSR + transpose graphs, and evaluates the
+/// initial topological wave across all nodes.
 inc_dag_build(
   node_count: int,
   srcs: [int],
@@ -221,8 +220,8 @@ inc_eval_batch(dag: IncDag) -> [int] = loop {
   i' = i + 1;
 }.vs;
 
-/// Incremental wave update with `O(1)` epoch deduplication and Adapton early cutoff
-/// (`O(|cone| log |cone|)`; returns `#invalidNode` if `edited_node` is not an input node).
+/// Incremental wave update with `O(1)` epoch deduplication and Adapton early cutoff (`O(|cone| log |cone|)`;
+/// returns `#invalidNode` if `edited_node` is not an input node).
 inc_eval_wave_cutoff(dag: IncDag, edited_node: int, new_val: int) -> (IncDag, WaveStats)
   | #invalidNode = if edited_node < 0
   || edited_node >= dag.node_count

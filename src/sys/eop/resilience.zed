@@ -104,8 +104,8 @@ rate_limiter_can_acquire_o1(
 
 /// Attempts to consume `cost` tokens at `now_ms`, returning `(next_limiter, decision)` in `O(1)`.
 ///
-/// Fails closed with `#exceedsCapacity` when `cost > rl.capacity` so callers never livelock waiting for
-/// an impossible token budget.
+/// Fails closed with `#exceedsCapacity` when `cost > rl.capacity` so callers never livelock waiting for an
+/// impossible token budget.
 rate_limiter_try_acquire(rl: RateLimiter, now_ms: int[0..], cost: int[1..]) -> (
   RateLimiter,
   RateLimitDecision,

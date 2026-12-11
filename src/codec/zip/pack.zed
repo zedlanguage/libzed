@@ -29,7 +29,7 @@ zip_pack_entries(entries: [ArchiveEntry], use_deflate: bool) -> [int]
     initial i = 0;
     initial .local_buf = codec_empty();
     initial .cd_buf = codec_empty();
-    initial .err = 0;
+    initial .err: int[0..=2] = 0;
     while i < entries.len && err == 0;
     e = entries[i] else #outOfBounds -> ArchiveEntry(path: codec_empty(), data: codec_empty(), is_dir: false);
     if !archive_validate_path(e.path) {
@@ -56,11 +56,11 @@ zip_pack_entries(entries: [ArchiveEntry], use_deflate: bool) -> [int]
   };
   // Check final buffer sizes against 32-bit EOCD `cd_size` and `cd_offset` limits.
   match st.err {
-    1 -> #unsafeArchivePath,
-    2 -> #limitExceeded,
-    _ -> if st.local_buf.len > 4294967295 || st.cd_buf.len > 4294967295 { #limitExceeded } else {
+    0 -> if st.local_buf.len > 4294967295 || st.cd_buf.len > 4294967295 { #limitExceeded } else {
       eocd = zip_build_eocd(entries.len, st.cd_buf.len, st.local_buf.len);
       codec_append(codec_append(st.local_buf, st.cd_buf), eocd)
     },
+    1 -> #unsafeArchivePath,
+    2 -> #limitExceeded,
   }
 };

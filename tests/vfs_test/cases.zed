@@ -1,0 +1,413 @@
+// Test case implementations and fixture helpers for `tests.vfs_test` (`PortCaps = []`).
+//
+// Imported by `tests/vfs_test.zed` so both modules remain cleanly `<= 500` LOC while preserving every public
+// `test_*` and `jit_vfs_*` ABI entrypoint in `tests/vfs_test.zed`.
+
+import src.codec.archive.{ARCH_TAR_BZ2, ARCH_TAR_GZ, ARCH_TAR_XZ, archive_pack};
+
+import src.codec.archive_base.{ArchiveEntry};
+
+import src.codec.crc.{codec_bytes_eq, codec_empty, codec_zeros};
+
+import src.codec.rar.{rar5_pack_stored};
+
+import src.codec.tar.{tar_pack};
+
+import src.codec.zip.{zip_pack};
+
+import src.vfs.cache.{vfs_cache_clear, vfs_cache_get, vfs_cache_insert, vfs_cache_new};
+
+import src.vfs.container.{VfsState, vfs_open_entry, vfs_open_slice};
+
+import src.vfs.core.{
+  vfs_context_default,
+  vfs_resolve_chain,
+  vfs_state_new,
+  vfs_teardown_state,
+  vfs_walk_recursive,
+};
+
+import src.vfs.policy.{
+  VFS_HINT_NESTED,
+  VFS_HINT_RANDOM,
+  VFS_HINT_REPEATED,
+  VFS_HINT_SINGLE_SEQ,
+  VFS_PLAN_MEM_CACHE,
+  VFS_PLAN_STREAM_DIRECT,
+  VFS_PLAN_TEMP_SPILL,
+  VFS_PLAN_ZERO_COPY,
+  vfs_allowance_check_ratio,
+  vfs_allowance_enter_nested,
+  vfs_allowance_new,
+  vfs_allowance_reserve,
+  vfs_budget_default,
+  vfs_cache_policy_default,
+  vfs_decide_materialization,
+  vfs_tracker_is_clean,
+  vfs_tracker_new,
+  vfs_tracker_open_spill,
+};
+
+import src.vfs.slice.{
+  SLICE_BACKING_SPILL,
+  VfsSlice,
+  vfs_normalize_entry_path,
+  vfs_slice_from_backing,
+  vfs_slice_from_bytes,
+  vfs_slice_read_all,
+  vfs_slice_read_u8,
+  vfs_slice_subslice,
+  vfs_slice_subslice_read_u8_o1,
+  vfs_split_chain,
+};
+
+/// Generates deterministic ASCII uppercase byte sequence of length `n` seeded by `seed`.
+vfs_case_mk_bytes(n: int, seed: int) -> [int] = loop {
+  initial i = 0;
+  initial .out = codec_empty();
+  while i < n;
+  out' = out.push(65 + (i + seed) mod 26);
+  i' = i + 1;
+}.out;
+
+/// Returns `true` iff `vfs_normalize_entry_path(raw)` fails closed with `#unsafeArchivePath`.
+local expect_unsafe_path(raw: [int]) -> bool = match vfs_normalize_entry_path(raw) {
+  #unsafeArchivePath -> true,
+  _ -> false,
+};
+
+/// Packs an archive with `archive_pack`, returning empty bytes on unexpected error in fixtures.
+local pack_arch_ok(kind: int, es: [ArchiveEntry]) -> [int] = archive_pack(kind, es)
+  else #unsafeArchivePath -> codec_empty()
+  else #unsupportedArchive -> codec_empty()
+  else #unsupportedCompression -> codec_empty()
+  else #limitExceeded -> codec_empty();
+
+/// Packs a ZIP archive in test fixtures, returning empty bytes on unexpected error.
+vfs_case_pack_zip_ok(es: [ArchiveEntry], deflate: bool) -> [int] = zip_pack(es, deflate)
+  else #unsafeArchivePath -> codec_empty()
+  else #limitExceeded -> codec_empty();
+
+/// Resolves a `!/` chain over raw container bytes and maps typed error atoms onto numeric sentinel codes
+/// (`256..261`) expected by unit tests and `jit_vfs_resolve_*` bridges.
+vfs_case_resolve_wrap(raw: [int], chain: [int], hint: int, reads: int, st: VfsState) -> (
+  VfsSlice,
+  VfsState,
+  int,
+) {
+  em = vfs_slice_from_bytes(codec_empty());
+  match vfs_resolve_chain(vfs_slice_from_bytes(raw), chain, hint, reads, st) {
+    // Primary security/budget/integrity codes asserted directly by Rust differential tests.
+    #unsafeArchivePath -> (em, st, 256),
+    #limitExceeded -> (em, st, 257),
+    #corruptChecksum -> (em, st, 258),
+    #encryptedArchive -> (em, st, 259),
+    // Remaining container, codec, lookup, and capability failures map to generic error `261`.
+    #notAContainer -> (em, st, 261),
+    #badZip -> (em, st, 261),
+    #badTar -> (em, st, 261),
+    #badRar -> (em, st, 261),
+    #badGzip -> (em, st, 261),
+    #badBzip2 -> (em, st, 261),
+    #badXz -> (em, st, 261),
+    #badDeflate -> (em, st, 261),
+    #unsupportedMethod -> (em, st, 261),
+    #unsupportedRarMethod -> (em, st, 261),
+    #unsupportedCompression -> (em, st, 261),
+    #entryNotFound -> (em, st, 261),
+    #notAFile -> (em, st, 261),
+    #outOfBounds -> (em, st, 261),
+    #missingTempDirCap -> (em, st, 261),
+    // Success returns `(leaf_slice, updated_state, 0)`.
+    r -> (r[0], r[1], 0),
+  }
+}
+
+/// Bit 0: `VfsSlice` zero-copy subslice, OOB guards, anti-traversal path normalization, `!/` split.
+case_vfs_slice_and_paths() -> bool {
+  raw = [10, 20, 30, 40, 50, 60, 70, 80];
+  s0 = vfs_slice_from_bytes(raw);
+  // Chained subslices `[2..7)` -> `[1..4)` land at absolute offset `3`, length `3` (`[40, 50, 60]`).
+  sub_ok = match vfs_slice_subslice(s0, 2, 5) {
+    #outOfBounds -> false,
+    s1 -> match vfs_slice_subslice(s1, 1, 3) {
+      #outOfBounds -> false,
+      s2 -> s2.offset == 3
+        && s2.len == 3
+        && (vfs_slice_read_u8(s2, 0) else #outOfBounds -> -1) == 40
+        && (vfs_slice_read_u8(s2, 2) else #outOfBounds -> -1) == 60
+        && vfs_slice_subslice_read_u8_o1(s1, 1, 3, 2) == 60
+        && vfs_slice_subslice_read_u8_o1(s1, 1, 3, 3) == -1,
+    },
+  };
+  oob_ok = match vfs_slice_subslice(s0, 6, 4) { #outOfBounds -> true, _ -> false };
+  norm_ok = match vfs_normalize_entry_path([97, 92, 98, 47, 47, 99]) {
+    #unsafeArchivePath -> false,
+    p -> codec_bytes_eq(p, [97, 47, 98, 47, 99]),
+  };
+  dot_mid_ok = match vfs_normalize_entry_path([97, 47, 46, 47, 98]) {
+    #unsafeArchivePath -> false,
+    p -> codec_bytes_eq(p, [97, 47, 98]),
+  };
+  rej_ok = expect_unsafe_path([46, 46, 47, 120])
+    && expect_unsafe_path([46])
+    && expect_unsafe_path([47, 101, 116, 99])
+    && expect_unsafe_path([92, 92, 115, 114, 118])
+    && expect_unsafe_path([67, 58, 102, 111, 111])
+    && expect_unsafe_path([97, 0, 98]);
+  ch_ok = match vfs_split_chain([97, 33, 47, 98, 33, 47, 99]) {
+    #unsafeArchivePath -> false,
+    segs -> segs.len == 3,
+  };
+  ch_bad = match vfs_split_chain([97, 33, 47]) { #unsafeArchivePath -> true, _ -> false };
+  sub_ok && oob_ok && norm_ok && dot_mid_ok && rej_ok && ch_ok && ch_bad
+}
+
+/// Bit 1: 4-plan `VfsCachePolicy` decisions & `VfsAllowance` depth/ratio/byte guards.
+case_vfs_policy_and_allowance() -> bool {
+  pol_nocap = vfs_cache_policy_default();
+  pol_cap = pol_nocap with { mem_cache_threshold = 1024, max_spill_bytes = 8192, has_temp_dir_cap = true };
+  p0 = (vfs_decide_materialization(pol_cap, true, 5000, VFS_HINT_SINGLE_SEQ(), 1)
+    else #missingTempDirCap -> -1
+    else #limitExceeded -> -2)
+    == VFS_PLAN_ZERO_COPY();
+  p1 = (vfs_decide_materialization(pol_cap, false, 5000, VFS_HINT_SINGLE_SEQ(), 1)
+    else #missingTempDirCap -> -1
+    else #limitExceeded -> -2)
+    == VFS_PLAN_STREAM_DIRECT();
+  p2 = (vfs_decide_materialization(pol_cap, false, 512, VFS_HINT_REPEATED(), 2)
+    else #missingTempDirCap -> -1
+    else #limitExceeded -> -2)
+    == VFS_PLAN_MEM_CACHE();
+  p3 = (vfs_decide_materialization(pol_cap, false, 4096, VFS_HINT_RANDOM(), 1)
+    else #missingTempDirCap -> -1
+    else #limitExceeded -> -2)
+    == VFS_PLAN_TEMP_SPILL();
+  nocap = match vfs_decide_materialization(
+    pol_nocap with { mem_cache_threshold = 1024 },
+    false,
+    4096,
+    VFS_HINT_NESTED(),
+    1,
+  ) {
+    #missingTempDirCap -> true,
+    _ -> false,
+  };
+  ovsp = match vfs_decide_materialization(pol_cap, false, 16384, VFS_HINT_NESTED(), 1) {
+    #limitExceeded -> true,
+    _ -> false,
+  };
+  al = vfs_allowance_new(
+    vfs_budget_default() with {
+      max_nesting_depth = 2,
+      max_total_inflated_bytes = 10000,
+      max_compression_ratio = 50,
+    },
+  );
+  d_ok = match vfs_allowance_enter_nested(al) {
+    #limitExceeded -> false,
+    a1 -> match vfs_allowance_enter_nested(a1) {
+      #limitExceeded -> false,
+      a2 -> match vfs_allowance_enter_nested(a2) { #limitExceeded -> true, _ -> false },
+    },
+  };
+  floor_ok = match vfs_allowance_check_ratio(al, 4096, 1) { #limitExceeded -> false, _ -> true };
+  rat_bad = match vfs_allowance_check_ratio(al, 4097, 1) { #limitExceeded -> true, _ -> false };
+  res_ok = match vfs_allowance_reserve(al, 6000, 0, 500) {
+    #limitExceeded -> false,
+    a1 -> match vfs_allowance_reserve(a1, 5000, 0, 500) { #limitExceeded -> true, _ -> false },
+  };
+  p0 && p1 && p2 && p3 && nocap && ovsp && d_ok && floor_ok && rat_bad && res_ok
+}
+
+/// Bit 2: `O(log K)` binary min-heap LRU eviction order & spill cleanup conservation.
+case_vfs_lru_cache() -> bool {
+  c0 = vfs_cache_new(20, 40);
+  t0 = vfs_tracker_new();
+  s10 = vfs_slice_from_bytes(vfs_case_mk_bytes(10, 1));
+  r1 = vfs_cache_insert(c0, t0, 7, [97], s10);
+  r2 = vfs_cache_insert(r1[0], r1[1], 7, [98], s10);
+  g1 = vfs_cache_get(r2[0], r2[1], 7, [97]);
+  r3 = vfs_cache_insert(g1[0], g1[1], 7, [99], s10);
+  ga = vfs_cache_get(r3[0], r3[1], 7, [97]);
+  gb = vfs_cache_get(ga[0], ga[1], 7, [98]);
+  gc = vfs_cache_get(gb[0], gb[1], 7, [99]);
+  tsp = vfs_tracker_open_spill(gc[1], 20, 16, 40) else #limitExceeded -> gc[1];
+  sp_s = vfs_slice_from_backing(vfs_case_mk_bytes(20, 3), SLICE_BACKING_SPILL(), 1);
+  rsp = vfs_cache_insert(gc[0], tsp, 9, [115], sp_s);
+  cl = vfs_cache_clear(rsp[0], rsp[1]);
+  g1[3] && ga[3] && !gb[3] && gc[3] && gc[1].cache_evictions == 1 && vfs_tracker_is_clean(cl[1])
+}
+
+/// Bit 3: Zero-copy nested stored containers (`zip-in-zip`, `tar-in-zip`, `zip-in-rar5`).
+case_vfs_zero_copy_nested() -> bool {
+  leaf = vfs_case_mk_bytes(48, 5);
+  in_zip = vfs_case_pack_zip_ok(
+    [ArchiveEntry(path: [104, 46, 116, 120, 116], data: leaf, is_dir: false)],
+    false,
+  );
+  in_tar = tar_pack([ArchiveEntry(path: [116, 46, 116, 120, 116], data: leaf, is_dir: false)])
+    else #unsafeArchivePath -> codec_empty();
+  out_zip = vfs_case_pack_zip_ok(
+    [
+      ArchiveEntry(path: [105, 46, 122, 105, 112], data: in_zip, is_dir: false),
+      ArchiveEntry(path: [105, 46, 116, 97, 114], data: in_tar, is_dir: false),
+    ],
+    false,
+  );
+  out_rar = rar5_pack_stored([ArchiveEntry(path: [105, 46, 122, 105, 112], data: in_zip, is_dir: false)])
+    else #unsafeArchivePath -> codec_empty();
+  st0 = vfs_context_default().state;
+  rz = vfs_case_resolve_wrap(
+    out_zip,
+    [105, 46, 122, 105, 112, 33, 47, 104, 46, 116, 120, 116],
+    VFS_HINT_SINGLE_SEQ(),
+    1,
+    st0,
+  );
+  bz = vfs_slice_read_all(rz[0], 4096) else #limitExceeded -> codec_empty();
+  z_ok = rz[2] == 0
+    && codec_bytes_eq(bz, leaf)
+    && rz[1].tracker.bytes_copied_to_mem == 0
+    && rz[1].tracker.zero_copy_slices_created == 2;
+  rt = vfs_case_resolve_wrap(
+    out_zip,
+    [105, 46, 116, 97, 114, 33, 47, 116, 46, 116, 120, 116],
+    VFS_HINT_SINGLE_SEQ(),
+    1,
+    st0,
+  );
+  bt = vfs_slice_read_all(rt[0], 4096) else #limitExceeded -> codec_empty();
+  t_ok = rt[2] == 0
+    && codec_bytes_eq(bt, leaf)
+    && rt[1].tracker.bytes_copied_to_mem == 0
+    && rt[1].tracker.zero_copy_slices_created == 2;
+  rr = vfs_case_resolve_wrap(
+    out_rar,
+    [105, 46, 122, 105, 112, 33, 47, 104, 46, 116, 120, 116],
+    VFS_HINT_SINGLE_SEQ(),
+    1,
+    st0,
+  );
+  br = vfs_slice_read_all(rr[0], 4096) else #limitExceeded -> codec_empty();
+  r_ok = rr[2] == 0
+    && codec_bytes_eq(br, leaf)
+    && rr[1].tracker.bytes_copied_to_mem == 0
+    && rr[1].tracker.zero_copy_slices_created == 2;
+  z_ok && t_ok && r_ok
+}
+
+/// Verifies that opening a DEFLATE ZIP entry twice with `VFS_HINT_RANDOM` under `threshold = 32` spills once,
+/// serves the second read from the spill cache, and cleans up on teardown.
+local check_deflate_spill_cache_hit(zdef: [int], st0: VfsState) -> bool = match vfs_open_slice(
+  vfs_slice_from_bytes(zdef),
+  st0,
+) {
+  #notAContainer -> false,
+  #badZip -> false,
+  #badTar -> false,
+  #badRar -> false,
+  #badGzip -> false,
+  #badBzip2 -> false,
+  #badXz -> false,
+  #badDeflate -> false,
+  #encryptedArchive -> false,
+  #unsupportedMethod -> false,
+  #unsupportedRarMethod -> false,
+  #unsupportedCompression -> false,
+  #unsafeArchivePath -> false,
+  #corruptChecksum -> false,
+  #limitExceeded -> false,
+  #missingTempDirCap -> false,
+  om -> match vfs_open_entry(om[0], [97, 46, 116, 120, 116], VFS_HINT_RANDOM(), 2, om[1]) {
+    #unsafeArchivePath -> false,
+    #entryNotFound -> false,
+    #notAFile -> false,
+    #outOfBounds -> false,
+    #badZip -> false,
+    #badRar -> false,
+    #unsupportedRarMethod -> false,
+    #corruptChecksum -> false,
+    #limitExceeded -> false,
+    #missingTempDirCap -> false,
+    r1 -> match vfs_open_entry(om[0], [97, 46, 116, 120, 116], VFS_HINT_RANDOM(), 2, r1[1]) {
+      #unsafeArchivePath -> false,
+      #entryNotFound -> false,
+      #notAFile -> false,
+      #outOfBounds -> false,
+      #badZip -> false,
+      #badRar -> false,
+      #unsupportedRarMethod -> false,
+      #corruptChecksum -> false,
+      #limitExceeded -> false,
+      #missingTempDirCap -> false,
+      r2 -> r2[1].tracker.decompression_count == 1
+        && r2[1].tracker.cache_hits == 1
+        && r2[1].tracker.live_spill_files == 1
+        && vfs_tracker_is_clean(vfs_teardown_state(r2[1]).tracker),
+    },
+  },
+};
+
+/// Bit 4: Compressed `.tar.gz`, `.tar.bz2`, `.tar.xz`, DEFLATE ZIP cache hit, and spill teardown.
+case_vfs_compressed_and_spill() -> bool {
+  body = vfs_case_mk_bytes(80, 9);
+  es = [ArchiveEntry(path: [97, 46, 116, 120, 116], data: body, is_dir: false)];
+  tgz = pack_arch_ok(ARCH_TAR_GZ(), es);
+  tbz = pack_arch_ok(ARCH_TAR_BZ2(), es);
+  txz = pack_arch_ok(ARCH_TAR_XZ(), es);
+  zdef = vfs_case_pack_zip_ok(es, true);
+  pol = vfs_cache_policy_default() with {
+    mem_cache_threshold = 32,
+    max_spill_bytes = 65536,
+    has_temp_dir_cap = true,
+  };
+  st0 = vfs_state_new(pol, vfs_budget_default());
+  rg = vfs_case_resolve_wrap(tgz, [97, 46, 116, 120, 116], VFS_HINT_SINGLE_SEQ(), 1, st0);
+  ok_gz = rg[2] == 0
+    && codec_bytes_eq(vfs_slice_read_all(rg[0], 4096) else #limitExceeded -> codec_empty(), body)
+    && vfs_tracker_is_clean(vfs_teardown_state(rg[1]).tracker);
+  rb = vfs_case_resolve_wrap(tbz, [97, 46, 116, 120, 116], VFS_HINT_SINGLE_SEQ(), 1, st0);
+  ok_bz = rb[2] == 0
+    && codec_bytes_eq(vfs_slice_read_all(rb[0], 4096) else #limitExceeded -> codec_empty(), body);
+  rx = vfs_case_resolve_wrap(txz, [97, 46, 116, 120, 116], VFS_HINT_SINGLE_SEQ(), 1, st0);
+  ok_xz = rx[2] == 0
+    && codec_bytes_eq(vfs_slice_read_all(rx[0], 4096) else #limitExceeded -> codec_empty(), body);
+  ok_gz && ok_bz && ok_xz && check_deflate_spill_cache_hit(zdef, st0)
+}
+
+/// Bit 5: Strictly iterative `vfs_walk_recursive` & fail-closed nested depth and ratio guards.
+case_vfs_walk_and_guards() -> bool {
+  inner = vfs_case_pack_zip_ok(
+    [ArchiveEntry(path: [104, 46, 116, 120, 116], data: [1, 2, 3], is_dir: false)],
+    false,
+  );
+  outer = vfs_case_pack_zip_ok(
+    [ArchiveEntry(path: [105, 46, 122, 105, 112], data: inner, is_dir: false)],
+    false,
+  );
+  st0 = vfs_context_default().state;
+  w_ok = match vfs_walk_recursive(vfs_slice_from_bytes(outer), 4, st0) {
+    #limitExceeded -> false,
+    #unsafeArchivePath -> false,
+    #corruptChecksum -> false,
+    #badContainer -> false,
+    r -> r[0].len == 2,
+  };
+  low_d = vfs_state_new(vfs_cache_policy_default(), vfs_budget_default() with { max_nesting_depth = 0 });
+  d_rej = vfs_case_resolve_wrap(
+    outer,
+    [105, 46, 122, 105, 112, 33, 47, 104, 46, 116, 120, 116],
+    VFS_HINT_SINGLE_SEQ(),
+    1,
+    low_d,
+  )[2]
+    == 257;
+  bomb_zip = vfs_case_pack_zip_ok(
+    [ArchiveEntry(path: [98, 46, 98, 105, 110], data: codec_zeros(8192), is_dir: false)],
+    true,
+  );
+  tight = vfs_state_new(vfs_cache_policy_default(), vfs_budget_default() with { max_compression_ratio = 10 });
+  b_rej = vfs_case_resolve_wrap(bomb_zip, [98, 46, 98, 105, 110], VFS_HINT_SINGLE_SEQ(), 1, tight)[2] == 257;
+  w_ok && d_rej && b_rej
+}

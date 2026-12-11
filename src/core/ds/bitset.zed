@@ -1,9 +1,9 @@
 // 60-bit word-packed bitset kernels (`libzed::core::ds::bitset`, `PortCaps = []`).
 //
-// Stores 60 bits per integer word so every single-bit mask (`1 << 0..=59`) and the full-word
-// mask (`2^60 - 1`) fit strictly inside an unboxed signed 64-bit integer with zero BigInt
-// allocation. All `.set` mutations use an empty-array unreachable arm (`-> []`) after bounds
-// validation so Perceus keeps `RC = 1` and updates the word array in-place in `O(1)`.
+// Stores 60 bits per integer word so every single-bit mask (`1 << 0..=59`) and the full-word mask
+// (`2^60 - 1`) fit strictly inside an unboxed signed 64-bit integer with zero BigInt allocation. All `.set`
+// mutations use an empty-array unreachable arm (`-> []`) after bounds validation so Perceus keeps `RC = 1`
+// and updates the word array in-place in `O(1)`.
 
 /// Full 60-bit mask (`2^60 - 1`) covering bit positions `0..=59` within one word.
 bs_word_mask() -> int = 1152921504606846975;
@@ -17,8 +17,8 @@ bs_word_bit(offset: int[0..]) -> int {
 
 /// Counts the number of set bits in the low 60 bits of word `w` via Brian Kernighan's loop.
 ///
-/// Each iteration clears the lowest set bit (`x & (x - 1)`), executing in `O(popcount(w))` steps
-/// with at most 60 iterations.
+/// Each iteration clears the lowest set bit (`x & (x - 1)`), executing in `O(popcount(w))` steps with at most
+/// 60 iterations.
 bs_word_popcount(w: int) -> int[0..=60] = min(
   max(
     loop {
@@ -163,19 +163,20 @@ bs_words_ones(words: [int]) -> [int] = loop {
   while wi < words.len;
   w = words[wi] else #outOfBounds -> 0;
   // Skip zero words in `O(1)` before scanning individual bit lanes `0..=59`.
-  next_out = if w == 0 { out } else {
+  if w != 0 {
     base = wi * 60;
-    loop {
+    out' = loop {
       // Shift `x` right one bit per step; exit early once all remaining upper bits are zero.
       initial b = 0;
       initial x = w;
       initial .acc = out;
       while x > 0 && b < 60;
-      acc' = if bitAnd(x, 1) != 0 { acc.push(base + b) } else { acc };
+      if bitAnd(x, 1) != 0 {
+        acc' = acc.push(base + b);
+      };
       x' = shr(x, 1);
       b' = b + 1;
-    }.acc
+    }.acc;
   };
-  out' = next_out;
   wi' = wi + 1;
 }.out;

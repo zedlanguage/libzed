@@ -1,34 +1,21 @@
-// Verification suite covering all 9 `src.vfs.*` modules (`PortCaps = []`, zero compiler/I/O
-// dependencies) plus JIT parity bridge entrypoints for Rust differential checks.
+// Verification suite covering all 9 `src.vfs.*` modules (`PortCaps = []`, zero compiler/I/O dependencies)
+// plus JIT parity bridge entrypoints for Rust differential checks.
 //
 // Test groups (bitmask returned by `test_all_vfs_integrated() == 255`):
-//   - Bit 0 (`1`):   `VfsSlice` zero-copy subslicing, bounds checks, path normalization, `!/` split.
-//   - Bit 1 (`2`):   4-plan `VfsCachePolicy` decisions & `VfsAllowance` depth/ratio/byte limits.
-//   - Bit 2 (`4`):   `O(log K)` binary min-heap LRU eviction order & spill cleanup conservation.
-//   - Bit 3 (`8`):   Zero-copy nested stored containers (`zip-in-zip`, `tar-in-zip`, `zip-in-rar5`).
-//   - Bit 4 (`16`):  Compressed `.tar.{gz,bz2,xz}`, DEFLATE ZIP spill + cache hit, clean teardown.
-//   - Bit 5 (`32`):  Strictly iterative `vfs_walk_recursive`, nesting depth & zip-bomb rejection.
-//   - Bit 6 (`64`):  Universal `PerceusResource` lifecycle, borrow deferral, reverse DAG close.
+//   - Bit 0 (`1`): `VfsSlice` zero-copy subslicing, bounds checks, path normalization, `!/` split.
+//   - Bit 1 (`2`): 4-plan `VfsCachePolicy` decisions & `VfsAllowance` depth/ratio/byte limits.
+//   - Bit 2 (`4`): `O(log K)` binary min-heap LRU eviction order & spill cleanup conservation.
+//   - Bit 3 (`8`): Zero-copy nested stored containers (`zip-in-zip`, `tar-in-zip`, `zip-in-rar5`).
+//   - Bit 4 (`16`): Compressed `.tar.{gz,bz2,xz}`, DEFLATE ZIP spill + cache hit, clean teardown.
+//   - Bit 5 (`32`): Strictly iterative `vfs_walk_recursive`, nesting depth & zip-bomb rejection.
+//   - Bit 6 (`64`): Universal `PerceusResource` lifecycle, borrow deferral, reverse DAG close.
 //   - Bit 7 (`128`): `WriteIdempPolicy` retry/hedge checks, backoff kinds, and deadline checks.
-//
-// JIT parity bridge functions (`jit_vfs_*`) preserve exact integer ABI parameters (`0`/`1` ints
-// for boolean flags) required by the Rust differential harness.
-
-import src.codec.archive.{ARCH_TAR_BZ2, ARCH_TAR_GZ, ARCH_TAR_XZ, archive_pack};
 
 import src.codec.archive_base.{ArchiveEntry};
 
-import src.codec.crc.{codec_bytes_eq, codec_empty, codec_zeros};
-
-import src.codec.rar.{rar5_pack_stored};
-
-import src.codec.tar.{tar_pack};
-
-import src.codec.zip.{zip_pack};
+import src.codec.crc.{codec_bytes_eq, codec_empty};
 
 import src.vfs.cache.{
-  vfs_cache_clear,
-  vfs_cache_get,
   vfs_cache_insert,
   vfs_cache_new,
   vfs_lru_get_and_touch,
@@ -37,30 +24,14 @@ import src.vfs.cache.{
   vfs_lru_tier_new,
 };
 
-import src.vfs.container.{VfsState, vfs_open_entry, vfs_open_slice, vfs_sniff_slice};
+import src.vfs.container.{vfs_sniff_slice};
 
-import src.vfs.core.{
-  vfs_context_default,
-  vfs_resolve_chain,
-  vfs_state_new,
-  vfs_teardown_state,
-  vfs_walk_recursive,
-};
+import src.vfs.core.{vfs_context_default, vfs_state_new, vfs_walk_recursive};
 
 import src.vfs.policy.{
-  VFS_HINT_NESTED,
   VFS_HINT_RANDOM,
-  VFS_HINT_REPEATED,
   VFS_HINT_SINGLE_SEQ,
-  VFS_PLAN_MEM_CACHE,
-  VFS_PLAN_STREAM_DIRECT,
-  VFS_PLAN_TEMP_SPILL,
-  VFS_PLAN_ZERO_COPY,
   VfsCachePolicy,
-  vfs_allowance_check_ratio,
-  vfs_allowance_enter_nested,
-  vfs_allowance_new,
-  vfs_allowance_reserve,
   vfs_budget_default,
   vfs_cache_policy_default,
   vfs_decide_materialization,
@@ -103,407 +74,47 @@ import src.vfs.resource.{
 
 import src.vfs.slice.{
   SLICE_BACKING_SPILL,
-  VfsSlice,
   vfs_normalize_entry_path,
   vfs_slice_from_backing,
   vfs_slice_from_bytes,
   vfs_slice_read_all,
-  vfs_slice_read_u8,
-  vfs_slice_subslice,
-  vfs_slice_subslice_read_u8_o1,
-  vfs_split_chain,
 };
 
-/// Generates deterministic ASCII uppercase byte sequence of length `n` seeded by `seed`.
-local mk_bytes(n: int, seed: int) -> [int] = loop {
-  initial i = 0;
-  initial .out = codec_empty();
-  while i < n;
-  out' = out.push(65 + (i + seed) mod 26);
-  i' = i + 1;
-}.out;
+import tests.vfs_test.cases.{
+  case_vfs_compressed_and_spill,
+  case_vfs_lru_cache,
+  case_vfs_policy_and_allowance,
+  case_vfs_slice_and_paths,
+  case_vfs_walk_and_guards,
+  case_vfs_zero_copy_nested,
+  vfs_case_mk_bytes,
+  vfs_case_pack_zip_ok,
+  vfs_case_resolve_wrap,
+};
 
 /// Converts a test predicate boolean into its `0`/`1` bitmask contribution.
 local b2i(b: bool) -> int = if b { 1 } else { 0 };
 
-/// Returns `true` iff `vfs_normalize_entry_path(raw)` fails closed with `#unsafeArchivePath`.
-local expect_unsafe_path(raw: [int]) -> bool = match vfs_normalize_entry_path(raw) {
-  #unsafeArchivePath -> true,
-  _ -> false,
-};
-
-/// Packs an archive with `archive_pack`, returning empty bytes on unexpected error in fixtures.
-local pack_arch_ok(kind: int, es: [ArchiveEntry]) -> [int] = archive_pack(kind, es)
-  else #unsafeArchivePath -> codec_empty()
-  else #unsupportedArchive -> codec_empty()
-  else #unsupportedCompression -> codec_empty()
-  else #limitExceeded -> codec_empty();
-
-/// Packs a ZIP archive in test fixtures, returning empty bytes on unexpected error.
-local pack_zip_ok(es: [ArchiveEntry], deflate: bool) -> [int] = zip_pack(es, deflate)
-  else #unsafeArchivePath -> codec_empty()
-  else #limitExceeded -> codec_empty();
-
 /// Bit 0: `VfsSlice` zero-copy subslice, OOB guards, anti-traversal path normalization, `!/` split.
-/// Exercises chained child windows, `O(1)` subslice byte reads, backslash/dot cleanup,
-/// hostile path rejection, and nested `!/` chain tokenization.
-test_vfs_slice_and_paths() -> bool {
-  raw = [10, 20, 30, 40, 50, 60, 70, 80];
-  s0 = vfs_slice_from_bytes(raw);
-  // Chained subslices `[2..7)` -> `[1..4)` land at absolute offset `3`, length `3` (`[40, 50, 60]`).
-  sub_ok = match vfs_slice_subslice(s0, 2, 5) {
-    #outOfBounds -> false,
-    s1 -> match vfs_slice_subslice(s1, 1, 3) {
-      #outOfBounds -> false,
-      // Confirm both `vfs_slice_read_u8` and `vfs_slice_subslice_read_u8_o1` agree on bounds.
-      s2 -> s2.offset == 3
-        && s2.len == 3
-        && (vfs_slice_read_u8(s2, 0) else #outOfBounds -> -1) == 40
-        && (vfs_slice_read_u8(s2, 2) else #outOfBounds -> -1) == 60
-        && vfs_slice_subslice_read_u8_o1(s1, 1, 3, 2) == 60
-        && vfs_slice_subslice_read_u8_o1(s1, 1, 3, 3) == -1,
-    },
-  };
-  // Out-of-bounds subslice `[6..10)` on an 8-byte root fails closed with `#outOfBounds`.
-  oob_ok = match vfs_slice_subslice(s0, 6, 4) { #outOfBounds -> true, _ -> false };
-  // Backslash and repeated slash normalization: `a\b//c` -> `a/b/c`; `a/./b` -> `a/b`.
-  norm_ok = match vfs_normalize_entry_path([97, 92, 98, 47, 47, 99]) {
-    #unsafeArchivePath -> false,
-    p -> codec_bytes_eq(p, [97, 47, 98, 47, 99]),
-  };
-  // Interior `.` segments collapse cleanly while preserving surrounding path components.
-  dot_mid_ok = match vfs_normalize_entry_path([97, 47, 46, 47, 98]) {
-    #unsafeArchivePath -> false,
-    p -> codec_bytes_eq(p, [97, 47, 98]),
-  };
-  // Fail-closed rejection: parent traversal (`../x`), root dot (`.`), Unix absolute (`/etc`),
-  // Windows UNC (`\\srv`), drive-letter prefix (`C:foo`), and embedded NUL (`a\0b`).
-  rej_ok = expect_unsafe_path([46, 46, 47, 120])
-    && expect_unsafe_path([46])
-    && expect_unsafe_path([47, 101, 116, 99])
-    && expect_unsafe_path([92, 92, 115, 114, 118])
-    && expect_unsafe_path([67, 58, 102, 111, 111])
-    && expect_unsafe_path([97, 0, 98]);
-  // Nested `!/` chain splits `a!/b!/c` into 3 segments and rejects trailing empty `a!/`.
-  ch_ok = match vfs_split_chain([97, 33, 47, 98, 33, 47, 99]) {
-    #unsafeArchivePath -> false,
-    segs -> segs.len == 3,
-  };
-  ch_bad = match vfs_split_chain([97, 33, 47]) { #unsafeArchivePath -> true, _ -> false };
-  sub_ok && oob_ok && norm_ok && dot_mid_ok && rej_ok && ch_ok && ch_bad
-}
+test_vfs_slice_and_paths() -> bool = case_vfs_slice_and_paths();
 
 /// Bit 1: 4-plan `VfsCachePolicy` decisions & `VfsAllowance` depth/ratio/byte guards.
-/// Confirms stored -> ZeroCopy, single-pass -> StreamDirect, small repeat -> MemCache,
-/// large random -> TempSpill, missing temp-dir cap rejection, and anti-bomb budget bounds.
-test_vfs_policy_and_allowance() -> bool {
-  pol_nocap = vfs_cache_policy_default();
-  pol_cap = pol_nocap with { mem_cache_threshold = 1024, max_spill_bytes = 8192, has_temp_dir_cap = true };
-  // Plan 0 (ZeroCopy) for stored entries, Plan 1 (StreamDirect) for single-pass compressed reads.
-  p0 = (vfs_decide_materialization(pol_cap, true, 5000, VFS_HINT_SINGLE_SEQ(), 1)
-    else #missingTempDirCap -> -1
-    else #limitExceeded -> -2)
-    == VFS_PLAN_ZERO_COPY();
-  p1 = (vfs_decide_materialization(pol_cap, false, 5000, VFS_HINT_SINGLE_SEQ(), 1)
-    else #missingTempDirCap -> -1
-    else #limitExceeded -> -2)
-    == VFS_PLAN_STREAM_DIRECT();
-  // Plan 2 (MemCache) below `mem_cache_threshold`, Plan 3 (TempSpill) above threshold with temp cap.
-  p2 = (vfs_decide_materialization(pol_cap, false, 512, VFS_HINT_REPEATED(), 2)
-    else #missingTempDirCap -> -1
-    else #limitExceeded -> -2)
-    == VFS_PLAN_MEM_CACHE();
-  p3 = (vfs_decide_materialization(pol_cap, false, 4096, VFS_HINT_RANDOM(), 1)
-    else #missingTempDirCap -> -1
-    else #limitExceeded -> -2)
-    == VFS_PLAN_TEMP_SPILL();
-  // Missing temp-dir capability fails closed (`#missingTempDirCap`); oversize spill fails `#limitExceeded`.
-  nocap = match vfs_decide_materialization(
-    pol_nocap with { mem_cache_threshold = 1024 },
-    false,
-    4096,
-    VFS_HINT_NESTED(),
-    1,
-  ) {
-    #missingTempDirCap -> true,
-    _ -> false,
-  };
-  ovsp = match vfs_decide_materialization(pol_cap, false, 16384, VFS_HINT_NESTED(), 1) {
-    #limitExceeded -> true,
-    _ -> false,
-  };
-  // Anti-bomb `VfsAllowance`: depth cap 2, ratio floor 4096 B, and cumulative 10,000 B cap.
-  al = vfs_allowance_new(
-    vfs_budget_default() with {
-      max_nesting_depth = 2,
-      max_total_inflated_bytes = 10000,
-      max_compression_ratio = 50,
-    },
-  );
-  // Entering 3 nested levels when `max_nesting_depth == 2` must reject on the 3rd hop.
-  d_ok = match vfs_allowance_enter_nested(al) {
-    #limitExceeded -> false,
-    a1 -> match vfs_allowance_enter_nested(a1) {
-      #limitExceeded -> false,
-      a2 -> match vfs_allowance_enter_nested(a2) { #limitExceeded -> true, _ -> false },
-    },
-  };
-  // Ratio check skips payloads `<= 4096 B` and rejects `4097 B` from `1 B` compressed (`ratio > 50`).
-  floor_ok = match vfs_allowance_check_ratio(al, 4096, 1) { #limitExceeded -> false, _ -> true };
-  rat_bad = match vfs_allowance_check_ratio(al, 4097, 1) { #limitExceeded -> true, _ -> false };
-  // Cumulative byte reservation allows `6000 B`, then rejects another `5000 B` (`11000 > 10000`).
-  res_ok = match vfs_allowance_reserve(al, 6000, 0, 500) {
-    #limitExceeded -> false,
-    a1 -> match vfs_allowance_reserve(a1, 5000, 0, 500) { #limitExceeded -> true, _ -> false },
-  };
-  p0 && p1 && p2 && p3 && nocap && ovsp && d_ok && floor_ok && rat_bad && res_ok
-}
+test_vfs_policy_and_allowance() -> bool = case_vfs_policy_and_allowance();
 
 /// Bit 2: `O(log K)` binary min-heap LRU eviction order & spill cleanup conservation.
-/// Verifies touch promotion in the memory tier and deterministic FD/byte conservation on clear.
-test_vfs_lru_cache() -> bool {
-  c0 = vfs_cache_new(20, 40);
-  t0 = vfs_tracker_new();
-  s10 = vfs_slice_from_bytes(mk_bytes(10, 1));
-  // Fill 20 B memory tier with `"a"` (10 B) and `"b"` (10 B).
-  r1 = vfs_cache_insert(c0, t0, 7, [97], s10);
-  r2 = vfs_cache_insert(r1[0], r1[1], 7, [98], s10);
-  // Touch `"a"` so `"b"` becomes the oldest LRU victim when `"c"` (10 B) arrives.
-  g1 = vfs_cache_get(r2[0], r2[1], 7, [97]);
-  r3 = vfs_cache_insert(g1[0], g1[1], 7, [99], s10);
-  // Verify `"a"` and `"c"` remain resident while `"b"` was evicted (`cache_evictions == 1`).
-  ga = vfs_cache_get(r3[0], r3[1], 7, [97]);
-  gb = vfs_cache_get(ga[0], ga[1], 7, [98]);
-  gc = vfs_cache_get(gb[0], gb[1], 7, [99]);
-  // Insert a 20 B spill slice and confirm `vfs_cache_clear` restores all spill/FD counters to 0.
-  tsp = vfs_tracker_open_spill(gc[1], 20, 16, 40) else #limitExceeded -> gc[1];
-  sp_s = vfs_slice_from_backing(mk_bytes(20, 3), SLICE_BACKING_SPILL(), 1);
-  rsp = vfs_cache_insert(gc[0], tsp, 9, [115], sp_s);
-  cl = vfs_cache_clear(rsp[0], rsp[1]);
-  g1[3] && ga[3] && !gb[3] && gc[3] && gc[1].cache_evictions == 1 && vfs_tracker_is_clean(cl[1])
-}
-
-/// Resolves a `!/` chain over raw container bytes and maps typed error atoms onto numeric
-/// sentinel codes (`256..261`) expected by unit tests and `jit_vfs_resolve_*` bridges:
-/// `256 = #unsafeArchivePath`, `257 = #limitExceeded`, `258 = #corruptChecksum`,
-/// `259 = #encryptedArchive`, `261 = other format/lookup/cap failure`, `0 = success`.
-local test_resolve_wrap(raw: [int], chain: [int], hint: int, reads: int, st: VfsState) -> (
-  VfsSlice,
-  VfsState,
-  int,
-) {
-  em = vfs_slice_from_bytes(codec_empty());
-  match vfs_resolve_chain(vfs_slice_from_bytes(raw), chain, hint, reads, st) {
-    // Primary security/budget/integrity codes asserted directly by Rust differential tests.
-    #unsafeArchivePath -> (em, st, 256),
-    #limitExceeded -> (em, st, 257),
-    #corruptChecksum -> (em, st, 258),
-    #encryptedArchive -> (em, st, 259),
-    // Remaining container, codec, lookup, and capability failures map to generic error `261`.
-    #notAContainer -> (em, st, 261),
-    #badZip -> (em, st, 261),
-    #badTar -> (em, st, 261),
-    #badRar -> (em, st, 261),
-    #badGzip -> (em, st, 261),
-    #badBzip2 -> (em, st, 261),
-    #badXz -> (em, st, 261),
-    #badDeflate -> (em, st, 261),
-    #unsupportedMethod -> (em, st, 261),
-    #unsupportedRarMethod -> (em, st, 261),
-    #unsupportedCompression -> (em, st, 261),
-    #entryNotFound -> (em, st, 261),
-    #notAFile -> (em, st, 261),
-    #outOfBounds -> (em, st, 261),
-    #missingTempDirCap -> (em, st, 261),
-    // Success returns `(leaf_slice, updated_state, 0)`.
-    r -> (r[0], r[1], 0),
-  }
-}
+test_vfs_lru_cache() -> bool = case_vfs_lru_cache();
 
 /// Bit 3: Zero-copy nested stored containers (`zip-in-zip`, `tar-in-zip`, `zip-in-rar5`).
-/// Verifies exact leaf bytes, `bytes_copied_to_mem == 0`, and `zero_copy_slices_created == 2`.
-test_vfs_zero_copy_nested() -> bool {
-  leaf = mk_bytes(48, 5);
-  // Build inner stored ZIP (`h.txt`) and inner stored TAR (`t.txt`) wrapping the 48-byte leaf.
-  in_zip = pack_zip_ok([ArchiveEntry(path: [104, 46, 116, 120, 116], data: leaf, is_dir: false)], false);
-  in_tar = tar_pack([ArchiveEntry(path: [116, 46, 116, 120, 116], data: leaf, is_dir: false)])
-    else #unsafeArchivePath -> codec_empty();
-  // Embed both inner containers inside an outer stored ZIP (`i.zip`, `i.tar`) and outer stored RAR5.
-  out_zip = pack_zip_ok(
-    [
-      ArchiveEntry(path: [105, 46, 122, 105, 112], data: in_zip, is_dir: false),
-      ArchiveEntry(path: [105, 46, 116, 97, 114], data: in_tar, is_dir: false),
-    ],
-    false,
-  );
-  out_rar = rar5_pack_stored([ArchiveEntry(path: [105, 46, 122, 105, 112], data: in_zip, is_dir: false)])
-    else #unsafeArchivePath -> codec_empty();
-  st0 = vfs_context_default().state;
-  // 1. Resolve `i.zip!/h.txt` inside outer stored ZIP (0 copied bytes, 2 zero-copy subslices).
-  rz = test_resolve_wrap(
-    out_zip,
-    [105, 46, 122, 105, 112, 33, 47, 104, 46, 116, 120, 116],
-    VFS_HINT_SINGLE_SEQ(),
-    1,
-    st0,
-  );
-  bz = vfs_slice_read_all(rz[0], 4096) else #limitExceeded -> codec_empty();
-  z_ok = rz[2] == 0
-    && codec_bytes_eq(bz, leaf)
-    && rz[1].tracker.bytes_copied_to_mem == 0
-    && rz[1].tracker.zero_copy_slices_created == 2;
-  // 2. Resolve `i.tar!/t.txt` inside outer stored ZIP (0 copied bytes, 2 zero-copy subslices).
-  rt = test_resolve_wrap(
-    out_zip,
-    [105, 46, 116, 97, 114, 33, 47, 116, 46, 116, 120, 116],
-    VFS_HINT_SINGLE_SEQ(),
-    1,
-    st0,
-  );
-  bt = vfs_slice_read_all(rt[0], 4096) else #limitExceeded -> codec_empty();
-  t_ok = rt[2] == 0
-    && codec_bytes_eq(bt, leaf)
-    && rt[1].tracker.bytes_copied_to_mem == 0
-    && rt[1].tracker.zero_copy_slices_created == 2;
-  // 3. Resolve `i.zip!/h.txt` inside outer stored RAR5 (0 copied bytes, 2 zero-copy subslices).
-  rr = test_resolve_wrap(
-    out_rar,
-    [105, 46, 122, 105, 112, 33, 47, 104, 46, 116, 120, 116],
-    VFS_HINT_SINGLE_SEQ(),
-    1,
-    st0,
-  );
-  br = vfs_slice_read_all(rr[0], 4096) else #limitExceeded -> codec_empty();
-  r_ok = rr[2] == 0
-    && codec_bytes_eq(br, leaf)
-    && rr[1].tracker.bytes_copied_to_mem == 0
-    && rr[1].tracker.zero_copy_slices_created == 2;
-  z_ok && t_ok && r_ok
-}
-
-/// Verifies that opening a DEFLATE ZIP entry twice with `VFS_HINT_RANDOM` under `threshold = 32`
-/// spills once, serves the second read from the spill cache, and cleans up on teardown.
-local test_deflate_spill_cache_hit(zdef: [int], st0: VfsState) -> bool = match vfs_open_slice(
-  vfs_slice_from_bytes(zdef),
-  st0,
-) {
-  #notAContainer -> false,
-  #badZip -> false,
-  #badTar -> false,
-  #badRar -> false,
-  #badGzip -> false,
-  #badBzip2 -> false,
-  #badXz -> false,
-  #badDeflate -> false,
-  #encryptedArchive -> false,
-  #unsupportedMethod -> false,
-  #unsupportedRarMethod -> false,
-  #unsupportedCompression -> false,
-  #unsafeArchivePath -> false,
-  #corruptChecksum -> false,
-  #limitExceeded -> false,
-  #missingTempDirCap -> false,
-  om -> match vfs_open_entry(om[0], [97, 46, 116, 120, 116], VFS_HINT_RANDOM(), 2, om[1]) {
-    #unsafeArchivePath -> false,
-    #entryNotFound -> false,
-    #notAFile -> false,
-    #outOfBounds -> false,
-    #badZip -> false,
-    #badRar -> false,
-    #unsupportedRarMethod -> false,
-    #corruptChecksum -> false,
-    #limitExceeded -> false,
-    #missingTempDirCap -> false,
-    r1 -> match vfs_open_entry(om[0], [97, 46, 116, 120, 116], VFS_HINT_RANDOM(), 2, r1[1]) {
-      #unsafeArchivePath -> false,
-      #entryNotFound -> false,
-      #notAFile -> false,
-      #outOfBounds -> false,
-      #badZip -> false,
-      #badRar -> false,
-      #unsupportedRarMethod -> false,
-      #corruptChecksum -> false,
-      #limitExceeded -> false,
-      #missingTempDirCap -> false,
-      // Expect 1 decompression, 1 cache hit, 1 live spill file before clean teardown.
-      r2 -> r2[1].tracker.decompression_count == 1
-        && r2[1].tracker.cache_hits == 1
-        && r2[1].tracker.live_spill_files == 1
-        && vfs_tracker_is_clean(vfs_teardown_state(r2[1]).tracker),
-    },
-  },
-};
+test_vfs_zero_copy_nested() -> bool = case_vfs_zero_copy_nested();
 
 /// Bit 4: Compressed `.tar.gz`, `.tar.bz2`, `.tar.xz`, DEFLATE ZIP cache hit, and spill teardown.
-/// Exercises all three compressed single-stream TAR wrappers and spill-tier caching/cleanup.
-test_vfs_compressed_and_spill() -> bool {
-  body = mk_bytes(80, 9);
-  es = [ArchiveEntry(path: [97, 46, 116, 120, 116], data: body, is_dir: false)];
-  // Pack identical single-file payload (`a.txt`, 80 B) into `.tar.gz`, `.tar.bz2`, `.tar.xz`, and ZIP.
-  tgz = pack_arch_ok(ARCH_TAR_GZ(), es);
-  tbz = pack_arch_ok(ARCH_TAR_BZ2(), es);
-  txz = pack_arch_ok(ARCH_TAR_XZ(), es);
-  zdef = pack_zip_ok(es, true);
-  // Low `mem_cache_threshold = 32` forces the 80 B payload onto the TempFileSpill tier.
-  pol = vfs_cache_policy_default() with {
-    mem_cache_threshold = 32,
-    max_spill_bytes = 65536,
-    has_temp_dir_cap = true,
-  };
-  st0 = vfs_state_new(pol, vfs_budget_default());
-  // 1. `.tar.gz` resolution + exact payload match + clean spill teardown.
-  rg = test_resolve_wrap(tgz, [97, 46, 116, 120, 116], VFS_HINT_SINGLE_SEQ(), 1, st0);
-  ok_gz = rg[2] == 0
-    && codec_bytes_eq(vfs_slice_read_all(rg[0], 4096) else #limitExceeded -> codec_empty(), body)
-    && vfs_tracker_is_clean(vfs_teardown_state(rg[1]).tracker);
-  // 2. `.tar.bz2` resolution + exact payload match.
-  rb = test_resolve_wrap(tbz, [97, 46, 116, 120, 116], VFS_HINT_SINGLE_SEQ(), 1, st0);
-  ok_bz = rb[2] == 0
-    && codec_bytes_eq(vfs_slice_read_all(rb[0], 4096) else #limitExceeded -> codec_empty(), body);
-  // 3. `.tar.xz` resolution + exact payload match.
-  rx = test_resolve_wrap(txz, [97, 46, 116, 120, 116], VFS_HINT_SINGLE_SEQ(), 1, st0);
-  ok_xz = rx[2] == 0
-    && codec_bytes_eq(vfs_slice_read_all(rx[0], 4096) else #limitExceeded -> codec_empty(), body);
-  // 4. DEFLATE ZIP two-read spill + cache-hit conservation check.
-  ok_gz && ok_bz && ok_xz && test_deflate_spill_cache_hit(zdef, st0)
-}
+test_vfs_compressed_and_spill() -> bool = case_vfs_compressed_and_spill();
 
 /// Bit 5: Strictly iterative `vfs_walk_recursive` & fail-closed nested depth and ratio guards.
-/// Verifies flattened walk discovery plus hard `#limitExceeded` (`257`) rejection on depth/bomb violations.
-test_vfs_walk_and_guards() -> bool {
-  inner = pack_zip_ok([ArchiveEntry(path: [104, 46, 116, 120, 116], data: [1, 2, 3], is_dir: false)], false);
-  outer = pack_zip_ok([ArchiveEntry(path: [105, 46, 122, 105, 112], data: inner, is_dir: false)], false);
-  st0 = vfs_context_default().state;
-  // Iterative DFS walk flattens `i.zip` + `i.zip!/h.txt` into 2 walk items.
-  w_ok = match vfs_walk_recursive(vfs_slice_from_bytes(outer), 4, st0) {
-    #limitExceeded -> false,
-    #unsafeArchivePath -> false,
-    #corruptChecksum -> false,
-    #badContainer -> false,
-    r -> r[0].len == 2,
-  };
-  // Zero nesting budget (`max_nesting_depth = 0`) rejects `i.zip!/h.txt` with `#limitExceeded` (`257`).
-  low_d = vfs_state_new(vfs_cache_policy_default(), vfs_budget_default() with { max_nesting_depth = 0 });
-  d_rej = test_resolve_wrap(
-    outer,
-    [105, 46, 122, 105, 112, 33, 47, 104, 46, 116, 120, 116],
-    VFS_HINT_SINGLE_SEQ(),
-    1,
-    low_d,
-  )[2]
-    == 257;
-  // Tight ratio cap (`10x`) rejects an 8 KiB zero-filled DEFLATE bomb (`b.bin`) with `257`.
-  bomb_zip = pack_zip_ok(
-    [ArchiveEntry(path: [98, 46, 98, 105, 110], data: codec_zeros(8192), is_dir: false)],
-    true,
-  );
-  tight = vfs_state_new(vfs_cache_policy_default(), vfs_budget_default() with { max_compression_ratio = 10 });
-  b_rej = test_resolve_wrap(bomb_zip, [98, 46, 98, 105, 110], VFS_HINT_SINGLE_SEQ(), 1, tight)[2] == 257;
-  w_ok && d_rej && b_rej
-}
+test_vfs_walk_and_guards() -> bool = case_vfs_walk_and_guards();
 
-/// Bit 6: Universal `PerceusResource` lifecycle, non-closing `on_error`, borrow defer,
-/// idempotent `close_once`, and iterative reverse dependency-DAG teardown `[2, 1, 0]`.
+/// Bit 6: Universal `PerceusResource` lifecycle, non-closing `on_error`, borrow defer, idempotent
+/// `close_once`, and iterative reverse dependency-DAG teardown `[2, 1, 0]`.
 test_vfs_perceus_resource() -> bool {
   // Record explicit close order (`record_order = true`) over a 3-node chain `a2 -> a1 -> a0`.
   p0 = res_pool_new(true);
@@ -534,17 +145,15 @@ test_vfs_perceus_resource() -> bool {
   keep_open && defer_ok && cl_after_b && idemp_ok && ord_ok && res_is_conserved(r1)
 }
 
-/// Bit 7: `WriteIdempPolicy` retry/hedge checks, linear/exponential backoff, and deadline bounds.
-/// Covers non-idempotent refusal, keyed retry schedules, hedge timeout, and primary/secondary wins.
+/// Bit 7: `WriteIdempPolicy` retry/hedge checks, linear/exponential backoff, and deadline bounds. Covers
+/// non-idempotent refusal, keyed retry schedules, hedge timeout, and primary/secondary wins.
 test_vfs_idemp_policies() -> bool {
   non_id = res_policy_non_idempotent();
   with_k = res_policy_with_key(non_id);
-  // Non-idempotent external writes without an idempotency key fail before attempt 0.
   ref_r = match res_retry_checked(non_id, 3, BACKOFF_CONST(), 10, 0, 100, 0, 1000, [5], [0], 42) {
     #nonIdempotentRetry -> true,
     _ -> false,
   };
-  // Keyed writes permit linear backoff (`10 + 15 = 25 ns`, total elapsed `12 + 25 = 37 ns`).
   ok_r = match res_retry_checked(with_k, 3, BACKOFF_LINEAR(), 10, 5, 100, 0, 1000, [4, 4, 4], [1, 1, 0], 99) {
     #nonIdempotentRetry -> false,
     #timeout -> false,
@@ -552,7 +161,6 @@ test_vfs_idemp_policies() -> bool {
     #nonRetryableErr -> false,
     out -> out.value == 99 && out.attempts == 3 && out.total_backoff_ns == 25 && out.elapsed_ns == 37,
   };
-  // Capped exponential backoff (`10 + 20 = 30 ns` across 2 retries before attempt 3 succeeds).
   exp_r = match res_retry_checked(
     res_policy_idempotent(),
     3,
@@ -572,7 +180,6 @@ test_vfs_idemp_policies() -> bool {
     #nonRetryableErr -> false,
     out -> out.total_backoff_ns == 30 && out.attempts == 3,
   };
-  // Hedge refusal on non-idempotent policy, and `#timeout` when `(Err, Ok)` passes `deadline_ns`.
   ref_h = match res_hedge_checked(non_id, 10, 0, 100, 5, true, true, 1, 5, true, 2) {
     #nonIdempotentRetry -> true,
     _ -> false,
@@ -581,7 +188,6 @@ test_vfs_idemp_policies() -> bool {
     #timeout -> true,
     _ -> false,
   };
-  // Secondary finishes at `10 + 20 = 30 ns < 80 ns` primary -> secondary wins and cancels primary.
   sec_h = match res_hedge_checked(res_policy_idempotent(), 10, 0, 100, 80, true, true, 11, 20, true, 22) {
     #invalidLimit -> false,
     #nonIdempotentRetry -> false,
@@ -593,7 +199,6 @@ test_vfs_idemp_policies() -> bool {
       && out.cancelled_loser
       && out.elapsed_ns == 30,
   };
-  // Primary finishes at `12 ns <= 50 ns` hedge delay -> primary wins without launching secondary.
   pri_h = match res_hedge_checked(res_policy_idempotent(), 50, 0, 100, 12, true, true, 33, 5, true, 44) {
     #invalidLimit -> false,
     #nonIdempotentRetry -> false,
@@ -607,8 +212,8 @@ test_vfs_idemp_policies() -> bool {
   ref_r && ok_r && exp_r && ref_h && dl_h && sec_h && pri_h && res_policy_allows_retry_o1(with_k) == 1
 }
 
-/// Runs all 8 VFS & `PerceusResource` test groups and returns bitmask `255` (`0xFF`) when all pass.
-/// Each bit corresponds to one subsystem check (`1, 2, 4, 8, 16, 32, 64, 128`).
+/// Runs all 8 VFS & `PerceusResource` test groups and returns bitmask `255` (`0xFF`) when all pass. Each bit
+/// corresponds to one subsystem check (`1, 2, 4, 8, 16, 32, 64, 128`).
 test_all_vfs_integrated() -> int = b2i(test_vfs_slice_and_paths())
   + b2i(test_vfs_policy_and_allowance()) * 2
   + b2i(test_vfs_lru_cache()) * 4
@@ -620,8 +225,8 @@ test_all_vfs_integrated() -> int = b2i(test_vfs_slice_and_paths())
 
 // --- JIT Parity Bridge Entrypoints for Rust Differential Verification ---
 
-/// Rust JIT bridge for `vfs_decide_materialization` (keeps `int` ABI for `0`/`1` flags).
-/// Maps `#missingTempDirCap -> -10` and `#limitExceeded -> -11` for Rust word parity checks.
+/// Rust JIT bridge for `vfs_decide_materialization` (keeps `int` ABI for `0`/`1` flags). Maps
+/// `#missingTempDirCap -> -10` and `#limitExceeded -> -11` for Rust word parity checks.
 jit_vfs_decide(
   is_stored: int,
   uncomp: int,
@@ -645,17 +250,17 @@ jit_vfs_decide(
 /// Rust JIT bridge for `vfs_normalize_entry_path`, encoding `#unsafeArchivePath` as `[256]`.
 jit_vfs_norm_path(raw: [int]) -> [int] = vfs_normalize_entry_path(raw) else #unsafeArchivePath -> [256];
 
-/// Rust JIT bridge resolving a `!/` chain to materialized leaf bytes (or `[err_code]`).
-/// Returns `[260]` if materialized leaf bytes exceed the 16 MiB bridge read cap.
+/// Rust JIT bridge resolving a `!/` chain to materialized leaf bytes (or `[err_code]`). Returns `[260]` if
+/// materialized leaf bytes exceed the 16 MiB bridge read cap.
 jit_vfs_resolve_bytes(raw_container: [int], chain: [int], hint: int) -> [int] {
-  r = test_resolve_wrap(raw_container, chain, hint, 2, vfs_context_default().state);
+  r = vfs_case_resolve_wrap(raw_container, chain, hint, 2, vfs_context_default().state);
   if r[2] != 0 { [r[2]] } else { vfs_slice_read_all(r[0], 16777216) else #limitExceeded -> [260] }
 }
 
-/// Rust JIT bridge returning `[offset, len, copied_bytes, zero_copy_slices, decompressions]`.
-/// Returns `[-1, -1, -1, -1, -1]` when chain resolution fails.
+/// Rust JIT bridge returning `[offset, len, copied_bytes, zero_copy_slices, decompressions]`. Returns
+/// `[-1, -1, -1, -1, -1]` when chain resolution fails.
 jit_vfs_resolve_zero_copy_stats(raw_container: [int], chain: [int]) -> [int] {
-  r = test_resolve_wrap(raw_container, chain, VFS_HINT_SINGLE_SEQ(), 1, vfs_context_default().state);
+  r = vfs_case_resolve_wrap(raw_container, chain, VFS_HINT_SINGLE_SEQ(), 1, vfs_context_default().state);
   if r[2] != 0 { [-1, -1, -1, -1, -1] } else {
     [
       r[0].offset,
@@ -667,8 +272,8 @@ jit_vfs_resolve_zero_copy_stats(raw_container: [int], chain: [int]) -> [int] {
   }
 }
 
-/// Rust JIT bridge returning flattened `vfs_walk_recursive` item count, or negative error codes
-/// `-1` (`#limitExceeded`), `-2` (`#unsafeArchivePath`), `-3` (`#corruptChecksum`), `-4` (`#badContainer`).
+/// Rust JIT bridge returning flattened `vfs_walk_recursive` item count, or negative error codes `-1`
+/// (`#limitExceeded`), `-2` (`#unsafeArchivePath`), `-3` (`#corruptChecksum`), `-4` (`#badContainer`).
 jit_vfs_walk_count(raw_container: [int], max_depth: int, max_ratio: int) -> int {
   cfg = vfs_budget_default() with { max_compression_ratio = max_ratio };
   st = vfs_state_new(vfs_cache_policy_default(), cfg);
@@ -681,8 +286,8 @@ jit_vfs_walk_count(raw_container: [int], max_depth: int, max_ratio: int) -> int 
   }
 }
 
-/// Rust JIT bridge for `res_hedge_checked` (keeps `int` ABI for `0`/`1` boolean flags).
-/// Returns `[value, winner, secondary_launched, cancelled_loser, elapsed_ns]` or `[-1..-4, 0, 0, 0, 0]`.
+/// Rust JIT bridge for `res_hedge_checked` (keeps `int` ABI for `0`/`1` boolean flags). Returns
+/// `[value, winner, secondary_launched, cancelled_loser, elapsed_ns]` or `[-1..-4, 0, 0, 0, 0]`.
 jit_vfs_hedge_eval(
   w_ext: int,
   idemp: int,
@@ -715,19 +320,17 @@ jit_vfs_hedge_eval(
     s_ok != 0,
     s_val,
   ) {
-    // Error atoms map onto negative sentinel code in slot 0.
     #invalidLimit -> [-1, 0, 0, 0, 0],
     #nonIdempotentRetry -> [-2, 0, 0, 0, 0],
     #timeout -> [-3, 0, 0, 0, 0],
     #hedgeFailed -> [-4, 0, 0, 0, 0],
-    // Success encodes booleans back into `0`/`1` integers for Rust differential comparison.
     out -> [out.value, out.winner, b2i(out.secondary_launched), b2i(out.cancelled_loser), out.elapsed_ns],
   }
 }
 
-/// Rust JIT bridge for `vfs_mount_rar5_bytes` returning `100 + entries.len` on success or
-/// error codes `1..6` (`#badRar`, `#encryptedArchive`, `#unsupportedRarMethod`,
-/// `#unsafeArchivePath`, `#corruptChecksum`, `#limitExceeded`).
+/// Rust JIT bridge for `vfs_mount_rar5_bytes` returning `100 + entries.len` on success or error codes `1..6`
+/// (`#badRar`, `#encryptedArchive`, `#unsupportedRarMethod`, `#unsafeArchivePath`, `#corruptChecksum`,
+/// `#limitExceeded`).
 jit_vfs_mount_rar5_code(raw: [int]) -> int = match vfs_mount_rar5_bytes(raw, 64) {
   #badRar -> 1,
   #encryptedArchive -> 2,
@@ -741,15 +344,13 @@ jit_vfs_mount_rar5_code(raw: [int]) -> int = match vfs_mount_rar5_bytes(raw, 64)
 /// Rust JIT bridge for `O(1)` container magic sniffer `vfs_sniff_slice`.
 jit_vfs_sniff(raw: [int]) -> int = vfs_sniff_slice(vfs_slice_from_bytes(raw));
 
-/// Rust JIT bridge verifying 4 regression invariants (`15 == 0x0F` when all 4 pass):
-/// oversized spill accounting, non-monotonic heap sift-up, tighter spill cap, and negative spill size.
+/// Rust JIT bridge verifying 4 regression invariants (`15 == 0x0F` when all 4 pass): oversized spill
+/// accounting, non-monotonic heap sift-up, tighter spill cap, and negative spill size.
 jit_vfs_p0_3_guards() -> int {
-  // 1. Oversized spill insert accounts rejected spill as closed/unlinked (0 leaked FDs/bytes).
   t0 = vfs_tracker_open_spill(vfs_tracker_new(), 64, 16, 128) else #limitExceeded -> vfs_tracker_new();
-  big_sp = vfs_slice_from_backing(mk_bytes(64, 1), SLICE_BACKING_SPILL(), 1);
+  big_sp = vfs_slice_from_backing(vfs_case_mk_bytes(64, 1), SLICE_BACKING_SPILL(), 1);
   ins = vfs_cache_insert(vfs_cache_new(64, 32), t0, 1, [115], big_sp);
   ok_sp = vfs_tracker_is_clean(ins[1]) && ins[0].spill.live_count == 0;
-  // 2. Non-monotonic `vfs_lru_get_and_touch` with `tick < old_tick` sifts UP to heap root.
   sa = vfs_slice_from_bytes([1, 2]);
   sb = vfs_slice_from_bytes([3, 4]);
   r1 = vfs_lru_insert(vfs_lru_tier_new(16), 1, [97], sa, 10);
@@ -757,9 +358,8 @@ jit_vfs_p0_3_guards() -> int {
   gt = vfs_lru_get_and_touch(r2[0], 1, [98], 5);
   pop = vfs_lru_pop_oldest(gt[0]);
   ok_hp = gt[2] && pop[2] && codec_bytes_eq(pop[1].data, [3, 4]);
-  // 3. `eff_max_spill = min(policy.max_spill_bytes, cache.spill.cap_bytes)` enforces tighter cap.
-  zdef = pack_zip_ok(
-    [ArchiveEntry(path: [97, 46, 116, 120, 116], data: mk_bytes(80, 2), is_dir: false)],
+  zdef = vfs_case_pack_zip_ok(
+    [ArchiveEntry(path: [97, 46, 116, 120, 116], data: vfs_case_mk_bytes(80, 2), is_dir: false)],
     true,
   );
   pol = vfs_cache_policy_default() with {
@@ -768,8 +368,7 @@ jit_vfs_p0_3_guards() -> int {
     has_temp_dir_cap = true,
   };
   st0 = vfs_state_new(pol, vfs_budget_default()) with { cache = vfs_cache_new(64, 40) };
-  ok_eff = test_resolve_wrap(zdef, [97, 46, 116, 120, 116], VFS_HINT_RANDOM(), 2, st0)[2] == 257;
-  // 4. Negative `ResSpec.spill_bytes` fails closed with `#invalidResource`.
+  ok_eff = vfs_case_resolve_wrap(zdef, [97, 46, 116, 120, 116], VFS_HINT_RANDOM(), 2, st0)[2] == 257;
   ok_neg = match res_acquire_with_deps(res_pool_new(false), res_spec_spill_file(1, -1), codec_empty()) {
     #invalidResource -> true,
     _ -> false,
@@ -777,8 +376,8 @@ jit_vfs_p0_3_guards() -> int {
   b2i(ok_sp) + b2i(ok_hp) * 2 + b2i(ok_eff) * 4 + b2i(ok_neg) * 8
 }
 
-/// Rust JIT bridge for `res_retry_checked` (keeps `int` ABI for `0`/`1` boolean flags).
-/// Returns `[attempts, total_backoff_ns, elapsed_ns]` or `[-2..-5, 0, 0]` on rejection/failure.
+/// Rust JIT bridge for `res_retry_checked` (keeps `int` ABI for `0`/`1` boolean flags). Returns
+/// `[attempts, total_backoff_ns, elapsed_ns]` or `[-2..-5, 0, 0]` on rejection/failure.
 jit_vfs_retry_eval(
   w_ext: int,
   idemp: int,
@@ -798,7 +397,6 @@ jit_vfs_retry_eval(
     has_idempotency_key: has_k != 0,
   );
   match res_retry_checked(pol, max_ret, bo_kind, base_ns, step_ns, max_ns, 0, dl, durs, stats, 777) {
-    // Error codes mirror the Rust differential fixture convention (`-2..-5`).
     #nonIdempotentRetry -> [-2, 0, 0],
     #timeout -> [-3, 0, 0],
     #retryExhausted -> [-4, 0, 0],

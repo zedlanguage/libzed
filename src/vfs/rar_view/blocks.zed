@@ -1,16 +1,14 @@
-// Low-level RAR5 wire primitives: unsigned vint decoding, extra-area encryption scan,
-// non-file block skipping, and file-header tail parsing (`libzed::vfs::rar_view::blocks`,
-// `PortCaps = []`).
+// Low-level RAR5 wire primitives: unsigned vint decoding, extra-area encryption scan, non-file block
+// skipping, and file-header tail parsing (`libzed::vfs::rar_view::blocks`, `PortCaps = []`).
 //
-// Isolates pure byte-level RAR5 framing helpers from the `VfsMount` container builder in
-// `src.vfs.rar_view`:
+// Isolates pure byte-level RAR5 framing helpers from the `VfsMount` container builder in `src.vfs.rar_view`:
 //   - `vr_read_vint`: bounded 7-bit-per-byte unsigned RAR5 variable-length integer reader.
-//   - `vr_extra_has_crypt`: walks `(vint size, vint type)` extra records to detect type `1`
-//     (file/header encryption) and fail closed with `#encryptedArchive`.
-//   - `vr_read_file_tail`: decodes optional mtime, CRC-32, compression info, host OS, and
-//     filename length from a RAR5 File Header (`htype == 2`).
-//   - `vr_skip_block`: validates non-file blocks (including Main Archive Header flags for
-//     multivolume/solid rejection) and advances past their attached data area.
+//   - `vr_extra_has_crypt`: walks `(vint size, vint type)` extra records to detect type `1` (file/header
+//     encryption) and fail closed with `#encryptedArchive`.
+//   - `vr_read_file_tail`: decodes optional mtime, CRC-32, compression info, host OS, and filename length
+//     from a RAR5 File Header (`htype == 2`).
+//   - `vr_skip_block`: validates non-file blocks (including Main Archive Header flags for multivolume/solid
+//     rejection) and advances past their attached data area.
 //
 // Pure, zero ambient capabilities (`PortCaps = []`).
 
@@ -18,9 +16,9 @@ import src.codec.crc.{codec_get_u8, codec_u32_le};
 
 import src.vfs.slice.{VfsSlice};
 
-/// Reads an unsigned RAR5 variable-length integer (7 payload bits per byte, MSB continuation)
-/// from `data[abs .. lim]`, capping shifts at `< 63` bits so the result fits in signed `int`.
-/// Returns `(next_abs_offset, decoded_value)` or `#badRar` on truncation or overflow.
+/// Reads an unsigned RAR5 variable-length integer (7 payload bits per byte, MSB continuation) from
+/// `data[abs .. lim]`, capping shifts at `< 63` bits so the result fits in signed `int`. Returns
+/// `(next_abs_offset, decoded_value)` or `#badRar` on truncation or overflow.
 vr_read_vint(data: [int], abs: int, lim: int) -> (int, int) | #badRar {
   st = loop {
     initial .p = abs;
@@ -43,9 +41,9 @@ vr_read_vint(data: [int], abs: int, lim: int) -> (int, int) | #badRar {
   if st.err { #badRar } else { (st.p, st.acc) }
 }
 
-/// Scans a RAR5 block extra area `data[start .. end]` composed of `(vint size, vint type, ...)`
-/// records and returns `true` iff an encryption extra record (`type == 1`) is present.
-/// Fails closed with `#badRar` on malformed varints or record bounds exceeding `end`.
+/// Scans a RAR5 block extra area `data[start .. end]` composed of `(vint size, vint type, ...)` records and
+/// returns `true` iff an encryption extra record (`type == 1`) is present. Fails closed with `#badRar` on
+/// malformed varints or record bounds exceeding `end`.
 vr_extra_has_crypt(data: [int], start: int, end: int) -> bool | #badRar {
   st = loop {
     initial p = start;
@@ -82,11 +80,10 @@ vr_extra_has_crypt(data: [int], start: int, end: int) -> bool | #badRar {
   if st.bad { #badRar } else { st.enc }
 }
 
-/// Decodes the trailing fixed and variable fields of a RAR5 File Header (`htype == 2`)
-/// starting immediately after the file attributes vint (`p_after_at`): optional 4-byte Unix
-/// mtime (`fflags & 2`), optional 4-byte CRC-32 (`fflags & 4`), compression info vint, host OS
-/// vint, and filename length vint.
-/// Returns `(name_abs, name_len, has_crc, fcrc, comp_info)` or `#badRar`.
+/// Decodes the trailing fixed and variable fields of a RAR5 File Header (`htype == 2`) starting immediately
+/// after the file attributes vint (`p_after_at`): optional 4-byte Unix mtime (`fflags & 2`), optional 4-byte
+/// CRC-32 (`fflags & 4`), compression info vint, host OS vint, and filename length vint. Returns
+/// `(name_abs, name_len, has_crc, fcrc, comp_info)` or `#badRar`.
 vr_read_file_tail(s: VfsSlice, p_after_at: int, abs_end: int, fflags: int) -> (int, int, bool, int, int)
   | #badRar {
   has_mt = bitAnd(fflags, 2) != 0;
@@ -113,10 +110,10 @@ vr_read_file_tail(s: VfsSlice, p_after_at: int, abs_end: int, fflags: int) -> (i
   }
 }
 
-/// Validates and skips a non-file RAR5 header block (`htype` other than File `2`, Crypt `4`,
-/// or EOA `5`), rejecting split-volume flags (`hflags & 24`), encrypted extra records, and
-/// multivolume or solid Main Archive flags (`htype == 1` with `af & 5 != 0`).
-/// Returns the next slice-relative block offset (`hend + data_size`) on success.
+/// Validates and skips a non-file RAR5 header block (`htype` other than File `2`, Crypt `4`, or EOA `5`),
+/// rejecting split-volume flags (`hflags & 24`), encrypted extra records, and multivolume or solid Main
+/// Archive flags (`htype == 1` with `af & 5 != 0`). Returns the next slice-relative block offset
+/// (`hend + data_size`) on success.
 vr_skip_block(s: VfsSlice, htype: int, p_after: int, hflags: int, hend: int) -> int
   | #badRar
   | #encryptedArchive

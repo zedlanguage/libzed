@@ -1,20 +1,18 @@
-// Compressed Sparse Row (CSR) directed-graph construction, transpose, DFS ordering,
-// and reusable-scratch induced subgraphs (`libzed::algo::graph::csr`, `PortCaps = []`).
+// Compressed Sparse Row (CSR) directed-graph construction, transpose, DFS ordering, and reusable-scratch
+// induced subgraphs (`libzed::algo::graph::csr`, `PortCaps = []`).
 //
-// Operates directly on raw `(node_count, offsets, targets)` CSR tuples so higher-level
-// graph algorithms (`topo`, `scc`, `dom`, `cycle`) share one cycle-free foundation. Every
-// `.set` uses an empty-array unreachable arm (`-> []`) after bounds checks for Perceus `RC = 1`.
+// Operates directly on raw `(node_count, offsets, targets)` CSR tuples so higher-level graph algorithms
+// (`topo`, `scc`, `dom`, `cycle`) share one cycle-free foundation. Every `.set` uses an empty-array
+// unreachable arm (`-> []`) after bounds checks for Perceus `RC = 1`.
 
 import src.core.ds.{fill_bools, fill_ints};
 
-/// Updates `xs[idx] = val` in-place (`RC = 1`) when `0 <= idx < xs.len`; returns `xs` unchanged
-/// otherwise.
+/// Updates `xs[idx] = val` in-place (`RC = 1`) when `0 <= idx < xs.len`; returns `xs` unchanged otherwise.
 set_int_in_bounds(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len {
   xs.set(idx, val) else #outOfBounds -> []
 } else { xs };
 
-/// Updates `xs[idx] = val` in-place (`RC = 1`) when `0 <= idx < xs.len`; returns `xs` unchanged
-/// otherwise.
+/// Updates `xs[idx] = val` in-place (`RC = 1`) when `0 <= idx < xs.len`; returns `xs` unchanged otherwise.
 set_bool_in_bounds(xs: [bool], idx: int, val: bool) -> [bool] = if idx >= 0 && idx < xs.len {
   xs.set(idx, val) else #outOfBounds -> []
 } else { xs };
@@ -62,9 +60,11 @@ csr_build_raw(node_count: int, srcs: [int], dsts: [int]) -> (int[0..], [int], [i
     u = srcs[i] else #outOfBounds -> -1;
     v = dsts[i] else #outOfBounds -> -1;
     valid = u >= 0 && u < n && v >= 0 && v < n;
-    pos = if valid { cursor[u] else #outOfBounds -> 0 } else { 0 };
-    tgt' = if valid { set_int_in_bounds(tgt, pos, v) } else { tgt };
-    cursor' = if valid { set_int_in_bounds(cursor, u, pos + 1) } else { cursor };
+    if valid {
+      pos = cursor[u] else #outOfBounds -> 0;
+      tgt' = set_int_in_bounds(tgt, pos, v);
+      cursor' = set_int_in_bounds(cursor, u, pos + 1);
+    };
     i' = i + 1;
   };
   (n, offsets, scattered.tgt)
@@ -141,15 +141,19 @@ csr_dfs_orders_raw(n: int[0..], offsets: [int], targets: [int], entry: int) -> (
     } else if has_edge { set_int_in_bounds(dfs_e, top_i, ei + 1) } else {
       match dfs_e.pop() { #empty -> [], p -> p[0] }
     };
-    seen' = if v_unseen { set_bool_in_bounds(seen, v, true) } else { seen };
-    pre' = if v_unseen { pre.push(v) } else { pre };
-    post' = if !has_edge { post.push(u) } else { post };
+    if v_unseen {
+      seen' = set_bool_in_bounds(seen, v, true);
+      pre' = pre.push(v);
+    };
+    if !has_edge {
+      post' = post.push(u);
+    };
   };
   (st.pre, st.post)
 };
 
-/// Builds a dense induced CSR subgraph over `subset` (dropping edges targeting `exclude`) while
-/// reusing and resetting caller-supplied scratch array `g_to_l_in` in `O(|subset| + deg(subset))`.
+/// Builds a dense induced CSR subgraph over `subset` (dropping edges targeting `exclude`) while reusing and
+/// resetting caller-supplied scratch array `g_to_l_in` in `O(|subset| + deg(subset))`.
 csr_induced_subgraph_raw(
   n: int[0..],
   offsets: [int],
@@ -165,7 +169,9 @@ csr_induced_subgraph_raw(
     initial .tbl = g_to_l_in;
     while i < k;
     u = subset[i] else #outOfBounds -> -1;
-    tbl' = if u >= 0 && u < n { set_int_in_bounds(tbl, u, i) } else { tbl };
+    if u >= 0 && u < n {
+      tbl' = set_int_in_bounds(tbl, u, i);
+    };
     i' = i + 1;
   }.tbl;
   // Collect induced local edges `(i -> g_to_l[v])` excluding target `exclude`.
@@ -184,8 +190,10 @@ csr_induced_subgraph_raw(
       while ei < hi;
       v = targets[ei] else #outOfBounds -> -1;
       lv = if v >= 0 && v < n && v != exclude { g_to_l[v] else #outOfBounds -> -1 } else { -1 };
-      ss' = if lv >= 0 { ss.push(i) } else { ss };
-      ds' = if lv >= 0 { ds.push(lv) } else { ds };
+      if lv >= 0 {
+        ss' = ss.push(i);
+        ds' = ds.push(lv);
+      };
       ei' = ei + 1;
     };
     srcs' = inner.ss;
@@ -198,7 +206,9 @@ csr_induced_subgraph_raw(
     initial .tbl = g_to_l;
     while i < k;
     u = subset[i] else #outOfBounds -> -1;
-    tbl' = if u >= 0 && u < n { set_int_in_bounds(tbl, u, -1) } else { tbl };
+    if u >= 0 && u < n {
+      tbl' = set_int_in_bounds(tbl, u, -1);
+    };
     i' = i + 1;
   }.tbl;
   sub = csr_build_raw(k, edges.srcs, edges.dsts);

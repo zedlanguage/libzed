@@ -1,10 +1,10 @@
-// Hierarchical `(Shape, Stride)` layout combinators, GF(2) bank-conflict-free XOR swizzle
-// algebra, forward JVP & reverse VJP autograd tape, and binomial Revolve checkpointing
-// (`libzed::math::tensor_ad`, `PortCaps = []`).
+// Hierarchical `(Shape, Stride)` layout combinators, GF(2) bank-conflict-free XOR swizzle algebra, forward
+// JVP & reverse VJP autograd tape, and binomial Revolve checkpointing (`libzed::math::tensor_ad`,
+// `PortCaps = []`).
 //
-// Pure, zero compiler dependencies, strictly iterative. Heavy tape-validation, VJP dispatch,
-// and swizzle/coalescing kernels live in `src.math.tensor_ad.vjp` while this module retains
-// every public struct and function signature verbatim.
+// Pure, zero compiler dependencies, strictly iterative. Heavy tape-validation, VJP dispatch, and
+// swizzle/coalescing kernels live in `src.math.tensor_ad.vjp` while this module retains every public struct
+// and function signature verbatim.
 
 import src.math.num.{contiguous_strides, f64_is_nan, revolve_max_steps, shape_new};
 
@@ -141,10 +141,9 @@ dual_checked_abs(a: DualF64) -> DualF64 | #notDifferentiable = if a.val == 0.0 |
   #notDifferentiable
 } else if a.val > 0.0 { DualF64(val: a.val, dot: a.dot) } else { DualF64(val: -a.val, dot: -a.dot) };
 
-// --- 3. Reverse-Mode VJP Tape Engine (`O(|tape|)` Linear Backward Sweep) ---
-// Tape opcodes:
-//   0 = Input, 1 = Const, 2 = Add(a, b), 3 = Sub(a, b), 4 = Mul(a, b),
-//   5 = Scale(a, scale_val), 6 = Square(a), 7 = Abs(a) (kink at 0.0 -> #notDifferentiable).
+// --- 3. Reverse-Mode VJP Tape Engine (`O(|tape|)` Linear Backward Sweep) --- Tape opcodes: 0 = Input, 1 =
+// Const, 2 = Add(a, b), 3 = Sub(a, b), 4 = Mul(a, b), 5 = Scale(a, scale_val), 6 = Square(a), 7 = Abs(a)
+// (kink at 0.0 -> #notDifferentiable).
 
 /// Structure-of-arrays reverse-mode AD tape (`parent < node_id` topological invariant).
 struct AdTape {
@@ -220,8 +219,8 @@ ad_tape_abs(t: AdTape, a: int) -> (AdTape, int) {
 /// Single-step accumulator pairing updated adjoint vector `adj` with kink flag `k`.
 struct AdVjpStep { adj: [f64], k: bool }
 
-/// Reverse-mode VJP backward sweep in `O(|tape|)` time; validates topological parent indices
-/// fail-closed (`#invalidTape`) and rejects `abs(0.0)` / NaN kinks (`#notDifferentiable`).
+/// Reverse-mode VJP backward sweep in `O(|tape|)` time; validates topological parent indices fail-closed
+/// (`#invalidTape`) and rejects `abs(0.0)` / NaN kinks (`#notDifferentiable`).
 ad_tape_vjp_reverse(t: AdTape, out_id: int, seed_cotangent: f64) -> [f64]
   | #invalidTape
   | #notDifferentiable = ad_tape_vjp_reverse_raw(
@@ -247,8 +246,8 @@ struct RevolvePlan {
   reverse_steps_scheduled: int[1..],
 }
 
-/// Computes minimal recomputation count `reps` such that `revolve_max_steps(snaps, reps) >= total_steps`
-/// and verifies checkpoint slot conservation (`peak_snaps_used <= snaps`).
+/// Computes minimal recomputation count `reps` such that `revolve_max_steps(snaps, reps) >= total_steps` and
+/// verifies checkpoint slot conservation (`peak_snaps_used <= snaps`).
 revolve_plan_schedule(total_steps: int, snaps: int) -> RevolvePlan | #invalidRevolve = if total_steps < 1
   || snaps < 1 { #invalidRevolve } else {
   // Search upward over `reps = 0..=32` until binomial capacity covers `total_steps`.

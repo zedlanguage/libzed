@@ -307,7 +307,7 @@ type QuantFormat = #i1
   | #fixed(int_bits: int, frac_bits: int);
 
 /// Returns the bit width per quantized element for `fmt`.
-quant_bits(fmt: QuantFormat) -> int = match fmt {
+quant_bits(fmt: QuantFormat) -> int[0..] = match fmt {
   #i1 -> 1,
   #t1_58 -> 2,
   #i2 -> 2,
@@ -322,7 +322,7 @@ quant_bits(fmt: QuantFormat) -> int = match fmt {
 };
 
 /// Returns the ceiling byte storage required to pack `elems` values of format `fmt`.
-quant_packed_bytes(fmt: QuantFormat, elems: int) -> int {
+quant_packed_bytes(fmt: QuantFormat, elems: int) -> int[0..] {
   bits = quant_bits(fmt);
   if elems <= 0 || bits <= 0 { 0 } else { (elems * bits + 7) div 8 }
 }

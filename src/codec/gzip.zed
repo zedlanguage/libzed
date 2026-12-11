@@ -1,8 +1,8 @@
 // Pure-Zed RFC 1952 gzip encoder and decoder (`libzed::codec::gzip`, `PortCaps = []`).
 //
-// Decodes single and concatenated multi-member gzip streams including optional RFC 1952 header
-// sections (`FEXTRA`, `FNAME`, `FCOMMENT`, `FHCRC`), verifying CRC-32, ISIZE (`len mod 2^32`),
-// output-byte caps, and expansion-ratio caps. Encodes canonical `mtime=0, XFL=0, OS=255` streams.
+// Decodes single and concatenated multi-member gzip streams including optional RFC 1952 header sections
+// (`FEXTRA`, `FNAME`, `FCOMMENT`, `FHCRC`), verifying CRC-32, ISIZE (`len mod 2^32`), output-byte caps, and
+// expansion-ratio caps. Encodes canonical `mtime=0, XFL=0, OS=255` streams.
 
 import src.codec.crc.{
   codec_append,
@@ -93,15 +93,15 @@ local gz_parse_header(data: [int], start: int[0..]) -> int[0..] | #badGzip | #co
 
 /// Checks the anti-zip-bomb expansion ratio (`out_len <= max(1, comp_len) * max_ratio`).
 ///
-/// Outputs up to `256` bytes and `max_ratio <= 0` bypass the ratio check so small metadata headers
-/// never trigger spurious `#limitExceeded` rejections.
+/// Outputs up to `256` bytes and `max_ratio <= 0` bypass the ratio check so small metadata headers never
+/// trigger spurious `#limitExceeded` rejections.
 local gz_ratio_ok(comp_len: int[0..], out_len: int[0..], max_ratio: int) -> bool = if max_ratio <= 0
   || out_len <= 256 { true } else { out_len <= max(1, comp_len) * max_ratio };
 
 /// Decodes one RFC 1952 gzip member starting at `pos` and appends its verified payload to `out`.
 ///
-/// Validates header, inflates DEFLATE payload within remaining output budget, verifies 8-byte
-/// `CRC32` + `ISIZE` trailer, and enforces the cumulative expansion ratio cap.
+/// Validates header, inflates DEFLATE payload within remaining output budget, verifies 8-byte `CRC32` +
+/// `ISIZE` trailer, and enforces the cumulative expansion ratio cap.
 local gz_decode_member(data: [int], pos: int[0..], out: [int], eff_max: int, max_ratio: int) -> (
   int[0..],
   [int],
@@ -139,9 +139,8 @@ local gz_decode_member(data: [int], pos: int[0..], out: [int], eff_max: int, max
 
 /// Decodes one or more concatenated RFC 1952 gzip members under `max_out` and `max_ratio` caps.
 ///
-/// Returns `#badGzip` on malformed framing or truncation, `#corruptChecksum` on header/trailer
-/// CRC-32 or `ISIZE` mismatch, and `#limitExceeded` when output size or expansion ratio exceeds
-/// the configured limits.
+/// Returns `#badGzip` on malformed framing or truncation, `#corruptChecksum` on header/trailer CRC-32 or
+/// `ISIZE` mismatch, and `#limitExceeded` when output size or expansion ratio exceeds the configured limits.
 gz_decode_limited(data: [int], max_out: int, max_ratio: int) -> [int]
   | #badGzip
   | #corruptChecksum
@@ -156,7 +155,7 @@ gz_decode_limited(data: [int], max_out: int, max_ratio: int) -> [int]
   st = loop {
     initial pos = 0;
     initial .out = codec_empty();
-    initial .err = 0;
+    initial .err: int[0..=3] = 0;
     while pos < data.len && err == 0;
     p0 = if pos >= 0 { pos } else { 0 };
     match gz_decode_member(data, p0, out, eff_max, max_ratio) {
@@ -175,7 +174,7 @@ gz_decode_limited(data: [int], max_out: int, max_ratio: int) -> [int]
       },
     }
   };
-  match st.err { 1 -> #badGzip, 2 -> #corruptChecksum, 3 -> #limitExceeded, _ -> st.out }
+  match st.err { 0 -> st.out, 1 -> #badGzip, 2 -> #corruptChecksum, 3 -> #limitExceeded }
 };
 
 /// Default-budget RFC 1952 gzip decode (64 MiB max output, 100x max expansion ratio).

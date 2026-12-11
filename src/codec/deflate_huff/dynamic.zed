@@ -1,8 +1,8 @@
 // RFC 1951 dynamic Huffman block header decoder (`libzed::codec::deflate_huff::dynamic`).
 //
-// Parses `HLIT`, `HDIST`, `HCLEN`, the permuted 19-symbol code-length Huffman alphabet, and the
-// RLE-encoded (`16`/`17`/`18`) literal/length and distance code-length sequences, constructing both
-// canonical tables via `src.codec.deflate_huff.tables`. Pure (`PortCaps = []`), zero cycle.
+// Parses `HLIT`, `HDIST`, `HCLEN`, the permuted 19-symbol code-length Huffman alphabet, and the RLE-encoded
+// (`16`/`17`/`18`) literal/length and distance code-length sequences, constructing both canonical tables via
+// `src.codec.deflate_huff.tables`. Pure (`PortCaps = []`), zero cycle.
 
 import src.codec.crc.{codec_empty, codec_set_i, codec_zeros};
 
@@ -22,15 +22,17 @@ local def_push_len_run(lens: [int], val: int, rep: int) -> [int] = loop {
 /// Expands one RLE code-length symbol (`16` repeat prev 3..6, `17` zero 3..10, `18` zero 11..138).
 ///
 /// Validates that symbol `16` has a preceding code length and that the run stays within `total`.
-local def_expand_rle_len(data: [int], pos: int, buf: int, cnt: int, lens: [int], sym: int, total: int) -> (
-  int,
-  int,
-  int,
-  [int],
-)
-  | #badDeflate {
+local def_expand_rle_len(
+  data: [int],
+  pos: int,
+  buf: int,
+  cnt: int,
+  lens: [int],
+  sym: int[16..=18],
+  total: int,
+) -> (int, int, int, [int]) | #badDeflate {
   // Determine extra-bit width and minimum repeat count for RLE symbols 16, 17, 18.
-  eb = match sym { 16 -> 2, 17 -> 3, _ -> 7 };
+  eb = match sym { 16 -> 2, 17 -> 3, 18 -> 7 };
   base = if sym == 18 { 11 } else { 3 };
   match def_br_bits_raw(data, pos, buf, cnt, eb) {
     #badDeflate -> #badDeflate,
@@ -79,7 +81,7 @@ local def_decode_dyn_lens_raw(
           b' = sp[1];
           c' = sp[2];
           lens' = lens.push(sym);
-        } else {
+        } else if sym is int[16..=18] {
           // RLE repeat code (`16`, `17`, or `18`).
           match def_expand_rle_len(data, sp[0], sp[1], sp[2], lens, sym, total) {
             #badDeflate -> {
@@ -92,6 +94,8 @@ local def_decode_dyn_lens_raw(
               lens' = ex[3];
             },
           }
+        } else {
+          err' = true;
         }
       },
     }
@@ -141,8 +145,8 @@ local def_read_clen_array(data: [int], pos: int, buf: int, cnt: int, hclen: int)
 
 /// Parses a complete RFC 1951 dynamic block header from `(data, pos, buf, cnt)`.
 ///
-/// Reads `HLIT` (5 bits + 257, max 286), `HDIST` (5 bits + 1, max 30), and `HCLEN` (4 bits + 4),
-/// builds the code-length Huffman table, and returns `(pos, buf, cnt, lit_huff, dist_huff)`.
+/// Reads `HLIT` (5 bits + 257, max 286), `HDIST` (5 bits + 1, max 30), and `HCLEN` (4 bits + 4), builds the
+/// code-length Huffman table, and returns `(pos, buf, cnt, lit_huff, dist_huff)`.
 def_read_dynamic_huffs_raw(data: [int], pos: int, buf: int, cnt: int) -> (
   int,
   int,

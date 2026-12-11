@@ -1,10 +1,10 @@
-// BLAKE3-256 compression, Merkle-tree chunking, and modular bitwise primitives
-// (`libzed::core::hash::blake3`, `PortCaps = []`).
+// BLAKE3-256 compression, Merkle-tree chunking, and modular bitwise primitives (`libzed::core::hash::blake3`,
+// `PortCaps = []`).
 //
-// Implements the full official BLAKE3 specification: 7-round quarter-round compression,
-// message-word permutation schedule, single-chunk fast path (`<= 1024` bytes), and streaming
-// Merkle stack collapse (`> 1024` bytes). Every `.set` inside the hot compression path uses an
-// empty-array unreachable arm (`-> []`) so Perceus preserves `RC = 1` in-place mutation.
+// Implements the full official BLAKE3 specification: 7-round quarter-round compression, message-word
+// permutation schedule, single-chunk fast path (`<= 1024` bytes), and streaming Merkle stack collapse
+// (`> 1024` bytes). Every `.set` inside the hot compression path uses an empty-array unreachable arm
+// (`-> []`) so Perceus preserves `RC = 1` in-place mutation.
 
 import src.core.ds.arrays.{fill_ints_raw};
 
@@ -48,8 +48,8 @@ b3_iv() -> [int] = [
 
 /// BLAKE3 quarter-round mixing function `G(st, a, b, c, d, mx, my)`.
 ///
-/// Updates state words `a`, `b`, `c`, and `d` (`int[0..=15]`) in-place (`RC = 1`) via
-/// ARX additions, XORs, and right rotations by `(16, 12, 8, 7)` bits.
+/// Updates state words `a`, `b`, `c`, and `d` (`int[0..=15]`) in-place (`RC = 1`) via ARX additions, XORs,
+/// and right rotations by `(16, 12, 8, 7)` bits.
 local b3_g(
   st: [int],
   a: int[0..=15],
@@ -156,7 +156,9 @@ local b3_compress(
     initial mw = block_words;
     while r < 7;
     st' = b3_round(st, mw);
-    mw' = if r < 6 { b3_permute_msg(mw) } else { mw };
+    if r < 6 {
+      mw' = b3_permute_msg(mw);
+    };
     r' = r + 1;
   };
   // Final feedforward XORs upper and lower halves with each other and the input chaining value.
@@ -173,8 +175,8 @@ local b3_compress(
   }.out
 }
 
-/// Packs up to 64 bytes from `bs[start .. start + count]` into 16 little-endian 32-bit words,
-/// zero-padding any trailing bytes beyond `count`.
+/// Packs up to 64 bytes from `bs[start .. start + count]` into 16 little-endian 32-bit words, zero-padding
+/// any trailing bytes beyond `count`.
 local b3_words_from_slice(bs: [int], start: int[0..], count: int[0..]) -> [int] = loop {
   initial wi = 0;
   initial .out = fill_ints_raw(16, 0);
@@ -247,8 +249,8 @@ local b3_merge_complete_subtrees(
   r.stk.push(r.cur_cv)
 }
 
-/// Collapses the remaining right-leaning Merkle stack top-down, tagging the final root merge
-/// with `PARENT | ROOT` (`12`).
+/// Collapses the remaining right-leaning Merkle stack top-down, tagging the final root merge with
+/// `PARENT | ROOT` (`12`).
 local b3_collapse_merkle_stack(final_stk: [[int]], key_words: [int], base_flags: int) -> [int] {
   right0 = final_stk[final_stk.len - 1] else #outOfBounds -> key_words;
   loop {

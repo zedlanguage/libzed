@@ -1,9 +1,9 @@
 // Zero-byte `#semantic brand(#tag)` nominal index facets (`libzed::core::brand`, `PortCaps = []`).
 //
-// Each nominal index alias attaches a `#semantic` brand facet to `int`. The type checker enforces
-// domain isolation across arenas, graphs, symbol tables, source files, byte offsets, line numbers,
-// diagnostics, parallel work items, transactional marks, PRNG seeds, and codec frames, while codegen
-// erases every brand to zero runtime bytes.
+// Each nominal index alias attaches a `#semantic` brand facet to `int`. The type checker enforces domain
+// isolation across arenas, graphs, symbol tables, source files, byte offsets, line numbers, diagnostics,
+// parallel work items, transactional marks, PRNG seeds, and codec frames, while codegen erases every brand to
+// zero runtime bytes.
 
 /// Distinct nominal index domains enforced by `#semantic` brand facets.
 type BrandKind = #arenaIdx
@@ -57,8 +57,8 @@ type FrameTag = int with brand(#frameTag);
 
 /// Metadata descriptor summarizing the `#semantic` facet laws of a nominal brand.
 ///
-/// Every brand carries zero erased payload bytes, cannot be silently stripped, and participates
-/// in structural value equality.
+/// Every brand carries zero erased payload bytes, cannot be silently stripped, and participates in structural
+/// value equality.
 struct BrandMeta {
   tag: BrandKind,
   local facet_kind: #semantic = #semantic,

@@ -1,10 +1,9 @@
-// Strict RFC 8259 iterative JSON validator/serializer and `Content-Length` / NDJSON
-// JSON-RPC 2.0 frame codec (`libzed::proto::json_rpc`, `PortCaps = []`).
+// Strict RFC 8259 iterative JSON validator/serializer and `Content-Length` / NDJSON JSON-RPC 2.0 frame codec
+// (`libzed::proto::json_rpc`, `PortCaps = []`).
 //
-// Public facade defining `JsonParseSummary` and `RpcFrame`, standard JSON-RPC 2.0 error
-// codes, and delegating strict parsing and wire framing to
-// `src.proto.json_rpc.{json_parser,framing}`. Pure, zero compiler dependencies,
-// strictly iterative with explicit nesting-depth and frame-size anti-OOM caps.
+// Public facade defining `JsonParseSummary` and `RpcFrame`, standard JSON-RPC 2.0 error codes, and delegating
+// strict parsing and wire framing to `src.proto.json_rpc.{json_parser,framing}`. Pure, zero compiler
+// dependencies, strictly iterative with explicit nesting-depth and frame-size anti-OOM caps.
 
 import src.codec.base.{json_escape_u8};
 
@@ -34,8 +33,8 @@ rpc_err_invalid_params() -> int = -32602;
 /// JSON-RPC 2.0 standard Internal Error code (`-32603`).
 rpc_err_internal() -> int = -32603;
 
-/// Constant-time `O(1)` zero-allocation JSON-RPC 2.0 error code classifier (`ExpectZero`):
-/// `1..5` standard codes, `6` server-defined `-32099..=-32000`, `7` application/custom.
+/// Constant-time `O(1)` zero-allocation JSON-RPC 2.0 error code classifier (`ExpectZero`): `1..5` standard
+/// codes, `6` server-defined `-32099..=-32000`, `7` application/custom.
 rpc_err_code_lookup_o1(code: int) -> int[1..=7] = match code {
   -32700 -> 1,
   -32600 -> 2,
@@ -66,9 +65,8 @@ struct RpcFrame {
 
 // --- Public JSON Validation, Escaping & Wire Framing Entrypoints ---
 
-/// Iterative RFC 8259 JSON parser with explicit `max_depth` cap (`#invalidJson` or
-/// `#nestingTooDeep`). Rejects unpaired UTF-16 surrogates, leading-zero numbers, and
-/// trailing tokens.
+/// Iterative RFC 8259 JSON parser with explicit `max_depth` cap (`#invalidJson` or `#nestingTooDeep`).
+/// Rejects unpaired UTF-16 surrogates, leading-zero numbers, and trailing tokens.
 json_parse_strict(bs: [int], max_depth: int) -> JsonParseSummary
   | #invalidJson
   | #nestingTooDeep = match json_parse_strict_core(bs, max_depth) {
@@ -80,9 +78,9 @@ json_parse_strict(bs: [int], max_depth: int) -> JsonParseSummary
 /// Strict RFC 8259 escaped JSON string serializer delegating to `src.codec.base.json_escape_u8`.
 json_serialize_canon_str(bs: [int]) -> Utf8String = json_escape_u8(bs);
 
-/// Parses a `Content-Length: <n>\r\n\r\n` JSON-RPC frame; rejects duplicate or malformed
-/// headers (`#malformedHeader`), oversized payloads (`#frameTooLarge`), truncated bodies
-/// (`#truncatedFrame`), invalid JSON (`#invalidJson`), or deep nesting (`#nestingTooDeep`).
+/// Parses a `Content-Length: <n>\r\n\r\n` JSON-RPC frame; rejects duplicate or malformed headers
+/// (`#malformedHeader`), oversized payloads (`#frameTooLarge`), truncated bodies (`#truncatedFrame`), invalid
+/// JSON (`#invalidJson`), or deep nesting (`#nestingTooDeep`).
 rpc_decode_frame(raw: [int], max_frame_bytes: int, max_depth: int) -> RpcFrame
   | #malformedHeader
   | #frameTooLarge
@@ -114,8 +112,7 @@ rpc_decode_frame(raw: [int], max_frame_bytes: int, max_depth: int) -> RpcFrame
 /// Encodes UTF-8 JSON body bytes with strict `Content-Length: <len>\r\n\r\n` LSP header.
 rpc_encode_frame(body: [int]) -> [int] = rpc_encode_frame_bytes(body);
 
-/// Validates a single NDJSON line (forbids embedded `\r`/`\n`, enforces `max_frame_bytes`
-/// and `max_depth`).
+/// Validates a single NDJSON line (forbids embedded `\r`/`\n`, enforces `max_frame_bytes` and `max_depth`).
 rpc_decode_ndjson_line(line: [int], max_frame_bytes: int, max_depth: int) -> JsonParseSummary
   | #frameTooLarge
   | #invalidJson

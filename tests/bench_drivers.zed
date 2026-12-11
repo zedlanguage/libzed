@@ -1,9 +1,9 @@
-// Hardware-PMU `1x -> 8x` scaling benchmark drivers for core `libzed` modules (`brand`,
-// `ds`, `graph`, `diag`, `hash`, `text`, `parallel`; `PortCaps = []`).
+// Hardware-PMU `1x -> 8x` scaling benchmark drivers for core `libzed` modules (`brand`, `ds`, `graph`,
+// `diag`, `hash`, `text`, `parallel`; `PortCaps = []`).
 //
-// All `O(1)` and `O(log N)` fixtures are constructed strictly outside timed measurement
-// closures (`bench_build_*_fixture` called in setup, `bench_query_*` / `bench_run_*`
-// measured under `zed-benchkit` hardware PMU `RetiredInstructions` and `CountingAllocator`).
+// All `O(1)` and `O(log N)` fixtures are constructed strictly outside timed measurement closures
+// (`bench_build_*_fixture` called in setup, `bench_query_*` / `bench_run_*` measured under `zed-benchkit`
+// hardware PMU `RetiredInstructions` and `CountingAllocator`).
 
 import src.algo.graph.{bourdoncle_wto, digraph_from_edges, tarjan_scc};
 
@@ -42,14 +42,16 @@ bench_ds_linear(n: int) -> int {
     initial i = 0;
     initial .b = bitset_new(n);
     while i < n;
-    b' = if i mod 3 == 0 { bitset_set(b, i) } else { b };
+    if i mod 3 == 0 {
+      b' = bitset_set(b, i);
+    };
     i' = i + 1;
   }.b;
   (sorted[n - 1] else #outOfBounds -> 0) + bitset_count(bs)
 }
 
-/// `O(V + E)` CSR graph build + iterative Tarjan SCC & Bourdoncle WTO over cyclic 2-cycle
-/// SCC chains (`n/2` non-trivial 2-cycles) + Kahn DAG waves over a diamond DAG.
+/// `O(V + E)` CSR graph build + iterative Tarjan SCC & Bourdoncle WTO over cyclic 2-cycle SCC chains (`n/2`
+/// non-trivial 2-cycles) + Kahn DAG waves over a diamond DAG.
 bench_graph_linear(n: int) -> int {
   // Build chained 2-cycles `(k <-> k+1)` linked by `(k+1 -> k+2)`.
   cyc_edges = loop {
@@ -84,8 +86,8 @@ bench_graph_linear(n: int) -> int {
   scc.comp_count + wto.len + w_cnt
 }
 
-/// Pre-built `DiagBag` fixture (`n` diagnostics across 2 files; 25% genuinely overlap
-/// same-file spans) constructed strictly outside the timed PMU window.
+/// Pre-built `DiagBag` fixture (`n` diagnostics across 2 files; 25% genuinely overlap same-file spans)
+/// constructed strictly outside the timed PMU window.
 bench_build_fix_plan_fixture(n: int) -> DiagBag = loop {
   initial i = 0;
   initial .b = diag_bag_new();
@@ -137,7 +139,9 @@ bench_build_o1_fixture(n: int) -> BitSet = loop {
   initial i = 0;
   initial .bs = bitset_new(n);
   while i < n;
-  bs' = if i mod 2 == 0 { bitset_set(bs, i) } else { bs };
+  if i mod 2 == 0 {
+    bs' = bitset_set(bs, i);
+  };
   i' = i + 1;
 }.bs;
 

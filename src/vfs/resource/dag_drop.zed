@@ -1,15 +1,14 @@
 // Iterative Perceus dependency-DAG teardown kernel (`libzed::vfs::resource::dag_drop`, `PortCaps = []`).
 //
-// Executes constant-stack, `O(V + E)` reverse-dependency release over the flat SoA tables owned by
-// `ResPool`: once a resource's refcount hits `0`, it is physically finalized (unless borrowed or
-// already closed) and its retained parent dependency handles are decremented in reverse order so
-// children always close strictly before their parents without risking call-stack overflow.
+// Executes constant-stack, `O(V + E)` reverse-dependency release over the flat SoA tables owned by `ResPool`:
+// once a resource's refcount hits `0`, it is physically finalized (unless borrowed or already closed) and its
+// retained parent dependency handles are decremented in reverse order so children always close strictly
+// before their parents without risking call-stack overflow.
 
 import src.codec.crc.{codec_set_i};
 
-/// Validates all dependency handle IDs in `deps` (in-range and live `rc > 0`), then retains each
-/// parent (`rc[d] += 1`) and appends CSR edges to `dep_edges`. Returns `(new_rc, new_edges)` or
-/// `#invalidResource`.
+/// Validates all dependency handle IDs in `deps` (in-range and live `rc > 0`), then retains each parent
+/// (`rc[d] += 1`) and appends CSR edges to `dep_edges`. Returns `(new_rc, new_edges)` or `#invalidResource`.
 res_retain_deps(rc_in: [int], dep_edges_in: [int], deps: [int]) -> ([int], [int]) | #invalidResource {
   // First pass: fail-closed check before mutating any parent refcount.
   bad = loop {
@@ -70,8 +69,8 @@ local res_push_zero_deps(
 
 /// Runs the iterative dependency-DAG drop loop starting from root handle `id` (whose RC reached 0).
 ///
-/// Returns `(rc, closed, phys_closed, open_resources, physical_close_count, open_fds,
-/// live_spill_files, live_spill_bytes, close_order)`.
+/// Returns the updated 9-tuple of pool vectors and counters: `rc`, `closed`, `phys_closed`, `open_resources`,
+/// `physical_close_count`, `open_fds`, `live_spill_files`, `live_spill_bytes`, and `close_order`.
 res_dag_drop_run(
   id: int,
   rc0: [int],
@@ -122,8 +121,12 @@ res_dag_drop_run(
     rc' = pushed[0];
     cl' = cl1;
     pc' = pc1;
-    or_c' = if do_fin && or_c > 0 { or_c - 1 } else { or_c };
-    pcc' = if do_fin { pcc + 1 } else { pcc };
+    if do_fin {
+      if or_c > 0 {
+        or_c' = or_c - 1;
+      };
+      pcc' = pcc + 1;
+    };
     ofd' = max(ofd - fd_dec, 0);
     lsf' = max(lsf - sp_dec, 0);
     lsb' = max(lsb - sb, 0);

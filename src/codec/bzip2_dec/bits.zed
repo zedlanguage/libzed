@@ -1,15 +1,15 @@
 // MSB-first bzip2 bit reader and canonical Huffman codec (`libzed::codec::bzip2_dec::bits`).
 //
-// Provides MSB-first bitstream refill and bitfield extraction over raw `(data, pos, buf, cnt)`
-// tuples, plus canonical 1..=20-bit Huffman table construction (with Kraft-inequality checks)
-// and single-symbol decoding. Pure (`PortCaps = []`), zero I/O, zero cycle with `bzip2_dec`.
+// Provides MSB-first bitstream refill and bitfield extraction over raw `(data, pos, buf, cnt)` tuples, plus
+// canonical 1..=20-bit Huffman table construction (with Kraft-inequality checks) and single-symbol decoding.
+// Pure (`PortCaps = []`), zero I/O, zero cycle with `bzip2_dec`.
 
 import src.codec.crc.{codec_get_u8, codec_set_i, codec_zeros};
 
 /// Refills an MSB-first bit-reader state until at least `need` bits reside in the low bits of `buf`.
 ///
-/// Shifts `buf` left by 8 and ORs in the next unsigned byte on each step. Returns `(pos, buf, cnt)`
-/// on success or `#badBzip2` when the input slice ends before supplying `need` bits.
+/// Shifts `buf` left by 8 and ORs in the next unsigned byte on each step. Returns `(pos, buf, cnt)` on
+/// success or `#badBzip2` when the input slice ends before supplying `need` bits.
 bz_br_fill_raw(data: [int], pos: int, buf: int, cnt: int, need: int) -> (int, int, int) | #badBzip2 {
   // Loop invariant: `c` tracks the exact number of valid buffered bits in the low bits of `b`.
   st = loop {
@@ -81,7 +81,7 @@ local bz_count_lens(lens: [int]) -> ([int], int[0..=20]) | #badBzip2 {
     initial .bad = false;
     while i < lens.len && !bad;
     l = lens[i] else #outOfBounds -> 0;
-    if l < 1 || l > 20 {
+    if l is not int[1..=20] {
       // bzip2 requires every symbol in a Huffman table to have length `1..=20`.
       bad' = true;
     } else {
@@ -116,8 +116,8 @@ local bz_kraft_ok(counts: [int]) -> bool {
 
 /// Builds a canonical bzip2 Huffman table (`counts[1..=20]`, sorted `syms`, `max_bits`).
 ///
-/// Validates both per-symbol code-length bounds (`1..=20`) and the Kraft inequality, failing
-/// closed with `#badBzip2` on oversubscribed trees.
+/// Validates both per-symbol code-length bounds (`1..=20`) and the Kraft inequality, failing closed with
+/// `#badBzip2` on oversubscribed trees.
 bz_build_huff_raw(lens: [int]) -> ([int], [int], int[0..=20]) | #badBzip2 = match bz_count_lens(lens) {
   #badBzip2 -> #badBzip2,
   cs -> if !bz_kraft_ok(cs[0]) { #badBzip2 } else {
@@ -149,8 +149,8 @@ bz_build_huff_raw(lens: [int]) -> ([int], [int], int[0..=20]) | #badBzip2 = matc
 
 /// Decodes one canonical Huffman symbol from MSB-first `(data, pos, buf, cnt)`.
 ///
-/// Consumes one bit per code length `1..=max_bits` until the candidate code falls inside the
-/// canonical range for length `l`, returning `(next_pos, next_buf, next_cnt, sym)` or `#badBzip2`.
+/// Consumes one bit per code length `1..=max_bits` until the candidate code falls inside the canonical range
+/// for length `l`, returning `(next_pos, next_buf, next_cnt, sym)` or `#badBzip2`.
 bz_decode_sym_raw(data: [int], pos: int, buf: int, cnt: int, counts: [int], syms: [int], max_bits: int) -> (
   int,
   int,

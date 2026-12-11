@@ -1,6 +1,6 @@
-// Unified container archive facade with transparent compression wrapping (`.tar`,
-// `.tar.gz`, `.tar.bz2`, `.tar.xz`, `.zip`, `.rar` v4/v5) and fail-closed
-// anti-zip-bomb / traversal checks (`libzed::codec::archive`, `PortCaps = []`).
+// Unified container archive facade with transparent compression wrapping (`.tar`, `.tar.gz`, `.tar.bz2`,
+// `.tar.xz`, `.zip`, `.rar` v4/v5) and fail-closed anti-zip-bomb / traversal checks
+// (`libzed::codec::archive`, `PortCaps = []`).
 //
 // Exports:
 // - Format tag accessors `ARCH_UNKNOWN` (`0`) through `ARCH_TAR_XZ` (`7`).
@@ -31,38 +31,37 @@ import src.codec.tar.{tar_pack, tar_unpack};
 import src.codec.zip.{zip_pack, zip_unpack};
 
 /// Unrecognized container magic tag (`0`).
-ARCH_UNKNOWN() -> int = 0;
+ARCH_UNKNOWN() -> int[0..=7] = 0;
 
 /// Uncompressed POSIX ustar / PAX / GNU-longname tar container tag (`1`).
-ARCH_TAR() -> int = 1;
+ARCH_TAR() -> int[0..=7] = 1;
 
 /// PKZIP / ZIP64 container tag (`2`).
-ARCH_ZIP() -> int = 2;
+ARCH_ZIP() -> int[0..=7] = 2;
 
 /// Legacy RAR4 (`Rar!\x1a\x07\x00`) container tag (`3`).
-ARCH_RAR4() -> int = 3;
+ARCH_RAR4() -> int[0..=7] = 3;
 
 /// Modern RAR5 (`Rar!\x1a\x07\x01\x00`) container tag (`4`).
-ARCH_RAR5() -> int = 4;
+ARCH_RAR5() -> int[0..=7] = 4;
 
 /// Gzip-wrapped tar (`.tar.gz` / `.tgz`) container tag (`5`).
-ARCH_TAR_GZ() -> int = 5;
+ARCH_TAR_GZ() -> int[0..=7] = 5;
 
 /// Bzip2-wrapped tar (`.tar.bz2`) container tag (`6`).
-ARCH_TAR_BZ2() -> int = 6;
+ARCH_TAR_BZ2() -> int[0..=7] = 6;
 
 /// XZ/LZMA2-wrapped tar (`.tar.xz`) container tag (`7`).
-ARCH_TAR_XZ() -> int = 7;
+ARCH_TAR_XZ() -> int[0..=7] = 7;
 
-/// Strictly `O(1)`, zero-allocation magic-byte sniffer distinguishing ZIP (`PK\x03\x04`
-/// or empty-archive `PK\x05\x06`), RAR5, RAR4, compressed tar (`.tar.{gz,bz2,xz}`),
-/// and uncompressed POSIX `ustar` (magic `"ustar"` at byte offset `257`).
-detect_archive(
-  data: [int],
-) -> int = // Check PKZIP LFH (`0x04034b50` = 67324752) or empty-archive EOCD (`0x06054b50` = 101010256).
-if data.len >= 4 && codec_u32_le(data, 0) is int[67324752, 101010256] { ARCH_ZIP() } else if rar_is_v5_sig(
-  data,
-) {
+/// Strictly `O(1)`, zero-allocation magic-byte sniffer distinguishing ZIP (`PK\x03\x04` or empty-archive
+/// `PK\x05\x06`), RAR5, RAR4, compressed tar (`.tar.{gz,bz2,xz}`), and uncompressed POSIX `ustar` (magic
+/// `"ustar"` at byte offset `257`).
+detect_archive(data: [int]) -> int[0..=7] = if data.len >= 4
+  && codec_u32_le(data, 0) is int[67324752, 101010256] {
+  // PKZIP LFH (`0x04034b50` = 67324752) or empty-archive EOCD (`0x06054b50` = 101010256).
+  ARCH_ZIP()
+} else if rar_is_v5_sig(data) {
   // Test 8-byte RAR5 signature before 7-byte RAR4 (shared 6-byte prefix).
   ARCH_RAR5()
 } else if rar_is_v4_sig(data) { ARCH_RAR4() } else {
@@ -72,7 +71,7 @@ if data.len >= 4 && codec_u32_le(data, 0) is int[67324752, 101010256] { ARCH_ZIP
     2 -> ARCH_TAR_BZ2(),
     3 -> ARCH_TAR_XZ(),
     // Fall through to POSIX `"ustar"` signature at offset `257..262`.
-    _ -> if data.len >= 263
+    (0 | 4) -> if data.len >= 263
       && codec_get_u8(data, 257) == 117
       && codec_get_u8(data, 258) == 115
       && codec_get_u8(data, 259) == 116
@@ -81,8 +80,8 @@ if data.len >= 4 && codec_u32_le(data, 0) is int[67324752, 101010256] { ARCH_ZIP
   }
 };
 
-/// Packs `entries` into a canonical POSIX `ustar` stream and wraps it in outer
-/// stream compression `comp_kind` (`COMP_GZIP`, `COMP_BZIP2`, or `COMP_XZ`).
+/// Packs `entries` into a canonical POSIX `ustar` stream and wraps it in outer stream compression `comp_kind`
+/// (`COMP_GZIP`, `COMP_BZIP2`, or `COMP_XZ`).
 arch_tar_wrapped_pack(comp_kind: int, entries: [ArchiveEntry]) -> [int]
   | #unsafeArchivePath
   | #unsupportedCompression = match tar_pack(entries) {
@@ -90,8 +89,8 @@ arch_tar_wrapped_pack(comp_kind: int, entries: [ArchiveEntry]) -> [int]
   raw_tar -> comp_encode(comp_kind, raw_tar),
 };
 
-/// Decompresses an outer `comp_kind` stream under `limits` (`max_uncompressed_bytes`
-/// and `max_compression_ratio`) before unpacking the inner POSIX `ustar` archive.
+/// Decompresses an outer `comp_kind` stream under `limits` (`max_uncompressed_bytes` and
+/// `max_compression_ratio`) before unpacking the inner POSIX `ustar` archive.
 arch_tar_wrapped_unpack(comp_kind: int, data: [int], limits: ArchiveLimits) -> [ArchiveEntry]
   | #unsupportedCompression
   | #badGzip
@@ -122,8 +121,8 @@ arch_tar_wrapped_unpack(comp_kind: int, data: [int], limits: ArchiveLimits) -> [
 /// - `1` (`ARCH_TAR`): canonical POSIX `ustar`
 /// - `2` (`ARCH_ZIP`): DEFLATE-compressed PKZIP
 /// - `4` (`ARCH_RAR5`): Stored RAR5
-/// - `5`/`6`/`7` (`ARCH_TAR_{GZ,BZ2,XZ}`): compressed `ustar` tarball.
-/// Fails closed with `#unsupportedArchive` for unknown or write-unsupported formats.
+/// - `5`/`6`/`7` (`ARCH_TAR_{GZ,BZ2,XZ}`): compressed `ustar` tarball. Fails closed with
+///   `#unsupportedArchive` for unknown or write-unsupported formats.
 archive_pack(kind: int, entries: [ArchiveEntry]) -> [int]
   | #unsafeArchivePath
   | #unsupportedArchive
@@ -138,8 +137,8 @@ archive_pack(kind: int, entries: [ArchiveEntry]) -> [int]
   _ -> #unsupportedArchive,
 };
 
-/// Auto-detects container format via `detect_archive` and unpacks `data` under `limits`,
-/// failing closed on unrecognized magic, corruption, encryption, traversal, or zip-bombs.
+/// Auto-detects container format via `detect_archive` and unpacks `data` under `limits`, failing closed on
+/// unrecognized magic, corruption, encryption, traversal, or zip-bombs.
 archive_unpack_auto(data: [int], limits: ArchiveLimits) -> [ArchiveEntry]
   | #unsupportedArchive
   | #unsupportedCompression
@@ -157,6 +156,7 @@ archive_unpack_auto(data: [int], limits: ArchiveLimits) -> [ArchiveEntry]
   | #unsafeArchivePath
   | #limitExceeded = match detect_archive(data) {
   // Dispatch each recognized container tag to its fail-closed unpacker.
+  0 -> #unsupportedArchive,
   1 -> tar_unpack(data, limits),
   2 -> zip_unpack(data, limits),
   3 -> rar_unpack(data, limits),
@@ -164,11 +164,10 @@ archive_unpack_auto(data: [int], limits: ArchiveLimits) -> [ArchiveEntry]
   5 -> arch_tar_wrapped_unpack(COMP_GZIP(), data, limits),
   6 -> arch_tar_wrapped_unpack(COMP_BZIP2(), data, limits),
   7 -> arch_tar_wrapped_unpack(COMP_XZ(), data, limits),
-  _ -> #unsupportedArchive,
 };
 
-/// Searches an unpacked `entries` slice linearly for an exact byte-for-byte path match
-/// against `target_path`, returning the entry's payload bytes or `#notFound`.
+/// Searches an unpacked `entries` slice linearly for an exact byte-for-byte path match against `target_path`,
+/// returning the entry's payload bytes or `#notFound`.
 archive_find_entry(entries: [ArchiveEntry], target_path: [int]) -> [int] | #notFound {
   // Scan entries until the first exact path match is located.
   st = loop {

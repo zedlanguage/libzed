@@ -1,8 +1,8 @@
 // Hardware-PMU `1x -> 8x` scaling benchmark suite for `src.sys.eop` (`R9-02c/eop-workflows`,
 // `PortCaps = []`).
 //
-// Proves under live Linux `PERF_COUNT_HW_INSTRUCTIONS` (`ZED_BENCH_REQUIRE_PMU=1 zedc bench --dot-assign
-// --require-pmu tests/eop_bench.zed`):
+// Proves under live Linux `PERF_COUNT_HW_INSTRUCTIONS`
+// (`ZED_BENCH_REQUIRE_PMU=1 zedc bench --dot-assign --require-pmu tests/eop_bench.zed`):
 // 1. `bench_alloc_wire_resolve`: `O(V + E)` Kahn topological resolution + tree rendering (`<= 9.0x`).
 // 2. `bench_alloc_clock_timers`: `O(n)` / `O(n log n)` logarithmic-run bulk schedule & fire (`<= 9.0x`).
 // 3. `bench_alloc_clock_interleaved`: `O(n log n)` logarithmic-run interleaved `schedule_after(1)` +
@@ -12,9 +12,9 @@
 // 6. `bench_o1_resilience_hotpath`: `O(1)` `ExpectZero` (`0 -> 0 B`, `<= 1.5x`) live `n`-dependent checks.
 // 7. `bench_o1_cache_slot_probe`: `O(1)` `ExpectZero` (`0 -> 0 B`, `<= 1.5x`) live `n`-dependent hash probes.
 //
-// Also exports pre-built fixture + `O(1)` query entrypoints (`eop_build_cache_fixture`,
-// `eop_query_cache_o1`, `eop_build_resilience_fixture`, `eop_query_resilience_o1`) for `zed-benchkit`
-// harnesses and a quadratic negative-control check verified via `src.sys.pmu.bench_eval_scaling`.
+// Also exports pre-built fixture + `O(1)` query entrypoints (`eop_build_cache_fixture`, `eop_query_cache_o1`,
+// `eop_build_resilience_fixture`, `eop_query_resilience_o1`) for `zed-benchkit` harnesses and a quadratic
+// negative-control check verified via `src.sys.pmu.bench_eval_scaling`.
 
 import src.sys.eop.{
   CircuitBreaker,
@@ -79,23 +79,23 @@ bench_alloc_wire_resolve(n: int) -> int {
   }
 }
 
-/// `O(n)` / `O(n log n)` `MustAllocate` (`<= 9.0x`): schedules `n` timers with pseudo-random
-/// deadlines into `TestClock`'s logarithmic sorted-run queue and fires all `n` timers in sorted order.
+/// `O(n)` / `O(n log n)` `MustAllocate` (`<= 9.0x`): schedules `n` timers with pseudo-random deadlines into
+/// `TestClock`'s logarithmic sorted-run queue and fires all `n` timers in sorted order.
 bench_alloc_clock_timers(n: int) -> int {
   cnt = max(8, n);
   c_full = loop i {
     initial .clk = test_clock_new(0);
     while i < cnt;
     // Deterministic scrambled deadlines exercise stable radix sorting and exact `(fire_at_ms, id)` firing.
-    fire_ms = ((i * 7919 + 104729) mod 65536) + 1;
+    fire_ms = (i * 7919 + 104729) mod 65536 + 1;
     clk' = test_clock_schedule_at(clk, fire_ms, i)[0];
   }.clk;
   (c_done, fired) = test_clock_adjust(c_full, 100000);
   c_done.fired_count + fired.len
 }
 
-/// `O(n log n)` `MustAllocate` (`<= 9.0x` / `< 10.5x`): holds `n` far-future timers while interleaving
-/// `n` `schedule_after(1)` + `adjust(1)` steps (guards against `O(n^2)` sorted-array merge regressions).
+/// `O(n log n)` `MustAllocate` (`<= 9.0x` / `< 10.5x`): holds `n` far-future timers while interleaving `n`
+/// `schedule_after(1)` + `adjust(1)` steps (guards against `O(n^2)` sorted-array merge regressions).
 bench_alloc_clock_interleaved(n: int) -> int {
   cnt = max(8, n);
   c_far = loop i {
@@ -115,8 +115,8 @@ bench_alloc_clock_interleaved(n: int) -> int {
   st.clk.fired_count + st.total
 }
 
-/// `O(n log n)` `MustAllocate` (`<= 9.0x` / `< 10.5x`): builds decreasing-size batches (`2k, 2k-2, ...`)
-/// plus interleaved `schedule_at` + `adjust` draining (guards against `Theta(N^1.5)` non-geometric runs).
+/// `O(n log n)` `MustAllocate` (`<= 9.0x` / `< 10.5x`): builds decreasing-size batches (`2k, 2k-2, ...`) plus
+/// interleaved `schedule_at` + `adjust` draining (guards against `Theta(N^1.5)` non-geometric runs).
 bench_alloc_clock_decreasing_batches(n: int) -> int {
   cnt = max(16, n);
   k_runs = loop k {
@@ -187,10 +187,10 @@ bench_alloc_resilience_ops(n: int) -> int {
 /// `O(1)` `ExpectZero` (`0 -> 0 B`, `<= 1.5x`): pure scalar resilience/schedule checks with live `n` inputs.
 bench_o1_resilience_hotpath(n: int) -> int {
   k = max(1, n);
-  now_ms = 1000 + (k mod 250);
-  open_now = 1000 + (k mod 200);
-  att = 3 + (k mod 4);
-  cost = 1 + (k mod 4);
+  now_ms = 1000 + k mod 250;
+  open_now = 1000 + k mod 200;
+  att = 3 + k mod 4;
+  cost = 1 + k mod 4;
   w = rl_check_scalar_o1(100, 50, 2000, 1000, now_ms, cost);
   b_bit = if bh_check_scalar_o1(16, 4, k mod 16, 0) then 1 else 0;
   c_wait = cb_check_open_scalar_o1(1000, 250, open_now);
@@ -219,11 +219,9 @@ eop_build_cache_fixture(n: int) -> SingleflightCache {
 }
 
 /// Strictly `O(1)` zero-allocation (`0 -> 0 B`) warm lookup over a pre-built `n`-entry `SingleflightCache`.
-eop_query_cache_o1(c: SingleflightCache, key: int, now_ms: int[0..]) -> int = sf_cache_peek_o1(
-  c,
-  key,
-  now_ms,
-) else #miss -> -1 else #expired -> -2;
+eop_query_cache_o1(c: SingleflightCache, key: int, now_ms: int[0..]) -> int = sf_cache_peek_o1(c, key, now_ms)
+  else #miss -> -1
+  else #expired -> -2;
 
 /// Setup-only fixture builder creating `(RateLimiter, CircuitBreaker)` outside timed windows.
 eop_build_resilience_fixture(n: int) -> (RateLimiter, CircuitBreaker) {

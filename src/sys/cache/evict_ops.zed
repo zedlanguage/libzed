@@ -1,16 +1,16 @@
-// Doubly-linked index-array wiring for `LruCache` and linear zero-refcount sweep for
-// `RcCache` (`src.sys.cache.evict_ops`, `PortCaps = []`).
+// Doubly-linked index-array wiring for `LruCache` and linear zero-refcount sweep for `RcCache`
+// (`src.sys.cache.evict_ops`, `PortCaps = []`).
 //
-// Imported by the public `src.sys.cache` facade. Takes and returns raw parallel arrays
-// so zero module cycles exist while keeping all index updates `O(1)` in place.
+// Imported by the public `src.sys.cache` facade. Takes and returns raw parallel arrays so zero module cycles
+// exist while keeping all index updates `O(1)` in place.
 
 import src.sys.cache.flat_ops.{c_get, c_set};
 
 // --- Doubly-Linked Flat Index-Array List Operations (`O(1)`) ---
 
-/// Unlinks entry `idx` from the doubly-linked list `(head, tail, prev, next)` in `O(1)`,
-/// resetting `prev[idx] = -1` and `next[idx] = -1` (`-1` marks list boundary sentinels).
-/// Returns `(next_head, next_tail, next_prev, next_next)`.
+/// Unlinks entry `idx` from the doubly-linked list `(head, tail, prev, next)` in `O(1)`, resetting
+/// `prev[idx] = -1` and `next[idx] = -1` (`-1` marks list boundary sentinels). Returns
+/// `(next_head, next_tail, next_prev, next_next)`.
 lru_unlink_links(head: int, tail: int, prev: [int], next: [int], idx: int) -> (int, int, [int], [int]) {
   p = c_get(prev, idx, -1);
   n = c_get(next, idx, -1);
@@ -22,8 +22,8 @@ lru_unlink_links(head: int, tail: int, prev: [int], next: [int], idx: int) -> (i
   (head2, tail2, c_set(prev2, idx, -1), c_set(next2, idx, -1))
 }
 
-/// Inserts detached entry `idx` at the MRU front of `(head, tail, prev, next)` in `O(1)`.
-/// Returns `(next_head, next_tail, next_prev, next_next)`.
+/// Inserts detached entry `idx` at the MRU front of `(head, tail, prev, next)` in `O(1)`. Returns
+/// `(next_head, next_tail, next_prev, next_next)`.
 lru_push_front_links(head: int, tail: int, prev: [int], next: [int], idx: int) -> (int, int, [int], [int]) {
   // Point `idx.next` at the old head and clear `idx.prev` to `-1`.
   next2 = c_set(next, idx, head);
@@ -36,9 +36,9 @@ lru_push_front_links(head: int, tail: int, prev: [int], next: [int], idx: int) -
 
 // --- Deterministic Zero-Refcount Arena Sweep (`O(N)`) ---
 
-/// Linear `O(N)` sweep marking every alive entry (`alive[i] == 1`) with `refcounts[i] == 0`
-/// as dead (`0`) and subtracting its size from `(live_bytes, live_count)`.
-/// Returns `(updated_alive, updated_live_bytes, updated_live_count, freed_count)`.
+/// Linear `O(N)` sweep marking every alive entry (`alive[i] == 1`) with `refcounts[i] == 0` as dead (`0`) and
+/// subtracting its size from `(live_bytes, live_count)`. Returns
+/// `(updated_alive, updated_live_bytes, updated_live_count, freed_count)`.
 rc_sweep_arrays(alive: [int], refcounts: [int], sizes: [int], live_bytes: int, live_count: int) -> (
   [int],
   int,

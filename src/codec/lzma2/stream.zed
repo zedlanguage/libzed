@@ -144,7 +144,7 @@ lzma2_decode_raw(data: [int], start_pos: int, max_out: int) -> ([int], int)
     initial need_state_reset = true;
     initial lz_st = init_lz;
     initial done = false;
-    initial .err = 0;
+    initial .err: int[0..=2] = 0;
     while !done && err == 0;
     if pos >= data.len {
       // Truncated stream: missing mandatory `0x00` EOP control byte.
@@ -203,7 +203,7 @@ lzma2_decode_raw(data: [int], start_pos: int, max_out: int) -> ([int], int)
     }
   };
   // Map loop error code back to the typed LZMA2 error union.
-  match fin.err { 1 -> #badXz, 2 -> #limitExceeded, _ -> (fin.out, fin.pos) }
+  match fin.err { 0 -> (fin.out, fin.pos), 1 -> #badXz, 2 -> #limitExceeded }
 };
 
 /// Canonical `O(N)` LZMA2 encoder emitting 64 KiB uncompressed chunks (`0x01`/`0x02`) + `0x00` EOP.

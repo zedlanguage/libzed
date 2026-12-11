@@ -1,10 +1,9 @@
-// Pure byte-slice operations, RFC 3629 UTF-8 validation & scalar boundary scans,
-// and zero-allocation `O(log L)` line-start binary search (`src.text.text.utf8_slices`,
-// `PortCaps = []`).
+// Pure byte-slice operations, RFC 3629 UTF-8 validation & scalar boundary scans, and zero-allocation
+// `O(log L)` line-start binary search (`src.text.text.utf8_slices`, `PortCaps = []`).
 //
-// Imported by the public `src.text.text` facade. Every helper takes/returns
-// primitive slices or scalars so zero module cycles exist and `line_index_bsearch`
-// stays strictly tail-recursive and zero-allocation (`ExpectZero`).
+// Imported by the public `src.text.text` facade. Every helper takes/returns primitive slices or scalars so
+// zero module cycles exist and `line_index_bsearch` stays strictly tail-recursive and zero-allocation
+// (`ExpectZero`).
 
 import src.text.text.ascii.{ascii_is_space};
 
@@ -125,8 +124,8 @@ slice_normalize_newlines(bs: [int]) -> [int] = loop {
 /// Returns `true` iff `b` is a valid UTF-8 continuation byte (`0x80..=0xBF`, `128..=191`).
 utf8_check_cont(b: int) -> bool = b is int[128..=191];
 
-/// Returns the expected UTF-8 byte sequence length (`1..=4`) from leading byte `b`,
-/// or `0` for continuation bytes, overlong `0xC0..=0xC1`, `>= 0xF5`, or out-of-byte inputs.
+/// Returns the expected UTF-8 byte sequence length (`1..=4`) from leading byte `b`, or `0` for continuation
+/// bytes, overlong `0xC0..=0xC1`, `>= 0xF5`, or out-of-byte inputs.
 utf8_check_lead_len(b: int) -> int[0..=4] = if b is int[0..=127] {
   // 1-byte ASCII scalar `U+0000..U+007F`.
   1
@@ -170,8 +169,8 @@ local utf8_valid_seq_at(bs: [int], i: int, b0: int, slen: int[0..=4]) -> bool = 
   },
 };
 
-/// Validates strict RFC 3629 UTF-8 (rejecting overlongs, UTF-16 surrogates, and scalars
-/// above `U+10FFFF`). Returns `#ok` or `#badUtf8(at: byte_offset)` of the first invalid byte.
+/// Validates strict RFC 3629 UTF-8 (rejecting overlongs, UTF-16 surrogates, and scalars above `U+10FFFF`).
+/// Returns `#ok` or `#badUtf8(at: byte_offset)` of the first invalid byte.
 utf8_validate_slice(bs: [int]) -> #ok | #badUtf8(at: int) {
   st = loop {
     initial .i = 0;
@@ -213,35 +212,39 @@ utf8_ceil_at(bs: [int], idx: int) -> int {
 }
 
 /// Counts UTF-8 Unicode scalar values in the clamped half-open range `bs[lo..hi]` (`O(hi - lo)`).
-utf8_count_scalars(bs: [int], lo: int, hi: int) -> int {
+utf8_count_scalars(bs: [int], lo: int, hi: int) -> int[0..] {
   s = clamp(lo, 0, bs.len);
   e = clamp(hi, s, bs.len);
   // Every non-continuation byte starts one Unicode scalar value.
   loop {
     initial i = s;
-    initial .cnt = 0;
+    initial .cnt: int[0..] = 0;
     while i < e;
     b = bs[i] else #outOfBounds -> 0;
-    cnt' = if !utf8_check_cont(b) { cnt + 1 } else { cnt };
+    if !utf8_check_cont(b) {
+      cnt' = cnt + 1;
+    };
     i' = i + 1;
   }.cnt
 }
 
 // --- Line-Start Table Builder & Zero-Alloc `O(log L)` Binary Search ---
 
-/// Builds the 0-based line-start offset table (`starts[0] == 0`, plus `i + 1` after each LF)
-/// in a single `O(N)` pass over `bs`.
+/// Builds the 0-based line-start offset table (`starts[0] == 0`, plus `i + 1` after each LF) in a single
+/// `O(N)` pass over `bs`.
 line_starts_build(bs: [int]) -> [int] = loop {
   initial i = 0;
   initial .acc = [0];
   while i < bs.len;
   b = bs[i] else #outOfBounds -> 0;
-  acc' = if b == 10 { acc.push(i + 1) } else { acc };
+  if b == 10 {
+    acc' = acc.push(i + 1);
+  };
   i' = i + 1;
 }.acc;
 
-/// Strictly tail-recursive zero-allocation `O(log L)` upper-bound binary search returning
-/// the greatest index `k` in `[lo, hi]` such that `starts[k] <= clamped`.
+/// Strictly tail-recursive zero-allocation `O(log L)` upper-bound binary search returning the greatest index
+/// `k` in `[lo, hi]` such that `starts[k] <= clamped`.
 line_starts_bsearch(starts: [int], byte_len: int, clamped: int, lo: int, hi: int) -> int = if lo >= hi {
   lo
 } else {

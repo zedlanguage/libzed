@@ -60,7 +60,9 @@ env_filter_apply(f: EnvFilter, host_env: [EnvVar]) -> [EnvVar] {
     while i < host_env.len;
     ev = host_env[i] else #outOfBounds -> EnvVar(key: "", val: "");
     keep = f.allowed_keys.contains(ev.key) && !f.overrides.contains(ev.key);
-    out' = if keep { out.push(ev) } else { out };
+    if keep {
+      out' = out.push(ev);
+    };
     i' = i + 1;
   }.out;
   // Pass 2: append deterministic overrides in `f.override_keys` order.

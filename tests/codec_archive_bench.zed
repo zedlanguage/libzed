@@ -1,15 +1,14 @@
-// Hardware-PMU `1x -> 8x` scaling benchmark drivers for `src.codec.*` compression and
-// container archive modules (`PortCaps = []`).
+// Hardware-PMU `1x -> 8x` scaling benchmark drivers for `src.codec.*` compression and container archive
+// modules (`PortCaps = []`).
 //
 // Benchmark invariants verified by `r9_libzed_compression_scaling.rs`:
 // - Every `bench_*_fixture` builder runs strictly outside PMU measurement closures.
 // - Every measured driver returns `> 0` on success (and negative codes on error).
-// - Linear drivers (`gzip`, `bzip2 + xz`, `tar + zip + rar5`) scale `<= 9.0x` under
-//   `MustAllocate`.
-// - `bench_detect_and_zip_lookup_o1` runs in `O(1)` time with `0 -> 0 B` heap
-//   allocation (`ExpectZero`, `<= 1.5x` retired instructions across 8x archive size).
-// - `bench_codec_linear_scan_neg` provides a genuine `O(N)` zero-allocation scan
-//   negative control that trips `SublinearLimitExceeded`.
+// - Linear drivers (`gzip`, `bzip2 + xz`, `tar + zip + rar5`) scale `<= 9.0x` under `MustAllocate`.
+// - `bench_detect_and_zip_lookup_o1` runs in `O(1)` time with `0 -> 0 B` heap allocation (`ExpectZero`,
+//   `<= 1.5x` retired instructions across 8x archive size).
+// - `bench_codec_linear_scan_neg` provides a genuine `O(N)` zero-allocation scan negative control that trips
+//   `SublinearLimitExceeded`.
 
 import src.codec.archive.{ARCH_ZIP, detect_archive};
 
@@ -31,9 +30,9 @@ import src.codec.xz.{xz_decode, xz_encode};
 
 import src.codec.zip.{ZipIndex, zip_lookup_index, zip_open, zip_pack, zip_unpack};
 
-/// Generates a deterministic `n`-byte benchmark payload with non-periodic blocks
-/// containing local 4-byte repeats inside every 8-byte block so LZ77, BWT, and
-/// LZMA2 compression ratios remain uniform between `1x` and `8x` input sizes.
+/// Generates a deterministic `n`-byte benchmark payload with non-periodic blocks containing local 4-byte
+/// repeats inside every 8-byte block so LZ77, BWT, and LZMA2 compression ratios remain uniform between `1x`
+/// and `8x` input sizes.
 local bench_make_payload(n: int) -> [int] = loop {
   initial i = 0;
   initial .out = codec_empty();
@@ -46,8 +45,8 @@ local bench_make_payload(n: int) -> [int] = loop {
   i' = i + 1;
 }.out;
 
-/// Formats a fixed 10-byte ASCII entry name `"f_DDDD.txt"` from `idx` (`0..=9999`)
-/// using zero string allocations.
+/// Formats a fixed 10-byte ASCII entry name `"f_DDDD.txt"` from `idx` (`0..=9999`) using zero string
+/// allocations.
 local bench_make_entry_path(idx: int) -> [int] = [
   // ASCII `'f'`, `'_'`, four zero-padded decimal digits, and `".txt"`.
   102,
@@ -62,8 +61,8 @@ local bench_make_entry_path(idx: int) -> [int] = [
   116,
 ];
 
-/// Builds `n` deterministic 8-byte `ArchiveEntry` records with repeated 4-byte halves
-/// to exercise multi-entry container packing/unpacking linearly across `1x -> 8x`.
+/// Builds `n` deterministic 8-byte `ArchiveEntry` records with repeated 4-byte halves to exercise multi-entry
+/// container packing/unpacking linearly across `1x -> 8x`.
 local bench_make_entries(n: int) -> [ArchiveEntry] = loop {
   initial i = 0;
   initial .out = archive_empty_entries();
@@ -85,8 +84,8 @@ bench_entries_build_fixture(n: int) -> [ArchiveEntry] = bench_make_entries(max(n
 /// Pre-builds the 10-byte probe path `"f_DDDD.txt"` for entry index `idx`.
 bench_entry_path_fixture(idx: int) -> [int] = bench_make_entry_path(idx);
 
-/// Pre-builds an opened `O(1)` `ZipIndex` containing `max(n, 16)` Stored entries
-/// outside the PMU measurement window.
+/// Pre-builds an opened `O(1)` `ZipIndex` containing `max(n, 16)` Stored entries outside the PMU measurement
+/// window.
 bench_zip_build_fixture(n: int) -> ZipIndex {
   cnt = max(n, 16);
   es = bench_make_entries(cnt);
@@ -108,8 +107,8 @@ bench_raw_build_fixture(n: int) -> [int] = bench_make_payload(max(n, 64));
 
 // --- Measured PMU Scaling Drivers (every driver returns `> 0` on success) ---
 
-/// 1. `O(N)` gzip (DEFLATE + IEEE CRC-32) encode + decode round-trip (`MustAllocate`).
-/// Returns `1 + gz.len + out.len` on exact length match, or negative error codes.
+/// 1. `O(N)` gzip (DEFLATE + IEEE CRC-32) encode + decode round-trip (`MustAllocate`). Returns
+///    `1 + gz.len + out.len` on exact length match, or negative error codes.
 bench_gzip_roundtrip_linear(payload: [int]) -> int {
   gz = gz_encode(payload);
   match gz_decode(gz) {
@@ -120,8 +119,8 @@ bench_gzip_roundtrip_linear(payload: [int]) -> int {
   }
 }
 
-/// 2. `O(N)` bzip2 (chunked BWT + Huffman) + xz (LZMA2 + CRC-64) round-trip (`MustAllocate`).
-/// Returns `1 + bz_n + xz_n` when both round-trips match `payload.len`, else `-1`.
+/// 2. `O(N)` bzip2 (chunked BWT + Huffman) + xz (LZMA2 + CRC-64) round-trip (`MustAllocate`). Returns
+///    `1 + bz_n + xz_n` when both round-trips match `payload.len`, else `-1`.
 bench_bzip2_xz_roundtrip_linear(payload: [int]) -> int {
   // Exercise chunked bzip2 encode -> decode parity.
   bz = bz2_encode(payload);
@@ -142,8 +141,8 @@ bench_bzip2_xz_roundtrip_linear(payload: [int]) -> int {
   if bz_n < 0 || xz_n < 0 { -1 } else { 1 + bz_n + xz_n }
 }
 
-/// 3. `O(N)` multi-entry container round-trips: tar + zip (DEFLATE) + rar5 (LZSS)
-/// (`MustAllocate`). Returns `1 + t_n + z_n + r_n` when all three recover `es.len`.
+/// 3. `O(N)` multi-entry container round-trips: tar + zip (DEFLATE) + rar5 (LZSS) (`MustAllocate`). Returns
+///    `1 + t_n + z_n + r_n` when all three recover `es.len`.
 bench_containers_roundtrip_linear(es: [ArchiveEntry]) -> int {
   cnt = es.len;
   lim = archive_limits_default();
@@ -181,8 +180,8 @@ bench_containers_roundtrip_linear(es: [ArchiveEntry]) -> int {
   if t_n != cnt || z_n != cnt || r_n != cnt { -1 } else { 1 + t_n + z_n + r_n }
 }
 
-/// 4. Strictly `O(1)`, `0 -> 0 B` (`ExpectZero`) archive + compression magic sniff
-/// combined with full `zip_lookup_index` hash probe on `8x` larger archives.
+/// 4. Strictly `O(1)`, `0 -> 0 B` (`ExpectZero`) archive + compression magic sniff combined with full
+///    `zip_lookup_index` hash probe on `8x` larger archives.
 bench_detect_and_zip_lookup_o1(zi: ZipIndex, gz_buf: [int], probe_path: [int]) -> int {
   a_kind = detect_archive(zi.data);
   c_kind = detect_compression(gz_buf);
@@ -191,12 +190,12 @@ bench_detect_and_zip_lookup_o1(zi: ZipIndex, gz_buf: [int], probe_path: [int]) -
   if a_kind == ARCH_ZIP() && c_kind == COMP_GZIP() && idx == 7 { 1 + a_kind + c_kind + idx } else { -1 }
 }
 
-/// Tail-recursive zero-allocation DJB2 byte scan over `buf` used by the `O(N)`
-/// negative control `bench_codec_linear_scan_neg`.
+/// Tail-recursive zero-allocation DJB2 byte scan over `buf` used by the `O(N)` negative control
+/// `bench_codec_linear_scan_neg`.
 local scan_bytes_rec(buf: [int], i: int, acc: int) -> int = if i >= buf.len { acc } else {
   scan_bytes_rec(buf, i + 1, bitAnd(acc * 33 + codec_get_u8(buf, i), 2147483647))
 };
 
-/// 5. Tail-recursive `O(N)` zero-allocation linear scan (negative control verifying
-/// `SublinearLimitExceeded` trips when a linear workload is tested against `O(1)`).
+/// 5. Tail-recursive `O(N)` zero-allocation linear scan (negative control verifying `SublinearLimitExceeded`
+///    trips when a linear workload is tested against `O(1)`).
 bench_codec_linear_scan_neg(buf: [int]) -> int = 1 + scan_bytes_rec(buf, 0, 5381);

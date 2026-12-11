@@ -1,9 +1,9 @@
-// Canonical shortest directed cycle extraction (`O(V + E)` BFS)
-// (`libzed::algo::graph::cycle`, `PortCaps = []`).
+// Canonical shortest directed cycle extraction (`O(V + E)` BFS) (`libzed::algo::graph::cycle`,
+// `PortCaps = []`).
 //
-// Locates the smallest vertex belonging to any cycle via Tarjan SCC, then executes a single
-// breadth-first search back to that vertex to recover the shortest directed cycle. Every array
-// mutation uses `set_int_in_bounds` / `set_bool_in_bounds` (`RC = 1`, `-> []`).
+// Locates the smallest vertex belonging to any cycle via Tarjan SCC, then executes a single breadth-first
+// search back to that vertex to recover the shortest directed cycle. Every array mutation uses
+// `set_int_in_bounds` / `set_bool_in_bounds` (`RC = 1`, `-> []`).
 
 import src.algo.graph.csr.{csr_has_self_loop_raw, set_bool_in_bounds, set_int_in_bounds};
 
@@ -59,9 +59,11 @@ local cycle_bfs_to_start(n: int[0..], offsets: [int], targets: [int], start: int
       unseen = !hit && v >= 0 && !(sn[v] else #outOfBounds -> true);
       // Record predecessor `parent[v] = u` in-place (`RC = 1`) for later path reconstruction.
       cl' = if hit { u } else { -1 };
-      sn' = if unseen { set_bool_in_bounds(sn, v, true) } else { sn };
-      par' = if unseen { set_int_in_bounds(par, v, u) } else { par };
-      qq' = if unseen { qq.push(v) } else { qq };
+      if unseen {
+        sn' = set_bool_in_bounds(sn, v, true);
+        par' = set_int_in_bounds(par, v, u);
+        qq' = qq.push(v);
+      };
       ei' = ei + 1;
     };
     q' = step.qq;
@@ -92,8 +94,8 @@ local cycle_reconstruct(start: int, closing: int, parent: [int]) -> [int] {
   }.out
 }
 
-/// Returns `[]` if CSR graph `(n, offsets, targets)` is acyclic, else the shortest directed
-/// cycle starting at the smallest cyclic vertex.
+/// Returns `[]` if CSR graph `(n, offsets, targets)` is acyclic, else the shortest directed cycle starting at
+/// the smallest cyclic vertex.
 shortest_cycle_raw(n: int[0..], offsets: [int], targets: [int]) -> [int] {
   // Step 1: Tarjan SCC locates the smallest vertex belonging to any directed cycle.
   scc = tarjan_scc_raw(n, offsets, targets);

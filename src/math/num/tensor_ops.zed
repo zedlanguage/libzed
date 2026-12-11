@@ -1,11 +1,11 @@
 // Tensor shape, row-major stride, NumPy-style broadcasting, and flat-index kernels
 // (`libzed::math::num::tensor_ops`, `PortCaps = []`).
 //
-// Operates directly on raw dimension and stride `[int]` arrays so `src.math.num` stays
-// modular and cycle-free while preserving zero-overhead `O(rank)` loops.
+// Operates directly on raw dimension and stride `[int]` arrays so `src.math.num` stays modular and cycle-free
+// while preserving zero-overhead `O(rank)` loops.
 
-/// Computes total element count as the product of dimensions in `dims`, clamping negative
-/// extents to `0` so malformed dimensions cannot yield negative sizes.
+/// Computes total element count as the product of dimensions in `dims`, clamping negative extents to `0` so
+/// malformed dimensions cannot yield negative sizes.
 shape_numel_raw(dims: [int]) -> int[0..] = max(
   0,
   loop {
@@ -18,8 +18,8 @@ shape_numel_raw(dims: [int]) -> int[0..] = max(
   }.prod,
 );
 
-/// Computes row-major contiguous strides for `dims` in `O(rank)` time (right-to-left scan
-/// followed by linear reversal).
+/// Computes row-major contiguous strides for `dims` in `O(rank)` time (right-to-left scan followed by linear
+/// reversal).
 contiguous_strides_raw(dims: [int]) -> [int] {
   r = dims.len;
   if r == 0 { [] } else {
@@ -48,8 +48,8 @@ contiguous_strides_raw(dims: [int]) -> [int] {
 /// Right-aligned NumPy-style broadcasting across dimension arrays `a_dims` and `b_dims`
 /// (`O(max(rank_a, rank_b))`).
 ///
-/// Missing leading axes are treated as extent `1`; returns `#shapeMismatch` on incompatible
-/// or negative extents (preserving `0 x 1 -> 0`).
+/// Missing leading axes are treated as extent `1`; returns `#shapeMismatch` on incompatible or negative
+/// extents (preserving `0 x 1 -> 0`).
 broadcast_dims_raw(a_dims: [int], b_dims: [int]) -> [int] | #shapeMismatch {
   ra = a_dims.len;
   rb = b_dims.len;
@@ -67,7 +67,9 @@ broadcast_dims_raw(a_dims: [int], b_dims: [int]) -> [int] | #shapeMismatch {
     compat = da >= 0 && db >= 0 && (da == db || da == 1 || db == 1);
     out_d = if da == 1 { db } else { da };
     ok' = compat;
-    dims' = if compat { dims.push(out_d) } else { dims };
+    if compat {
+      dims' = dims.push(out_d);
+    };
     i' = i + 1;
   };
   if st.ok { st.dims } else { #shapeMismatch }

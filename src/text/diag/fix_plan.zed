@@ -1,12 +1,12 @@
 // Pure `O(K + E)` non-overlapping edit conflict solver and 8-bit LSD radix permutation
 // (`src.text.diag.fix_plan`, `PortCaps = []`).
 //
-// Operates strictly on flat parallel arrays `(e_files, e_starts, e_ends, e_cands)`
-// passed from `src.text.diag` so zero module cycles exist. Every in-place `.set(...)`
-// uses `else #outOfBounds -> []` so Perceus preserves unique `RC = 1` buffer reuse.
+// Operates strictly on flat parallel arrays `(e_files, e_starts, e_ends, e_cands)` passed from
+// `src.text.diag` so zero module cycles exist. Every in-place `.set(...)` uses `else #outOfBounds -> []` so
+// Perceus preserves unique `RC = 1` buffer reuse.
 
-/// Tests whether two half-open edit intervals `[a0, a1)` and `[b0, b1)` in the same file
-/// conflict, catching both overlapping ranges and identical zero-width insertions `[p, p)`.
+/// Tests whether two half-open edit intervals `[a0, a1)` and `[b0, b1)` in the same file conflict, catching
+/// both overlapping ranges and identical zero-width insertions `[p, p)`.
 interval_conflicts(a0: int, a1: int, b0: int, b1: int) -> bool {
   a_pt = a0 == a1;
   b_pt = b0 == b1;
@@ -43,8 +43,8 @@ diag_fill_bools(n: int, val: bool) -> [bool] = loop {
   i' = i + 1;
 }.out;
 
-/// Executes one stable 8-bit LSD counting-sort pass on permutation `ord` using byte
-/// digit `(keys[eid] >> shift) & 0xFF` (`O(N + 256)` time, Perceus `RC = 1` updates).
+/// Executes one stable 8-bit LSD counting-sort pass on permutation `ord` using byte digit
+/// `(keys[eid] >> shift) & 0xFF` (`O(N + 256)` time, Perceus `RC = 1` updates).
 local diag_radix_pass(keys: [int], ord: [int], shift: int[0..]) -> [int] {
   n = ord.len;
   // Phase 1: histogram of the 256 possible byte buckets for this shift position.
@@ -85,8 +85,8 @@ local diag_radix_pass(keys: [int], ord: [int], shift: int[0..]) -> [int] {
   }.out
 }
 
-/// Stably sorts index permutation `order` by non-negative `keys[order[i]]` using an
-/// 8-bit LSD radix sort across as many byte passes as required by `max(keys)` (`O(E)`).
+/// Stably sorts index permutation `order` by non-negative `keys[order[i]]` using an 8-bit LSD radix sort
+/// across as many byte passes as required by `max(keys)` (`O(E)`).
 diag_radix_sort_order(keys: [int], order: [int]) -> [int] {
   n = order.len;
   if n <= 1 { order } else {
@@ -112,9 +112,9 @@ diag_radix_sort_order(keys: [int], order: [int]) -> [int] {
   }
 }
 
-/// Runs the two-pass `(file, start)` stable radix sort followed by a single `O(E)`
-/// sweep over flattened candidate edits, returning a boolean mask `cand_ok[0..<num_cands]`
-/// where `true` means the candidate repair has zero cross-repair or self-overlap conflicts.
+/// Runs the two-pass `(file, start)` stable radix sort followed by a single `O(E)` sweep over flattened
+/// candidate edits, returning a boolean mask `cand_ok[0..<num_cands]` where `true` means the candidate repair
+/// has zero cross-repair or self-overlap conflicts.
 diag_sweep_conflicts(
   num_cands: int,
   e_files: [int],

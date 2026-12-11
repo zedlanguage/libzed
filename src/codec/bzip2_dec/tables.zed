@@ -1,8 +1,8 @@
 // bzip2 block metadata & Huffman table decoders (`libzed::codec::bzip2_dec::tables`).
 //
-// Parses the 16x16 active-symbol bitmap (`seq`), Perceus-safe `RC = 1` MTF list manipulation,
-// unary-coded MTF group selectors, and delta-coded canonical Huffman tables (`2..=6` groups).
-// Pure (`PortCaps = []`), zero I/O, zero cycle with `src.codec.bzip2_dec`.
+// Parses the 16x16 active-symbol bitmap (`seq`), Perceus-safe `RC = 1` MTF list manipulation, unary-coded MTF
+// group selectors, and delta-coded canonical Huffman tables (`2..=6` groups). Pure (`PortCaps = []`), zero
+// I/O, zero cycle with `src.codec.bzip2_dec`.
 
 import src.codec.bzip2_dec.bits.{bz_br_bits_raw, bz_build_huff_raw};
 
@@ -10,8 +10,8 @@ import src.codec.crc.{codec_empty, codec_set_i};
 
 /// Appends active byte indices from one 16-bit sub-group bitmap `gm` (`group_idx * 16 + j`).
 ///
-/// Scans bits from MSB (`j = 0`) to LSB (`j = 15`), pushing each present byte value in ascending
-/// order so the resulting active alphabet `seq` is strictly sorted.
+/// Scans bits from MSB (`j = 0`) to LSB (`j = 15`), pushing each present byte value in ascending order so the
+/// resulting active alphabet `seq` is strictly sorted.
 local bz_append_in_use_group(seq: [int], group_idx: int, gm: int) -> [int] = loop {
   initial j = 0;
   initial .acc = seq;
@@ -26,8 +26,8 @@ local bz_append_in_use_group(seq: [int], group_idx: int, gm: int) -> [int] = loo
 
 /// Decodes the 16-bit super-bitmap and per-group 16-bit active-byte bitmaps (`in_use`).
 ///
-/// The bzip2 byte alphabet `0..=255` is partitioned into 16 groups of 16 bytes; only non-empty
-/// groups emit a 16-bit detail mask. Rejects empty alphabets (`seq.len == 0`) with `#badBzip2`.
+/// The bzip2 byte alphabet `0..=255` is partitioned into 16 groups of 16 bytes; only non-empty groups emit a
+/// 16-bit detail mask. Rejects empty alphabets (`seq.len == 0`) with `#badBzip2`.
 bz_read_in_use_raw(data: [int], pos: int, buf: int, cnt: int) -> (int, int, int, [int])
   | #badBzip2 = // Read the 16-bit group-presence bitmap (`mask16`) first.
 match bz_br_bits_raw(data, pos, buf, cnt, 16) {
@@ -66,8 +66,8 @@ match bz_br_bits_raw(data, pos, buf, cnt, 16) {
 
 /// Moves the element at `idx` to index `0`, shifting elements `0..<idx` right by one slot.
 ///
-/// Guards bounds up front and uses an empty-array unreachable arm (`-> []`) on the final `.set`
-/// so Perceus preserves `RC = 1` in-place mutation without cloning `arr`.
+/// Guards bounds up front and uses an empty-array unreachable arm (`-> []`) on the final `.set` so Perceus
+/// preserves `RC = 1` in-place mutation without cloning `arr`.
 bz_mtf_move_front(arr: [int], idx: int[0..]) -> [int] = if idx <= 0 || idx >= arr.len {
   // Index 0 is already at the front; out-of-range indices leave `arr` untouched.
   arr
@@ -156,7 +156,9 @@ bz_read_selectors_raw(data: [int], pos: int, buf: int, cnt: int, n_groups: int, 
       u -> {
         idx = u[3];
         chosen = mtf[idx] else #outOfBounds -> 0;
-        mtf' = if idx >= 0 { bz_mtf_move_front(mtf, idx) } else { mtf };
+        if idx >= 0 {
+          mtf' = bz_mtf_move_front(mtf, idx);
+        };
         sels' = sels.push(chosen);
         p' = u[0];
         b' = u[1];
@@ -204,7 +206,7 @@ local bz_read_delta_len(data: [int], pos: int, buf: int, cnt: int, cur_len: int)
             b' = b2[1];
             c' = b2[2];
             l' = nl;
-            bad' = nl < 1 || nl > 20;
+            bad' = nl is not int[1..=20];
           },
         }
       },

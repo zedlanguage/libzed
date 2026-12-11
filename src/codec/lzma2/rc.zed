@@ -1,16 +1,16 @@
 // LZMA1 11-bit adaptive range decoder primitives (`libzed::codec::lzma2::rc`, `PortCaps = []`).
 //
 // Operates on compact range-coder tuples `rc = (pos, range, code, probs)` alongside immutable
-// `(data, end_pos)` so higher-level LZMA1/LZMA2 decoders stay cycle-free with `src.codec.lzma2`.
-// Flat probability table layout: `0..191 isMatch`, `192..239 isRep`, `240..431 rep0Long`,
-// `432..818 dist`, `819..1846 len`, `1847+ lit`. Matches standard `.xz` LZMA1 streams bit-for-bit.
+// `(data, end_pos)` so higher-level LZMA1/LZMA2 decoders stay cycle-free with `src.codec.lzma2`. Flat
+// probability table layout: `0..191 isMatch`, `192..239 isRep`, `240..431 rep0Long`, `432..818 dist`,
+// `819..1846 len`, `1847+ lit`. Matches standard `.xz` LZMA1 streams bit-for-bit.
 
 import src.codec.crc.{codec_get_u8, codec_set_i};
 
 /// Renormalizes the 32-bit range decoder whenever `range < 0x0100_0000` (`16_777_216`).
 ///
-/// Shifts `range` and `code` left by 8 bits (unsigned 32-bit) and pulls `data[pos]` when below
-/// the threshold. Returns `(next_pos, next_range, next_code)` or `#badXz` if `pos >= end_pos`.
+/// Shifts `range` and `code` left by 8 bits (unsigned 32-bit) and pulls `data[pos]` when below the threshold.
+/// Returns `(next_pos, next_range, next_code)` or `#badXz` if `pos >= end_pos`.
 lz_rc_norm_raw(data: [int], end_pos: int, pos: int, range: int, code: int) -> (int, int, int)
   | #badXz = if range >= 16777216 {
   // Range top byte is already non-zero; no byte pull required.
@@ -27,8 +27,8 @@ lz_rc_norm_raw(data: [int], end_pos: int, pos: int, range: int, code: int) -> (i
 
 /// Decodes one adaptive binary symbol using 11-bit probability `rc[3][idx]` (`0..=2048`).
 ///
-/// Splits `range` at `bound = (range >> 11) * prob`, adapts `probs[idx]` with shift rate 5, and
-/// returns `(next_rc, bit)` where `next_rc = (pos, range, code, probs)` and `bit` is `0..=1`.
+/// Splits `range` at `bound = (range >> 11) * prob`, adapts `probs[idx]` with shift rate 5, and returns
+/// `(next_rc, bit)` where `next_rc = (pos, range, code, probs)` and `bit` is `0..=1`.
 lz_dec_bit_raw(data: [int], end_pos: int, rc: (int, int, int, [int]), idx: int) -> (
   (int, int, int, [int]),
   int[0..=1],
@@ -89,8 +89,8 @@ lz_dec_direct_raw(data: [int], end_pos: int, rc: (int, int, int, [int]), nbits: 
 
 /// Decodes an `nbits`-bit MSB-first binary probability tree rooted at `probs[base + 1..]`.
 ///
-/// Walks heap-indexed node `m` starting at `1` (`2*m + bit`) and subtracts `2^nbits` at the end.
-/// Returns `(next_rc, decoded_value)` or `#badXz` on premature chunk end.
+/// Walks heap-indexed node `m` starting at `1` (`2*m + bit`) and subtracts `2^nbits` at the end. Returns
+/// `(next_rc, decoded_value)` or `#badXz` on premature chunk end.
 lz_dec_tree_raw(data: [int], end_pos: int, rc: (int, int, int, [int]), base: int, nbits: int) -> (
   (int, int, int, [int]),
   int,
@@ -118,8 +118,8 @@ lz_dec_tree_raw(data: [int], end_pos: int, rc: (int, int, int, [int]), base: int
 
 /// Decodes an `nbits`-bit LSB-first (bit-reversed) binary probability tree rooted at `base`.
 ///
-/// Used for medium distance slots (`4..=13`) and the 4-bit distance alignment tail (`base = 803`).
-/// Returns `(next_rc, bit_reversed_value)` or `#badXz` on premature chunk end.
+/// Used for medium distance slots (`4..=13`) and the 4-bit distance alignment tail (`base = 803`). Returns
+/// `(next_rc, bit_reversed_value)` or `#badXz` on premature chunk end.
 lz_dec_tree_rev_raw(data: [int], end_pos: int, rc: (int, int, int, [int]), base: int, nbits: int) -> (
   (int, int, int, [int]),
   int,
@@ -185,8 +185,8 @@ lz_dec_len_raw(data: [int], end_pos: int, rc: (int, int, int, [int]), base: int,
 
 /// Decodes one 8-bit literal byte from the 768-entry context table at `probs[lit_base..]`.
 ///
-/// When `matched` is `true` (previous symbol was a match/rep), indexes sub-tables `256` or `512`
-/// keyed by the corresponding bit of `match_byte` until the first bit disagrees.
+/// When `matched` is `true` (previous symbol was a match/rep), indexes sub-tables `256` or `512` keyed by the
+/// corresponding bit of `match_byte` until the first bit disagrees.
 lz_dec_literal_raw(
   data: [int],
   end_pos: int,
@@ -237,8 +237,8 @@ lz_dec_literal_raw(
 
 /// Decodes a 0-based LZMA1 match distance using length-conditioned 6-bit `posSlot` trees.
 ///
-/// Slots `0..=3` are literal distances; `4..=13` append reverse-tree bits; `14..=63` append
-/// equiprobable direct high bits plus 4 reverse-tree alignment bits (`probs[803..]`).
+/// Slots `0..=3` are literal distances; `4..=13` append reverse-tree bits; `14..=63` append equiprobable
+/// direct high bits plus 4 reverse-tree alignment bits (`probs[803..]`).
 lz_dec_dist_raw(data: [int], end_pos: int, rc: (int, int, int, [int]), mlen: int) -> (
   (int, int, int, [int]),
   int,

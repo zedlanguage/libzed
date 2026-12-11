@@ -1,9 +1,8 @@
-// Hardware-PMU `1x -> 8x` scaling benchmark drivers for `src.vfs.*` and `PerceusResource`
-// (`PortCaps = []`).
+// Hardware-PMU `1x -> 8x` scaling benchmark drivers for `src.vfs.*` and `PerceusResource` (`PortCaps = []`).
 //
 // Strict separation of setup vs measured closures:
-//   - `bench_vfs_build_*` builders construct all ZIP/TAR fixtures, nested slices, resource
-//     pools, and pre-populated LRU caches strictly outside timed PMU closures.
+//   - `bench_vfs_build_*` builders construct all ZIP/TAR fixtures, nested slices, resource pools, and
+//     pre-populated LRU caches strictly outside timed PMU closures.
 //   - Measured drivers exercise:
 //       1. `bench_vfs_walk_and_teardown_linear`: `O(N)` iterative DFS walk + resource DAG teardown.
 //       2. `bench_vfs_o1_slice_close_policy`: `O(1)` zero-allocation slice read + close + policy.
@@ -44,8 +43,8 @@ import src.vfs.resource.{
 
 import src.vfs.slice.{VfsSlice, vfs_slice_from_bytes, vfs_slice_subslice_read_u8_o1};
 
-/// Formats deterministic 6-byte ASCII key `"k_DDDD"` (`idx` modulo `10000`) for fixture entries.
-/// Fixed-length keys avoid heap-size drift across `1x -> 8x` scaling inputs.
+/// Formats deterministic 6-byte ASCII key `"k_DDDD"` (`idx` modulo `10000`) for fixture entries. Fixed-length
+/// keys avoid heap-size drift across `1x -> 8x` scaling inputs.
 local mk_key(idx: int) -> [int] = [
   // ASCII `'k'` (`107`), `'_'` (`95`), followed by 4 zero-padded decimal digits (`'0' = 48`).
   107,
@@ -56,8 +55,8 @@ local mk_key(idx: int) -> [int] = [
   48 + idx mod 10,
 ];
 
-/// Builds a deterministic repeating ASCII uppercase payload (`'A'..'Z'`) of length `n` during
-/// fixture setup. Invoked exclusively outside measured PMU closures.
+/// Builds a deterministic repeating ASCII uppercase payload (`'A'..'Z'`) of length `n` during fixture setup.
+/// Invoked exclusively outside measured PMU closures.
 local mk_payload(n: int) -> [int] = loop {
   initial i = 0;
   initial .out = codec_empty();
@@ -68,8 +67,8 @@ local mk_payload(n: int) -> [int] = loop {
 
 // --- Setup-Only Fixture Builders (invoked strictly outside PMU closures) ---
 
-/// Builds a stored ZIP fixture containing `max(n, 4)` entries where every 4th entry embeds
-/// a nested stored TAR container (`n.txt`), exercising iterative DFS nesting during linear scaling.
+/// Builds a stored ZIP fixture containing `max(n, 4)` entries where every 4th entry embeds a nested stored
+/// TAR container (`n.txt`), exercising iterative DFS nesting during linear scaling.
 bench_vfs_build_walk_fixture(n: int) -> VfsSlice {
   cnt = max(n, 4);
   // Single-file stored TAR embedded inside every 4th outer ZIP entry (`n.txt` = 4 bytes).
@@ -91,8 +90,8 @@ bench_vfs_build_walk_fixture(n: int) -> VfsSlice {
   vfs_slice_from_bytes(raw)
 }
 
-/// Builds a linear `PerceusResource` dependency chain of length `max(n, 4)` where releasing
-/// only the head resource cascades deterministically through all `cnt` resources in `O(N)`.
+/// Builds a linear `PerceusResource` dependency chain of length `max(n, 4)` where releasing only the head
+/// resource cascades deterministically through all `cnt` resources in `O(N)`.
 bench_vfs_build_res_pool_fixture(n: int) -> ResPool {
   cnt = max(n, 4);
   // Root spill-file resource (slot `0`) anchored at the tail of the dependency chain.
@@ -111,8 +110,8 @@ bench_vfs_build_res_pool_fixture(n: int) -> ResPool {
   }.p
 }
 
-/// Builds a `zip-in-zip` fixture with `max(n, 16)` inner entries and pre-resolves `i.zip!/k_0007`
-/// during setup so the returned `VfsSlice` is a zero-copy nested view for `O(1)` benchmarking.
+/// Builds a `zip-in-zip` fixture with `max(n, 16)` inner entries and pre-resolves `i.zip!/k_0007` during
+/// setup so the returned `VfsSlice` is a zero-copy nested view for `O(1)` benchmarking.
 bench_vfs_build_o1_slice_fixture(n: int) -> VfsSlice {
   cnt = max(n, 16);
   // Build inner stored ZIP with `cnt` 8-byte leaf files (`k_0000` .. `k_{cnt-1}`).
@@ -163,8 +162,8 @@ bench_vfs_build_o1_slice_fixture(n: int) -> VfsSlice {
   }
 }
 
-/// Builds a `ResPool` with `max(n, 16)` spill resources and pre-closes slot `0` during setup
-/// so `bench_vfs_o1_slice_close_policy` measures strictly `O(1)` closed-state queries.
+/// Builds a `ResPool` with `max(n, 16)` spill resources and pre-closes slot `0` during setup so
+/// `bench_vfs_o1_slice_close_policy` measures strictly `O(1)` closed-state queries.
 bench_vfs_build_o1_closed_pool(n: int) -> ResPool {
   cnt = max(n, 16);
   // Scale pool population from `1x -> 8x` to verify closed-slot lookups remain `O(1)`.
@@ -175,8 +174,8 @@ bench_vfs_build_o1_closed_pool(n: int) -> ResPool {
     p' = res_acquire(p, res_spec_spill_file(1, 64))[0];
     i' = i + 1;
   }.p;
-  // Latch slot `0` closed during setup so `res_is_closed_o1` and `res_idemp_close_noop_o1`
-  // measure strictly `O(1)` already-closed queries inside the timed closure.
+  // Latch slot `0` closed during setup so `res_is_closed_o1` and `res_idemp_close_noop_o1` measure strictly
+  // `O(1)` already-closed queries inside the timed closure.
   res_close_once(p0, 0)[0]
 }
 
@@ -194,8 +193,8 @@ struct LruBenchFixture {
   evict_keys: [[int]],
 }
 
-/// Builds a full `max(k, 16)`-entry LRU cache (`cap = cnt * 64`) and 256 eviction probe keys
-/// strictly during setup so every timed insert evicts exactly one oldest entry in `O(log K)`.
+/// Builds a full `max(k, 16)`-entry LRU cache (`cap = cnt * 64`) and 256 eviction probe keys strictly during
+/// setup so every timed insert evicts exactly one oldest entry in `O(log K)`.
 bench_vfs_build_lru_fixture(k: int) -> LruBenchFixture {
   cnt = max(k, 16);
   probe = vfs_slice_from_bytes(mk_payload(64));
@@ -227,8 +226,8 @@ bench_vfs_build_raw_fixture(n: int) -> [int] = mk_payload(max(n, 64));
 
 // --- Measured Benchmark Drivers (zero setup/teardown inside!) ---
 
-/// 1. `O(N)` iterative VFS recursive walk + Perceus resource DAG teardown (`MustAllocate`, `<= 9.0x`).
-/// Walks nested containers and cascades full dependency-chain release in a single linear pass.
+/// 1. `O(N)` iterative VFS recursive walk + Perceus resource DAG teardown (`MustAllocate`, `<= 9.0x`). Walks
+///    nested containers and cascades full dependency-chain release in a single linear pass.
 bench_vfs_walk_and_teardown_linear(root: VfsSlice, pool: ResPool) -> int {
   head_id = pool.rc.len - 1;
   // Walk nested archive tree iteratively up to depth 4 and count discovered entries.
@@ -247,8 +246,8 @@ bench_vfs_walk_and_teardown_linear(root: VfsSlice, pool: ResPool) -> int {
 /// Constructs an idempotent `WriteIdempPolicy` strictly during setup for `O(1)` policy checks.
 bench_vfs_build_o1_policy_fixture() -> WriteIdempPolicy = res_policy_idempotent();
 
-/// 2. Strictly `O(1)`, `0 -> 0 B` (`ExpectZero`, `<= 1.5x`) nested `VfsSlice` read + idempotent
-/// close query + retry policy check. Zero heap allocations permitted inside this driver.
+/// 2. Strictly `O(1)`, `0 -> 0 B` (`ExpectZero`, `<= 1.5x`) nested `VfsSlice` read + idempotent close query +
+///    retry policy check. Zero heap allocations permitted inside this driver.
 bench_vfs_o1_slice_close_policy(leaf: VfsSlice, closed_pool: ResPool, pol: WriteIdempPolicy) -> int {
   // Read byte at relative offset `1 + 2 = 3` (`44`) directly from the nested zero-copy slice.
   b = vfs_slice_subslice_read_u8_o1(leaf, 1, 6, 2);
@@ -259,8 +258,8 @@ bench_vfs_o1_slice_close_policy(leaf: VfsSlice, closed_pool: ResPool, pol: Write
   if b == 44 && cl == 1 && np == 1 && ok == 1 { 1 + b + cl + np + ok } else { -1 }
 }
 
-/// 3. Strictly `O(log K)` (`<= 2.0x`) binary min-heap LRU eviction + touch over `K = 64 -> 512` entries.
-/// Each iteration forces one min-heap pop/push eviction and one heap-sift timestamp touch.
+/// 3. Strictly `O(log K)` (`<= 2.0x`) binary min-heap LRU eviction + touch over `K = 64 -> 512` entries. Each
+///    iteration forces one min-heap pop/push eviction and one heap-sift timestamp touch.
 bench_vfs_ologk_lru_evict_and_touch(f: LruBenchFixture) -> int {
   c0 = f.cache;
   t0 = f.tracker;
@@ -288,7 +287,7 @@ bench_vfs_ologk_lru_evict_and_touch(f: LruBenchFixture) -> int {
 }
 
 /// 4. Tail-recursive `O(N)` zero-allocation rolling hash scan (negative control for sublinear check).
-/// Accumulates DJB2-style `acc * 33 + byte` masked to 31 bits across the full input buffer.
+///    Accumulates DJB2-style `acc * 33 + byte` masked to 31 bits across the full input buffer.
 local vfs_scan_rec(buf: [int], i: int, acc: int) -> int = if i >= buf.len { acc } else {
   vfs_scan_rec(buf, i + 1, bitAnd(acc * 33 + codec_get_u8(buf, i), 2147483647))
 };

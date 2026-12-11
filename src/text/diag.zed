@@ -1,11 +1,10 @@
-// Structured immutable diagnostics, closed repair menus, non-overlapping fix plans,
-// control/bidi sanitization, and deterministic plain / ANSI / JSON renderers
-// (`libzed::text::diag`, `PortCaps = []`).
+// Structured immutable diagnostics, closed repair menus, non-overlapping fix plans, control/bidi
+// sanitization, and deterministic plain / ANSI / JSON renderers (`libzed::text::diag`, `PortCaps = []`).
 //
-// Public facade defining all diagnostic model structs/unions (`Severity`, `RepairSafety`,
-// `TextEdit`, `RepairOption`, `DiagLabel`, `DiagDoc`, `DiagBag`, `FixPlanEntry`, `FixPlan`)
-// and delegating radix conflict resolution and text/JSON formatting to
-// `src.text.diag.{fix_plan,render}`. Pure, zero global state, zero Unicode sentinels.
+// Public facade defining all diagnostic model structs/unions (`Severity`, `RepairSafety`, `TextEdit`,
+// `RepairOption`, `DiagLabel`, `DiagDoc`, `DiagBag`, `FixPlanEntry`, `FixPlan`) and delegating radix conflict
+// resolution and text/JSON formatting to `src.text.diag.{fix_plan,render}`. Pure, zero global state, zero
+// Unicode sentinels.
 
 import src.codec.base.{
   JsonWriter,
@@ -92,7 +91,7 @@ struct DiagBag { local _tag: #diagBag = #diagBag, docs: [DiagDoc] }
 diag_bag_new() -> DiagBag = DiagBag(docs: []);
 
 /// Returns the total number of diagnostics in `b`.
-diag_bag_len(b: DiagBag) -> int = b.docs.len;
+diag_bag_len(b: DiagBag) -> int[0..] = b.docs.len;
 
 /// Appends `doc` to `b`, returning the updated `DiagBag`.
 diag_bag_push(b: DiagBag, doc: DiagDoc) -> DiagBag = b with { docs = b.docs.push(doc) };
@@ -112,26 +111,27 @@ local empty_doc() -> DiagDoc = DiagDoc(
 local empty_repair() -> RepairOption = RepairOption(title: "", safety: #apiChanging, edits: []);
 
 /// Counts diagnostics in `b` whose severity is `#error`.
-diag_bag_error_count(b: DiagBag) -> int = loop {
+diag_bag_error_count(b: DiagBag) -> int[0..] = loop {
   initial i = 0;
-  initial .cnt = 0;
+  initial .cnt: int[0..] = 0;
   while i < b.docs.len;
-  // Exhaustive match over closed `Severity` avoids wildcard defaults.
   d = b.docs[i] else #outOfBounds -> empty_doc();
-  is_err_sev = match d.severity { #error -> true, #warning -> false, #note -> false, #remark -> false };
-  cnt' = if is_err_sev { cnt + 1 } else { cnt };
+  if d.severity is #error {
+    cnt' = cnt + 1;
+  };
   i' = i + 1;
 }.cnt;
 
 /// Counts diagnostics in `b` whose severity is `#warning`.
-diag_bag_warning_count(b: DiagBag) -> int = loop {
+diag_bag_warning_count(b: DiagBag) -> int[0..] = loop {
   initial i = 0;
-  initial .cnt = 0;
+  initial .cnt: int[0..] = 0;
   while i < b.docs.len;
   // `#remark` and `#note` diagnostics are intentionally excluded from warning counts.
   d = b.docs[i] else #outOfBounds -> empty_doc();
-  is_warn = match d.severity { #warning -> true, #error -> false, #note -> false, #remark -> false };
-  cnt' = if is_warn { cnt + 1 } else { cnt };
+  if d.severity is #warning {
+    cnt' = cnt + 1;
+  };
   i' = i + 1;
 }.cnt;
 
@@ -144,8 +144,8 @@ diag_bag_has_fatal(b: DiagBag, deny_warnings: bool) -> bool = diag_bag_error_cou
 
 // --- Control-Character & Bidi Sanitizer ---
 
-/// Replaces invalid surrogates with `\u{fffd}` and escapes control/bidi scalars via
-/// prelude `text_escape_needed`.
+/// Replaces invalid surrogates with `\u{fffd}` and escapes control/bidi scalars via prelude
+/// `text_escape_needed`.
 sanitize_u8(bs: [int]) -> Utf8String = diag_sanitize_u8(bs) test {
   [97, 7, 98] -> "a\\u{0007}b",
   [65, 27, 66] -> "A\\u{001b}B",
@@ -171,7 +171,9 @@ local collect_eligible_repairs(doc: DiagDoc, cap: int[0..=2]) -> [RepairOption] 
   while r < doc.repairs.len;
   opt = doc.repairs[r] else #outOfBounds -> empty_repair();
   // Require at least one edit and safety rank at or below the caller's threshold.
-  acc' = if repair_safety_rank(opt.safety) <= cap && opt.edits.len > 0 { acc.push(opt) } else { acc };
+  if repair_safety_rank(opt.safety) <= cap && opt.edits.len > 0 {
+    acc' = acc.push(opt);
+  };
   r' = r + 1;
 }.acc;
 
@@ -250,15 +252,18 @@ local build_surviving_plan(cands: [FixPlanEntry], cand_ok: [bool]) -> FixPlan {
     keep = cand_ok[c] else #outOfBounds -> false;
     entry = cands[c]
       else #outOfBounds -> FixPlanEntry(diag_code: "", option_title: "", safety: #apiChanging, edits: []);
-    entries' = if keep { entries.push(entry) } else { entries };
-    skipped' = if keep { skipped } else { skipped + 1 };
+    if keep {
+      entries' = entries.push(entry);
+    } else {
+      skipped' = skipped + 1;
+    };
     c' = c + 1;
   };
   FixPlan(entries: fin.entries, skipped_overlapping: fin.skipped)
 }
 
-/// Admits unambiguous single-option repairs with `safety <= max_safety` via an `O(K + E)`
-/// radix-sorted per-file sweep rejecting cross-repair, self-overlapping, and point-edit clashes.
+/// Admits unambiguous single-option repairs with `safety <= max_safety` via an `O(K + E)` radix-sorted
+/// per-file sweep rejecting cross-repair, self-overlapping, and point-edit clashes.
 build_fix_plan(bag: DiagBag, max_safety: RepairSafety) -> FixPlan {
   // Phase 1: filter eligible single-option candidates and flatten their edit spans.
   cap = repair_safety_rank(max_safety);

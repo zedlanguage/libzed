@@ -1,10 +1,9 @@
-// Contiguous arena string interner, dense symbol maps/sets, `O(L)` Mersenne-prime
-// rolling prefix hashes, and SymSpell single-edit spelling index (`libzed::core::intern`,
-// `PortCaps = []`).
+// Contiguous arena string interner, dense symbol maps/sets, `O(L)` Mersenne-prime rolling prefix hashes, and
+// SymSpell single-edit spelling index (`libzed::core::intern`, `PortCaps = []`).
 //
-// Pure and deterministic: guarantees monotonic `SymIdx` assignment and lexicographic
-// `(dist, sym)` suggestion tie-breaking. Heavy rolling-hash and Damerau-Levenshtein kernels
-// live in `src.core.intern.spelling` while this module preserves the complete public facade.
+// Pure and deterministic: guarantees monotonic `SymIdx` assignment and lexicographic `(dist, sym)` suggestion
+// tie-breaking. Heavy rolling-hash and Damerau-Levenshtein kernels live in `src.core.intern.spelling` while
+// this module preserves the complete public facade.
 
 import src.core.brand.{SymIdx, sym_idx, sym_raw};
 
@@ -153,8 +152,8 @@ rolling_delete_hash(rh: RollingHash, del_idx: int) -> int = rolling_delete_array
 
 // --- Bounded Optimal String Alignment (Damerau-Levenshtein) Distance ---
 
-/// Computes bounded Optimal String Alignment (Damerau-Levenshtein) edit distance
-/// (insert, delete, substitute, adjacent transposition); returns `max_dist + 1` if exceeded.
+/// Computes bounded Optimal String Alignment (Damerau-Levenshtein) edit distance (insert, delete, substitute,
+/// adjacent transposition); returns `max_dist + 1` if exceeded.
 damerau_levenshtein(a: [int], b: [int], max_dist: int) -> int = damerau_levenshtein_impl(
   a,
   b,
@@ -185,8 +184,8 @@ spelling_new() -> SpellingIndex = SpellingIndex(entries: [], buckets: Map());
 /// Returns the number of registered vocabulary entries in `idx`.
 spelling_len(idx: SpellingIndex) -> int[0..] = idx.entries.len;
 
-/// Appends `entry_id` to hash bucket `key`, deduplicating consecutive identical IDs from
-/// repeated-character delete neighborhoods (e.g., deleting either `'l'` in `"call"`).
+/// Appends `entry_id` to hash bucket `key`, deduplicating consecutive identical IDs from repeated-character
+/// delete neighborhoods (e.g., deleting either `'l'` in `"call"`).
 local bucket_push(buckets: int ->? [int], key: int, entry_id: int[0..]) -> int ->? [int] = match buckets.get(
   key,
 ) {
@@ -198,8 +197,8 @@ local bucket_push(buckets: int ->? [int], key: int, entry_id: int[0..]) -> int -
   },
 };
 
-/// Registers `(sym, word_bytes)` under its exact hash and all `L` single-delete rolling hashes
-/// in `O(L)` time and space.
+/// Registers `(sym, word_bytes)` under its exact hash and all `L` single-delete rolling hashes in `O(L)` time
+/// and space.
 spelling_insert(idx: SpellingIndex, sym: SymIdx, word_bytes: [int]) -> SpellingIndex {
   eid = idx.entries.len;
   rh = rolling_build(word_bytes);
@@ -231,8 +230,10 @@ local collect_bucket_candidates(buckets: int ->? [int], key: int, seen: BitSet, 
       while i < list.len;
       eid = list[i] else #outOfBounds -> -1;
       fresh = eid >= 0 && !bitset_test(sn, eid);
-      sn' = if fresh { bitset_set(sn, eid) } else { sn };
-      cs' = if fresh { cs.push(eid) } else { cs };
+      if fresh {
+        sn' = bitset_set(sn, eid);
+        cs' = cs.push(eid);
+      };
       i' = i + 1;
     };
     (st.sn, st.cs)
@@ -258,9 +259,9 @@ local insert_ranked_suggestion(ranked: [Suggestion], cand: Suggestion, limit: in
   if full.len > limit { full.slice(0, limit) } else { full }
 }
 
-/// Probes exact and single-delete rolling hashes for `query_bytes` (full single-edit
-/// recall via delete-intersection), verifies Damerau-Levenshtein `<= max_dist`, and
-/// returns up to `limit` suggestions sorted by `(dist, sym)`.
+/// Probes exact and single-delete rolling hashes for `query_bytes` (full single-edit recall via
+/// delete-intersection), verifies Damerau-Levenshtein `<= max_dist`, and returns up to `limit` suggestions
+/// sorted by `(dist, sym)`.
 spelling_suggest(idx: SpellingIndex, query_bytes: [int], max_dist: int, limit: int) -> [Suggestion] = if limit
   <= 0
   || max_dist < 0

@@ -15,11 +15,14 @@ import src.sys.eop as eop;
 
 import src.text.text.{u8_eq};
 
+import tests.eop_test.cases.{
+  case_eop_clock_bentley_saxe_and_backwards,
+  case_eop_config_binding,
+  case_eop_test_clock_random_and_aspects,
+};
+
 /// Compares two `[int]` slices for element-wise equality.
 local ints_eq(a: [int], b: [int]) -> bool = u8_eq(a, b);
-
-/// Extracts the `id` of `ts[idx]`, or `-1` when out of bounds.
-local timer_id_at(ts: [eop.TimerEntry], idx: int) -> int = match ts[idx] { #outOfBounds -> -1, t -> t.id };
 
 /// Checks whether a `WorkflowRun | EopError` succeeded with exact `(value, attempts, elapsed_ms)`.
 local run_eq(res: eop.WorkflowRun | eop.EopError, v: int, att: int, el: int) -> bool = match res {
@@ -95,12 +98,23 @@ test_eop_schedule_algebra() -> bool {
     #stop -> false,
     #continue(d0, nxt) -> d0 == 0 && eop.sched_step(nxt, 1, 0) is #stop,
   };
-  ints_eq(d_once, [0]) && ints_eq(d_zero, []) && ints_eq(d_for, [0, 0, 0, 0])
-    && ints_eq(d_sp, [25, 25, 25]) && ints_eq(d_exp, [10, 20, 40, 50, 50]) && cap_ok
-    && ints_eq(j1, j2) && !ints_eq(j1, j3) && j_bounds
-    && ints_eq(d_seq, [10, 10, 50, 50]) && ints_eq(d_uni, [30, 30, 30, 30])
-    && ints_eq(d_ei, [0, 0, 0]) && ints_eq(d_wout, [10, 20, 40]) && ints_eq(d_wel, [30, 30])
-    && sw_stop && sw_go && st_once
+  ints_eq(d_once, [0])
+    && ints_eq(d_zero, [])
+    && ints_eq(d_for, [0, 0, 0, 0])
+    && ints_eq(d_sp, [25, 25, 25])
+    && ints_eq(d_exp, [10, 20, 40, 50, 50])
+    && cap_ok
+    && ints_eq(j1, j2)
+    && !ints_eq(j1, j3)
+    && j_bounds
+    && ints_eq(d_seq, [10, 10, 50, 50])
+    && ints_eq(d_uni, [30, 30, 30, 30])
+    && ints_eq(d_ei, [0, 0, 0])
+    && ints_eq(d_wout, [10, 20, 40])
+    && ints_eq(d_wel, [30, 30])
+    && sw_stop
+    && sw_go
+    && st_once
 }
 
 // --- 2. Deferred Workflow Combinator Tests ---
@@ -165,12 +179,26 @@ test_eop_workflow_combinators() -> bool {
   col = eop.collect_all_successes([t1, t2, t3, t4, t5]);
   ffi_ok = ok_eq(eop.ffi_attempt(0, 88, "ok"), 88)
     && eop.ffi_attempt(-1, 0, "to") is #timeout
-    && (match eop.ffi_attempt(5, 0, "eio") { #err(m) -> m == "eio", _ -> false });
+    && match eop.ffi_attempt(5, 0, "eio") { #err(m) -> m == "eio", _ -> false };
 
-  r_ok && non_idemp_rej && r_rec && r_exh && r_can
-    && rep_ok && rep_err && to_fail && to_pass && tm_ok
-    && oe1 && oe2 && oef && te_pass && te_obs[1] == 7
-    && ints_eq(col.successes, [10, 20, 30]) && col.failures.len == 2 && ffi_ok
+  r_ok
+    && non_idemp_rej
+    && r_rec
+    && r_exh
+    && r_can
+    && rep_ok
+    && rep_err
+    && to_fail
+    && to_pass
+    && tm_ok
+    && oe1
+    && oe2
+    && oef
+    && te_pass
+    && te_obs[1] == 7
+    && ints_eq(col.successes, [10, 20, 30])
+    && col.failures.len == 2
+    && ffi_ok
 }
 
 // --- 3. Resilience State Machines (`RateLimiter`, `Bulkhead`, `CircuitBreaker`) ---
@@ -190,11 +218,16 @@ test_eop_resilience_machines() -> bool {
   (rl5, d5) = eop.rate_limiter_try_acquire(rl4, 1100, 1);
   // Request exceeding capacity (`cost = 5 > 2`) fails closed with `#exceedsCapacity` (no livelock).
   (rl6, d_cap) = eop.rate_limiter_try_acquire(rl5, 1000000, 5);
-  rl_ok = d1 is #allowed && d2 is #allowed
-    && (match d3 { #rateLimited(ms) -> ms == 100, _ -> false })
-    && (match d4 { #rateLimited(ms) -> ms == 100, _ -> false })
-    && probe_wait == 100 && probe_ready == 0 && d5 is #allowed && d_cap is #exceedsCapacity
-    && rl6.allowed_count == 3 && rl6.rejected_count == 3
+  rl_ok = d1 is #allowed
+    && d2 is #allowed
+    && match d3 { #rateLimited(ms) -> ms == 100, _ -> false }
+    && match d4 { #rateLimited(ms) -> ms == 100, _ -> false }
+    && probe_wait == 100
+    && probe_ready == 0
+    && d5 is #allowed
+    && d_cap is #exceedsCapacity
+    && rl6.allowed_count == 3
+    && rl6.rejected_count == 3
     && eop.rate_limiter_available(rl6, 1000300) == 2;
 
   // Bulkhead: max 2 active + 1 queued.
@@ -205,10 +238,18 @@ test_eop_resilience_machines() -> bool {
   (bh4, bd4) = eop.bulkhead_acquire(bh3);
   bh5 = eop.bulkhead_release(bh4);
   bh6 = eop.bulkhead_release(eop.bulkhead_release(bh5));
-  bh_ok = eop.bulkhead_can_admit_o1(bh0) && !eop.bulkhead_can_admit_o1(bh3)
-    && bd1 is #admitted && bd2 is #admitted && bd3 is #queued && bd4 is #bulkheadFull
-    && bh4.peak_in_flight == 2 && bh4.peak_queued == 1 && bh4.prevented_count == 1
-    && bh5.in_flight == 2 && bh5.queued == 0 && bh6.in_flight == 0;
+  bh_ok = eop.bulkhead_can_admit_o1(bh0)
+    && !eop.bulkhead_can_admit_o1(bh3)
+    && bd1 is #admitted
+    && bd2 is #admitted
+    && bd3 is #queued
+    && bd4 is #bulkheadFull
+    && bh4.peak_in_flight == 2
+    && bh4.peak_queued == 1
+    && bh4.prevented_count == 1
+    && bh5.in_flight == 2
+    && bh5.queued == 0
+    && bh6.in_flight == 0;
 
   // CircuitBreaker: `#closed -> #open -> #halfOpen -> #open (2x backoff) -> #halfOpen -> #closed`.
   cb0 = eop.circuit_breaker_new(2, 2, eop.sched_exponential(100, 2, 1000));
@@ -225,13 +266,19 @@ test_eop_resilience_machines() -> bool {
     eop.cb_record_success(eop.cb_record_failure(eop.cb_record_success(wb0), 10)),
     20,
   );
-  cb_ok = (match eop.cb_state(cb1) { #open(ts) -> ts == 1000, _ -> false })
-    && (match cd_open { #allowed -> false, #circuitOpen(ms) -> ms == 50 }) && cd_half is #allowed
-    && (match eop.cb_state(cb3) { #halfOpen(p) -> p == 1, _ -> false })
-    && (match cd_conc { #circuitOpen(_) -> true, #allowed -> false })
-    && cb5.current_reset_delay_ms == 200 && wait_escalated == 100 && cd_half2 is #allowed
-    && eop.cb_state(cb7) is #closed && cb7.open_trips == 0 && cb7.prevented_count == 2
-    && (match eop.cb_state(wb1) { #open(_) -> true, _ -> false }) && eop.cb_failure_rate_pct(wb1) == 50;
+  cb_ok = match eop.cb_state(cb1) { #open(ts) -> ts == 1000, _ -> false }
+    && match cd_open { #allowed -> false, #circuitOpen(ms) -> ms == 50 }
+    && cd_half is #allowed
+    && match eop.cb_state(cb3) { #halfOpen(p) -> p == 1, _ -> false }
+    && match cd_conc { #circuitOpen(_) -> true, #allowed -> false }
+    && cb5.current_reset_delay_ms == 200
+    && wait_escalated == 100
+    && cd_half2 is #allowed
+    && eop.cb_state(cb7) is #closed
+    && cb7.open_trips == 0
+    && cb7.prevented_count == 2
+    && match eop.cb_state(wb1) { #open(_) -> true, _ -> false }
+    && eop.cb_failure_rate_pct(wb1) == 50;
 
   rl_ok && bh_ok && cb_ok
 }
@@ -249,7 +296,7 @@ test_eop_singleflight_cache() -> bool {
     while i < 7;
     step = eop.sf_cache_acquire(cur, 42, 101 + i, 100);
     cur' = step[0];
-    all_coal' = all_coal && (match step[1] { #coalesced(_, _) -> true, _ -> false });
+    all_coal' = all_coal && match step[1] { #coalesced(_, _) -> true, _ -> false };
   };
   in_fl = eop.sf_cache_in_flight(coal.cur, 42) && eop.sf_cache_waiter_count(coal.cur, 42) == 8;
   (c2, waiters) = eop.sf_cache_complete(coal.cur, 42, 999, 100, 500);
@@ -265,7 +312,7 @@ test_eop_singleflight_cache() -> bool {
   l0 = eop.sf_cache_put(eop.sf_cache_put(eop.sf_cache_new(2, 1000), 1, 11, 0, 1000), 2, 22, 0, 1000);
   (l1, l1_dec) = eop.sf_cache_acquire(l0, 1, 1, 10);
   l2 = eop.sf_cache_put(l1, 3, 33, 20, 1000);
-  lru_ok = (match l1_dec { #hit(v) -> v == 11, _ -> false })
+  lru_ok = match l1_dec { #hit(v) -> v == 11, _ -> false }
     && l2.evictions == 1
     && eop.sf_cache_peek_o1(l2, 2, 25) is #miss
     && peek_eq(eop.sf_cache_peek_o1(l2, 1, 25), 11)
@@ -278,19 +325,34 @@ test_eop_singleflight_cache() -> bool {
     initial .cur = eop.sf_cache_new(2, 10);
     while i < 200;
     s1 = eop.sf_cache_acquire(cur, i, i, i * 20)[0];
-    cur' = if i mod 2 == 0 {
-      eop.sf_cache_complete(s1, i, i + 1, i * 20, 10)[0]
-    } else { eop.sf_cache_fail_flight(s1, i)[0] };
+    cur' = if i mod 2 == 0 { eop.sf_cache_complete(s1, i, i + 1, i * 20, 10)[0] } else {
+      eop.sf_cache_fail_flight(s1, i)[0]
+    };
   }.cur;
   p_stale = eop.sf_cache_put(eop.sf_cache_acquire(eop.sf_cache_new(2, 100), 9, 1, 0)[0], 9, 99, 0, 100);
-  rec_ok = cyc.flight_active.len <= 1 && cyc.flight_waiters.len <= 1 && cyc.in_flight_count == 0
-    && !eop.sf_cache_in_flight(p_stale, 9) && eop.sf_hash_slot_o1(42, 1023) != eop.sf_hash_slot_o1(-42, 1023);
+  rec_ok = cyc.flight_active.len <= 1
+    && cyc.flight_waiters.len <= 1
+    && cyc.in_flight_count == 0
+    && !eop.sf_cache_in_flight(p_stale, 9)
+    && eop.sf_hash_slot_o1(42, 1023) != eop.sf_hash_slot_o1(-42, 1023);
 
-  (match a1 { #fetchLeader(_) -> true, _ -> false }) && coal.all_coal && coal.cur.upstream_fetches == 1
-    && coal.cur.coalesced == 7 && in_fl && waiters.len == 8 && !eop.sf_cache_in_flight(c2, 42)
-    && peek_eq(peek_warm, 999) && (match a_hit { #hit(v) -> v == 999, _ -> false }) && peek_exp is #expired
-    && (match a_re { #fetchLeader(_) -> true, _ -> false }) && fail_ws.len == 1
-    && !eop.sf_cache_in_flight(c5, 42) && lru_ok && ok_eq(gv1, 707) && ok_eq(gv2, 707) && g2.hits == 1
+  match a1 { #fetchLeader(_) -> true, _ -> false }
+    && coal.all_coal
+    && coal.cur.upstream_fetches == 1
+    && coal.cur.coalesced == 7
+    && in_fl
+    && waiters.len == 8
+    && !eop.sf_cache_in_flight(c2, 42)
+    && peek_eq(peek_warm, 999)
+    && match a_hit { #hit(v) -> v == 999, _ -> false }
+    && peek_exp is #expired
+    && match a_re { #fetchLeader(_) -> true, _ -> false }
+    && fail_ws.len == 1
+    && !eop.sf_cache_in_flight(c5, 42)
+    && lru_ok
+    && ok_eq(gv1, 707)
+    && ok_eq(gv2, 707)
+    && g2.hits == 1
     && rec_ok
 }
 
@@ -336,157 +398,18 @@ test_eop_wire_layers() -> bool {
   dag_ok && miss_ok && root_miss_ok && amb_ok && cyc_ok
 }
 
-/// Verifies typed external config binding, UTF-8 key/value preservation, duplicate-spec deduplication,
-/// and fail-closed negative diagnostics (`#missingConfig`, `#invalidBool`, `#invalidInt`, `#intOutOfRange`).
-test_eop_config_binding() -> bool {
-  env_lines = eop.parse_config_lines([
-    "# comment",
-    "  HOST = localhost ",
-    "PORT=8080",
-    "TLS=true",
-    "NAME=café",
-    "CITY=Zürich",
-    "URL=https://a?x=1",
-  ]);
-  specs = [
-    eop.cfg_field("HOST", #cfgStr, true, ""),
-    eop.cfg_field("PORT", #cfgInt(min_val: 1, max_val: 65535), true, "80"),
-    eop.cfg_field("TLS", #cfgBool, false, "false"),
-    eop.cfg_field("WORKERS", #cfgInt(min_val: 1, max_val: 64), false, "4"),
-    eop.cfg_field("NAME", #cfgStr, true, ""),
-    eop.cfg_field("CITY", #cfgStr, true, ""),
-    eop.cfg_field("URL", #cfgStr, true, ""),
-    eop.cfg_field("HOST", #cfgStr, true, ""),
-  ];
-  cfg_ok = match eop.bind_config(specs, env_lines) {
-    (#missingConfig(_) | #invalidBool(_, _) | #invalidInt(_, _) | #intOutOfRange(_, _, _, _)) -> false,
-    cfg -> cfg.bound_count == 7
-      && (eop.cfg_get_str(cfg, "HOST") else #notFound -> "" else #typeMismatch -> "") == "localhost"
-      && (eop.cfg_get_str(cfg, "NAME") else #notFound -> "" else #typeMismatch -> "") == "café"
-      && (eop.cfg_get_str(cfg, "CITY") else #notFound -> "" else #typeMismatch -> "") == "Zürich"
-      && (eop.cfg_get_str(cfg, "URL") else #notFound -> "" else #typeMismatch -> "") == "https://a?x=1"
-      && (eop.cfg_get_int(cfg, "PORT") else #notFound -> 0 else #typeMismatch -> 0) == 8080
-      && (eop.cfg_get_int(cfg, "WORKERS") else #notFound -> 0 else #typeMismatch -> 0) == 4
-      && (eop.cfg_get_bool(cfg, "TLS") else #notFound -> false else #typeMismatch -> false),
-  };
-  // Negative config cases: missing required, invalid bool, invalid int, out-of-range int.
-  c_miss = match eop.bind_config(specs, eop.parse_config_env([("PORT", "8080")])) {
-    #missingConfig(_) -> true,
-    _ -> false,
-  };
-  c_bool = match eop.bind_config(
-    specs,
-    eop.parse_config_env([("HOST", "h"), ("PORT", "80"), ("TLS", "maybe")]),
-  ) { #invalidBool(_, _) -> true, _ -> false };
-  c_int = match eop.bind_config(specs, eop.parse_config_env([("HOST", "h"), ("PORT", "abc")])) {
-    #invalidInt(_, _) -> true,
-    _ -> false,
-  };
-  c_rng = match eop.bind_config(specs, eop.parse_config_env([("HOST", "h"), ("PORT", "70000")])) {
-    #intOutOfRange(_, _, _, _) -> true,
-    _ -> false,
-  };
-
-  cfg_ok && c_miss && c_bool && c_int && c_rng
-}
+/// Verifies typed external config binding, UTF-8 key/value preservation, duplicate-spec deduplication, and
+/// fail-closed negative diagnostics (`#missingConfig`, `#invalidBool`, `#invalidInt`, `#intOutOfRange`).
+test_eop_config_binding() -> bool = case_eop_config_binding();
 
 // --- 6. `TestClock`, `TestRandom`, & `TestAspect` Tests ---
 
 /// Verifies instant 24h virtual clock advance, tie-breaking, hang detection, seeded RNG, and aspects.
-test_eop_test_clock_random_and_aspects() -> bool {
-  c0 = eop.test_clock_new(0);
-  (c1, id0) = eop.test_clock_schedule_after(c0, 1000, 10);
-  (c2, id1) = eop.test_clock_schedule_after(c1, 500, 20);
-  (c3, id2) = eop.test_clock_schedule_after(c2, 500, 30);
-  (c4, _id3) = eop.test_clock_schedule_after(c3, 86400000, 40);
-  prog_ok = match eop.test_clock_detect_hang(c4) { #progressing(ms) -> ms == 500, _ -> false };
-  peek_ok = (eop.test_clock_peek_next_ms(c4) else #none -> 0) == 500;
-
-  // Advance 600ms -> fires both 500ms timers in deterministic registration order (`id1` then `id2`).
-  (c5, f1) = eop.test_clock_adjust(c4, 600);
-  ord1 = f1.len == 2
-    && timer_id_at(f1, 0) == id1
-    && timer_id_at(f1, 1) == id2
-    && eop.test_clock_pending(c5) == 2;
-
-  // Advance full 24 hours instantaneously (`86_400_000 ms` in 0ms wall time!).
-  (c6, f2) = eop.test_clock_adjust(c5, 86400000);
-  ord2 = eop.test_clock_now(c6) == 86400600
-    && f2.len == 2
-    && timer_id_at(f2, 0) == id0
-    && eop.test_clock_pending(c6) == 0
-    && eop.test_clock_detect_hang(c6) is #idle;
-
-  // Hanging-clock detection + hostile backwards clock.
-  c_wait = eop.test_clock_add_waiter(eop.test_clock_add_waiter(c6));
-  hang_ok = match eop.test_clock_detect_hang(c_wait) { #clockHang(w) -> w == 2, _ -> false };
-  unhang_ok = eop.test_clock_detect_hang(
-    eop.test_clock_release_waiter(eop.test_clock_release_waiter(c_wait)),
-  ) is #idle;
-  back_ok = eop.test_clock_hostile_backwards(c6, 1000) == 86399600
-    && eop.test_clock_hostile_backwards(eop.test_clock_new(50), 200) == 0;
-
-  // Deterministic `TestRandom` + `split` + hostile constant mode.
-  (r1a, v1a) = eop.test_random_next_int(eop.test_random_new(12345));
-  (r1b, v1b) = eop.test_random_next_int(eop.test_random_new(12345));
-  (_, v2) = eop.test_random_next_int(eop.test_random_new(54321));
-  (_, vr) = eop.test_random_next_range(r1a, 10, 20);
-  (_, vs) = eop.test_random_next_int(eop.test_random_split(r1b, 3));
-  (rc1, vc1) = eop.test_random_next_int(eop.test_random_const(7));
-  (_, vc2) = eop.test_random_next_int(rc1);
-  rng_ok = v1a == v1b && v1a != v2 && v1a != vs && vr >= 10 && vr < 20 && vc1 == 7 && vc2 == 7;
-
-  // Composable `TestAspect`s: fold descriptors and execute a flaky test recovering on attempt 2.
-  asps: [eop.TestAspect] = [
-    #timeout(budget_ms: 5000),
-    #repeatN(count: 2),
-    #flakyRetry(max_retries: 2),
-    #seeded(seed: 42),
-    #hostileClockBackwards(jump_ms: 50),
-    #hostileConstRng(val: 9),
-  ];
-  cfg = eop.test_aspects_compose(asps);
-  run_pass = eop.test_aspect_run(
-    [#repeatN(count: 2), #flakyRetry(max_retries: 2), #seeded(seed: 7)],
-    (_clk, _rng, att) -> att >= 2,
-  );
-  run_fail = eop.test_aspect_run([#flakyRetry(max_retries: 1)], (_clk, _rng, att) -> att >= 2);
-  // Enforce `#timeout` (positive within budget, negative exceeding budget) & `#hostileClockBackwards`.
-  run_to_ok = eop.test_aspect_run([#timeout(budget_ms: 3), #repeatN(count: 3)], (_c, _r, _a) -> true);
-  run_to_hit = eop.test_aspect_run([#timeout(budget_ms: 2), #repeatN(count: 5)], (_c, _r, _a) -> true);
-  asp_ok = cfg.timeout_ms == 5000 && cfg.repeat_count == 2 && cfg.flaky_retries == 2
-    && cfg.has_seed && cfg.seed == 42 && cfg.clock_backwards_ms == 50
-    && cfg.hostile_const_rng && cfg.const_rng_val == 9
-    && run_pass.passed && !run_pass.timed_out && run_pass.retries_used == 4 && !run_fail.passed
-    && run_to_ok.passed && !run_to_ok.timed_out && run_to_ok.runs == 3
-    && !run_to_hit.passed && run_to_hit.timed_out && run_to_hit.runs == 2;
-
-  prog_ok && peek_ok && ord1 && ord2 && hang_ok && unhang_ok && back_ok && rng_ok && asp_ok
-}
+test_eop_test_clock_random_and_aspects() -> bool = case_eop_test_clock_random_and_aspects();
 
 /// Verifies geometric Bentley-Saxe `<= log2(N) + 1` run counts across decreasing batches/drains and
 /// multi-repeat `#hostileClockBackwards` headroom (`init_now = jump * repeat * (retries + 1)`).
-test_eop_clock_bentley_saxe_and_backwards() -> bool {
-  run_back = eop.test_aspect_run(
-    [#repeatN(count: 2), #flakyRetry(max_retries: 2), #hostileClockBackwards(jump_ms: 50)],
-    (clk, _r, att) -> eop.test_clock_now(clk) >= 50 && att == 2,
-  );
-  c_bs = loop j {
-    initial .clk = eop.test_clock_new(0);
-    while j < 32;
-    sz = 65 - j * 2;
-    c_b = loop k {
-      initial .c = clk;
-      while k < sz;
-      c' = eop.test_clock_schedule_at(c, if k == 0 then 0 else if k == 1 then 1 else 200, j * 100 + k)[0];
-    }.c;
-    clk' = eop.test_clock_adjust(c_b, 0)[0];
-  }.clk;
-  (c_dr, fired_dr) = eop.test_clock_adjust(c_bs, 1);
-  run_back.passed && run_back.retries_used == 4 && c_bs.pending.len == 0 && c_bs.runs.len >= 1
-    && c_bs.runs.len <= 11 && fired_dr.len == 32 && c_dr.runs.len >= 1 && c_dr.runs.len <= 11
-    && c_dr.live_sorted == 1024
-}
+test_eop_clock_bentley_saxe_and_backwards() -> bool = case_eop_clock_bentley_saxe_and_backwards();
 
 /// Standalone entry point running all eight `src.sys.eop` verification suites.
 main() -> bool = test_eop_schedule_algebra()

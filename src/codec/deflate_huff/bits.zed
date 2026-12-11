@@ -1,15 +1,15 @@
 // LSB-first RFC 1951 bit-stream primitives (`libzed::codec::deflate_huff::bits`, `PortCaps = []`).
 //
-// Operates on raw `(data, pos, buf, cnt)` reader tuples and `(out, buf, cnt)` writer tuples so
-// higher-level DEFLATE Huffman decoders can consume and emit arbitrary-width LSB-first bitfields
-// without depending on the public facade structs in `src.codec.deflate_huff`.
+// Operates on raw `(data, pos, buf, cnt)` reader tuples and `(out, buf, cnt)` writer tuples so higher-level
+// DEFLATE Huffman decoders can consume and emit arbitrary-width LSB-first bitfields without depending on the
+// public facade structs in `src.codec.deflate_huff`.
 
 import src.codec.crc.{codec_get_u8};
 
 /// Refills an LSB-first bit-reader state until at least `need` bits reside in `buf`.
 ///
-/// Bytes are shifted into the high end of `buf` at offset `cnt`, incrementing `cnt` by `8` per
-/// byte read. Returns `(next_pos, next_buf, next_cnt)` on success or `#badDeflate` on premature EOF.
+/// Bytes are shifted into the high end of `buf` at offset `cnt`, incrementing `cnt` by `8` per byte read.
+/// Returns `(next_pos, next_buf, next_cnt)` on success or `#badDeflate` on premature EOF.
 def_br_fill_raw(data: [int], pos: int, buf: int, cnt: int, need: int) -> (int, int, int) | #badDeflate {
   // Pull whole bytes from `data` while fewer than `need` bits are buffered and no EOF occurred.
   st = loop {
@@ -86,8 +86,8 @@ def_bw_flush_raw(out: [int], buf: int, cnt: int) -> [int] = if cnt > 0 { out.pus
 
 /// Reverses the low `k` bits of `code`.
 ///
-/// RFC 1951 Huffman codes are packed MSB-first onto an otherwise LSB-first bitstream, so encoders
-/// bit-reverse each canonical codeword before calling `def_bw_put_raw`.
+/// RFC 1951 Huffman codes are packed MSB-first onto an otherwise LSB-first bitstream, so encoders bit-reverse
+/// each canonical codeword before calling `def_bw_put_raw`.
 def_bit_rev_raw(code: int, k: int) -> int = loop {
   initial i = 0;
   initial src = code;

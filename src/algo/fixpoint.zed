@@ -1,10 +1,9 @@
-// Bourdoncle WTO chaotic fixpoint solver, Granger reduced product (`IntInterval x Congruence`),
-// and difference-bound / UTVPI relational feasibility checker (`libzed::algo::fixpoint`,
-// `PortCaps = []`).
+// Bourdoncle WTO chaotic fixpoint solver, Granger reduced product (`IntInterval x Congruence`), and
+// difference-bound / UTVPI relational feasibility checker (`libzed::algo::fixpoint`, `PortCaps = []`).
 //
-// Pure, zero compiler dependencies, strictly iterative. Heavy Bellman-Ford and WTO interval
-// fixpoint sweeps live in `src.algo.fixpoint.kernels` while this module preserves the complete
-// public struct and function API.
+// Pure, zero compiler dependencies, strictly iterative. Heavy Bellman-Ford and WTO interval fixpoint sweeps
+// live in `src.algo.fixpoint.kernels` while this module preserves the complete public struct and function
+// API.
 
 import src.algo.fixpoint.kernels.{fp_get, mod_pos, utvpi_bellman_ford_raw, wto_solve_fixpoint_raw};
 
@@ -110,8 +109,8 @@ scalar_widen(prev: ReducedScalar, next: ReducedScalar) -> ReducedScalar = if sca
   next
 } else { scalar_reduce_granger(iv_widen(prev.iv, next.iv), cong_join(prev.cg, next.cg)) };
 
-/// Constant-time `O(1)` zero-allocation membership check on concrete bounds and congruence
-/// (`2` if `x` is contained, `1` otherwise; `ExpectZero`).
+/// Constant-time `O(1)` zero-allocation membership check on concrete bounds and congruence (`2` if `x` is
+/// contained, `1` otherwise; `ExpectZero`).
 scalar_contains_o1(lo: int, hi: int, rem: int, modulus: int, x: int) -> int {
   in_iv = x >= lo && x <= hi;
   in_cg = if modulus < 0 { false } else {
@@ -147,11 +146,11 @@ utvpi_add_diff(g: UtvpiGraph, src: int, dst: int, weight: int) -> UtvpiGraph | #
   g with { srcs = g.srcs.push(src), dsts = g.dsts.push(dst), weights = g.weights.push(weight) }
 };
 
-/// Adds general UTVPI constraint `sx * x + sy * y <= c` (`sx, sy in {-1, +1}`) on a `2*N`-node
-/// doubled graph (`pos(v) = 2*v`, `neg(v) = 2*v + 1`); returns `#invalidVar` on invalid inputs.
+/// Adds general UTVPI constraint `sx * x + sy * y <= c` (`sx, sy in {-1, +1}`) on a `2*N`-node doubled graph
+/// (`pos(v) = 2*v`, `neg(v) = 2*v + 1`); returns `#invalidVar` on invalid inputs.
 utvpi_add_unit_two_var(g: UtvpiGraph, x: int, sx: int, y: int, sy: int, c: int) -> UtvpiGraph | #invalidVar {
   max_v = g.var_count div 2;
-  valid_signs = (sx == 1 || sx == -1) && (sy == 1 || sy == -1);
+  valid_signs = sx is int[-1, 1] && sy is int[-1, 1];
   if x < 0 || x >= max_v || y < 0 || y >= max_v || !valid_signs { #invalidVar } else {
     xp = 2 * x;
     xm = 2 * x + 1;
@@ -193,8 +192,8 @@ struct FixpointResult {
 /// Intermediate schedule pair holding flat WTO visit order and loop-head markers.
 struct WtoPrepStep { ord: [int], hd: [int] }
 
-/// Solves interval dataflow over CFG `g` from `entry` in Bourdoncle WTO order: joins
-/// predecessors, adds `step_add[u]`, and widens WTO heads after `widen_after` rounds.
+/// Solves interval dataflow over CFG `g` from `entry` in Bourdoncle WTO order: joins predecessors, adds
+/// `step_add[u]`, and widens WTO heads after `widen_after` rounds.
 wto_solve_fixpoint(
   g: DiGraph,
   entry: int,

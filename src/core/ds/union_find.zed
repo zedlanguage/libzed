@@ -1,8 +1,8 @@
 // Iterative disjoint-set union-find kernels (`libzed::core::ds::union_find`, `PortCaps = []`).
 //
-// Implements two-pass iterative path compression and union-by-rank directly over parallel
-// `parent` and `rank` arrays (`O(alpha(N))` amortized). Every `.set` mutation uses an empty-array
-// unreachable arm (`-> []`) after bounds checking so Perceus performs `O(1)` in-place updates.
+// Implements two-pass iterative path compression and union-by-rank directly over parallel `parent` and `rank`
+// arrays (`O(alpha(N))` amortized). Every `.set` mutation uses an empty-array unreachable arm (`-> []`) after
+// bounds checking so Perceus performs `O(1)` in-place updates.
 
 /// Walks parent pointers from `x` to its canonical root without mutating `parent` (`O(log N)`).
 ///
@@ -71,8 +71,8 @@ local uf_link_roots(parent: [int], rank: [int], components: int[0..], ra: int[0.
 
 /// Merges the sets containing `a` and `b` using path compression and union-by-rank.
 ///
-/// Returns `(next_parent, next_rank, next_components, merged)` where `merged` is `true` iff `a`
-/// and `b` were valid indices belonging to distinct components before the call.
+/// Returns `(next_parent, next_rank, next_components, merged)` where `merged` is `true` iff `a` and `b` were
+/// valid indices belonging to distinct components before the call.
 uf_union_raw(parent: [int], rank: [int], components: int[0..], a: int, b: int) -> (
   [int],
   [int],

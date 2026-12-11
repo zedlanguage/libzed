@@ -1,8 +1,8 @@
-// Iterative Packrat PEG bytecode validator, well-formedness checker, and explicit-stack
-// memoized virtual machine (`libzed::algo::peg::vm`, `PortCaps = []`).
+// Iterative Packrat PEG bytecode validator, well-formedness checker, and explicit-stack memoized virtual
+// machine (`libzed::algo::peg::vm`, `PortCaps = []`).
 //
-// Isolated as a pure array/tuple submodule so `src.algo.peg` stays modular, cycle-free, and
-// within 500 LOC / 80 LOC-per-function budgets. Every `.set` uses `-> []` for Perceus `RC = 1`.
+// Isolated as a pure array/tuple submodule so `src.algo.peg` stays modular, cycle-free, and within 500 LOC /
+// 80 LOC-per-function budgets. Every `.set` uses `-> []` for Perceus `RC = 1`.
 
 import src.core.ds.{fill_ints};
 
@@ -85,8 +85,10 @@ local peg_compute_nullable(n: int[0..], ops: [int], arg_a: [int], arg_b: [int]) 
       8 -> peg_get(cur, a, 0) == 1,
     };
     was = peg_get(cur, i, 0) == 1;
-    cur' = if is_n && !was { peg_set(cur, i, 1) } else { cur };
-    ch' = ch || is_n && !was;
+    if is_n && !was {
+      cur' = peg_set(cur, i, 1);
+      ch' = true;
+    };
     i' = i + 1;
   };
   nu' = pass.cur;
@@ -128,8 +130,10 @@ local peg_is_left_rec_free(n: int[0..], ops: [int], arg_a: [int], arg_b: [int], 
           7 -> peg_get(cur, a, 0) == 1,
           8 -> peg_get(cur, a, 0) == 1,
         };
-        cur' = if ready { peg_set(cur, i, 1) } else { cur };
-        ch' = ch || ready;
+        if ready {
+          cur' = peg_set(cur, i, 1);
+          ch' = true;
+        };
         i' = i + 1;
       };
     };
@@ -163,12 +167,12 @@ peg_check_well_formed_raw(n: int[0..], ops: [int], arg_a: [int], arg_b: [int]) -
   no_null_star && peg_is_left_rec_free(n, ops, arg_a, arg_b, null_arr)
 }
 
-// --- Explicit-Stack Packrat VM Transitions ---
-// Memo entries: `-3 = unseen, -2 = in_progress (cycle guard), -1 = fail, >= 0 = end_pos`.
-// Frame phases: `0=enter, 1=seq, 2=choice, 3=star, 4=not, 5=ref/finish`.
+// --- Explicit-Stack Packrat VM Transitions --- Memo entries:
+// `-3 = unseen, -2 = in_progress (cycle guard), -1 = fail, >= 0 = end_pos`. Frame phases:
+// `0=enter, 1=seq, 2=choice, 3=star, 4=not, 5=ref/finish`.
 
-/// Executes VM phase `0` (entering a rule at `pos`): checks memo table, handles leaf opcodes
-/// `0..=3` directly, or marks `in_progress (-2)` and pushes child rule `a` for compound ops `4..=8`.
+/// Executes VM phase `0` (entering a rule at `pos`): checks memo table, handles leaf opcodes `0..=3`
+/// directly, or marks `in_progress (-2)` and pushes child rule `a` for compound ops `4..=8`.
 local peg_step_enter(
   fr_r: [int],
   fr_p: [int],

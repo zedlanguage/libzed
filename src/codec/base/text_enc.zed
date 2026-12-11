@@ -31,9 +31,7 @@ local hex_digit_val(b: int) -> int[0..=15] | #invalidHex = if b is int[48..=57] 
 local u16_to_hex4(v: int[0..=65535]) -> Utf8String = byte_to_hex(shr(v, 8)) ++ byte_to_hex(bitAnd(v, 255));
 
 /// Converts printable ASCII (`32..=126`) and tab/LF/CR (`9, 10, 13`) to a 1-byte string (`"?"` else).
-local safe_ascii_char(b: int) -> Utf8String = if b is int[32..=126] || b == 9 || b == 10 || b == 13 {
-  ascii_str(b)
-} else { "?" };
+local safe_ascii_char(b: int) -> Utf8String = if b is int[9..=10, 13, 32..=126] { ascii_str(b) } else { "?" };
 
 // --- 1. Strict RFC 4648 Hexadecimal Codec ---
 
@@ -195,7 +193,7 @@ base64_decode_bytes(enc: [int]) -> [int] | BadEncoding = if enc.len mod 4 != 0 {
 /// Rejects out-of-range code points and UTF-16 surrogates (`U+D800..=U+DFFF`) to `\\ufffd`, emits short
 /// escapes (`\"`, `\\`, `\n`, `\r`, `\t`), UTF-16 surrogate pairs for astral scalars (`U+10000..=U+10FFFF`),
 /// and `\uXXXX` for control/non-ASCII/bidi/noncharacter scalars.
-local json_escape_scalar(b: int) -> Utf8String = if b < 0 || b > 1114111 || b is int[55296..=57343] {
+local json_escape_scalar(b: int) -> Utf8String = if b is not int[0..=55295, 57344..=1114111] {
   "\\ufffd"
 } else {
   match b {
@@ -210,7 +208,7 @@ local json_escape_scalar(b: int) -> Utf8String = if b < 0 || b > 1114111 || b is
       hi = 55296 + bitAnd(shr(u, 10), 1023);
       lo = 56320 + bitAnd(u, 1023);
       "\\u" ++ u16_to_hex4(hi) ++ "\\u" ++ u16_to_hex4(lo)
-    } else if b < 32 || b >= 127 || text_escape_needed(b) {
+    } else if b is not int[32..=126] || text_escape_needed(b) {
       // Control characters, DEL, and non-ASCII BMP scalars use canonical `\uXXXX`.
       "\\u" ++ u16_to_hex4(b)
     } else {

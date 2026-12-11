@@ -78,10 +78,10 @@ local jr_parse_cl_value(raw: [int], start: int, le: int, max_frame_bytes: int) -
     initial .err = false;
     while p < le && !err;
     b = jr_get(raw, p, 0);
-    is_ows = b == 32 || b == 9;
+    is_ows = b is int[9, 32];
     if phase == 0 && is_ows {
       p' = p + 1;
-    } else if (phase == 0 || phase == 1) && is_ascii_digit(b) {
+    } else if phase is int[0..=1] && is_ascii_digit(b) {
       // Clamp accumulator at `max_frame_bytes + 1` to prevent integer overflow.
       ov = over || val > max_frame_bytes;
       nv = if ov { max_frame_bytes + 1 } else { val * 10 + (b - 48) };
@@ -89,7 +89,7 @@ local jr_parse_cl_value(raw: [int], start: int, le: int, max_frame_bytes: int) -
       phase' = 1;
       val' = if nv > max_frame_bytes { max_frame_bytes + 1 } else { nv };
       over' = ov || nv > max_frame_bytes;
-    } else if (phase == 1 || phase == 2) && is_ows {
+    } else if phase is int[1..=2] && is_ows {
       p' = p + 1;
       phase' = 2;
     } else {
@@ -127,7 +127,7 @@ local jr_valid_header_line(raw: [int], ls: int, le: int) -> bool {
       } else {
         bad' = true;
       }
-    } else if b == 9 || b is int[32..=126] || b is int[128..=255] {
+    } else if b is int[9, 32..=126, 128..=255] {
       bad' = false;
     } else {
       // Reject bare CR (13), LF (10), NUL (0), DEL (127), and other C0 control bytes.

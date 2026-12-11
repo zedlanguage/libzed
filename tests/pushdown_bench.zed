@@ -1,9 +1,8 @@
-// Hardware-PMU `1x -> 8x` scaling benchmark drivers for the 8 pure push-down modules
-// (`incremental`, `peg`, `fixpoint`, `egraph`, `tensor_ad`, `cache`, `diff_patch`,
-// `json_rpc`; `PortCaps = []`).
+// Hardware-PMU `1x -> 8x` scaling benchmark drivers for the 8 pure push-down modules (`incremental`, `peg`,
+// `fixpoint`, `egraph`, `tensor_ad`, `cache`, `diff_patch`, `json_rpc`; `PortCaps = []`).
 //
-// All `O(1)` and early-cutoff fixtures are built strictly outside timed closures so hardware
-// PMU instruction and allocation counters measure only steady-state runtime behavior.
+// All `O(1)` and early-cutoff fixtures are built strictly outside timed closures so hardware PMU instruction
+// and allocation counters measure only steady-state runtime behavior.
 
 import src.algo.diff_patch.{PatchHunk, apply_patch_atomic, compute_impact_cone, semantic_diff_snapshots};
 
@@ -79,9 +78,10 @@ local build_inc_chain_spec(sz: int[4..]) -> ([int], [int], [int], [int], [int]) 
     initial .pars: [int] = [];
     initial .init_v: [int] = [];
     while i < sz;
-    has_e = i > 0;
-    s' = if has_e { s.push(i - 1) } else { s };
-    d' = if has_e { d.push(i) } else { d };
+    if i > 0 {
+      s' = s.push(i - 1);
+      d' = d.push(i);
+    };
     ops' = ops.push(if i == 0 { 0 } else if i == 1 { 4 } else { 1 });
     pars' = pars.push(if i == 1 { 10 } else { 1 });
     init_v' = init_v.push(if i == 0 { 20 } else { 0 });
@@ -195,8 +195,10 @@ bench_diff_patch_linear(n: int) -> int {
     ids' = ids.push(i);
     oh' = oh.push(i * 17 + 3);
     nh' = nh.push(if i mod 8 == 0 { i * 17 + 9 } else { i * 17 + 3 });
-    srcs' = if i + 1 < sz { srcs.push(i) } else { srcs };
-    dsts' = if i + 1 < sz { dsts.push(i + 1) } else { dsts };
+    if i + 1 < sz {
+      srcs' = srcs.push(i);
+      dsts' = dsts.push(i + 1);
+    };
     bytes' = bytes.push(65 + i mod 26);
     i' = i + 1;
   };

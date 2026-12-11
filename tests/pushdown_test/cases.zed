@@ -1,0 +1,185 @@
+// Test case implementations for `tests.pushdown_test` (`cache`, `diff_patch`, and `json_rpc`,
+// `PortCaps = []`).
+//
+// Imported by `tests/pushdown_test.zed` so both modules stay cleanly `<= 500` LOC while preserving every
+// public `test_*` entrypoint in `tests/pushdown_test.zed`.
+
+import src.algo.diff_patch.{
+  AlphaGraph,
+  PatchHunk,
+  alpha_graph_hash,
+  apply_patch_atomic,
+  compute_impact_cone,
+  diff_digest_eq_o1,
+  semantic_diff_snapshots,
+};
+
+import src.core.hash.{blake3_u8, digest_eq};
+
+import src.proto.json_rpc.{
+  json_parse_strict,
+  json_serialize_canon_str,
+  rpc_decode_frame,
+  rpc_decode_ndjson_line,
+  rpc_encode_frame,
+  rpc_err_code_lookup_o1,
+};
+
+import src.sys.cache.{
+  FlatCache,
+  cache_digest_key_hi,
+  cache_digest_key_lo,
+  flat_cache_delete,
+  flat_cache_get_digest,
+  flat_cache_get_o1,
+  flat_cache_insert,
+  flat_cache_new,
+  lru_cache_new,
+  lru_cache_put,
+  lru_cache_touch,
+  rc_cache_insert,
+  rc_cache_new,
+  rc_cache_release,
+  rc_cache_retain,
+  rc_cache_sweep_zero,
+};
+
+import src.text.text.{u8_eq};
+
+/// Verifies open-addressed `FlatCache`, byte-budgeted `LruCache`, and refcounted `RcCache` sweeps.
+case_cache() -> bool {
+  d1 = blake3_u8([1, 2, 3]);
+  c1 = flat_cache_insert(flat_cache_new(8), cache_digest_key_lo(d1), cache_digest_key_hi(d1), 777);
+  c3 = flat_cache_delete(flat_cache_insert(c1, 42, 99, 123), 42, 99);
+  bad_flat = FlatCache(
+    cap: 6,
+    count: 0,
+    tombstones: 0,
+    keys_lo: [0, 0, 0, 0, 0, 0],
+    keys_hi: [0, 0, 0, 0, 0, 0],
+    vals: [0, 0, 0, 0, 0, 0],
+    states: [0, 0, 0, 0, 0, 0],
+  );
+  flat_ok = flat_cache_get_digest(c3, d1) == 777
+    && flat_cache_get_o1(c3, 42, 99) == -1
+    && flat_cache_get_o1(bad_flat, 0, 0) == -1;
+
+  p1 = lru_cache_put(lru_cache_new(100), 1, 11, 60);
+  p2 = lru_cache_put(p1[0], 2, 22, 40);
+  lru_ok = match lru_cache_touch(p2[0], p1[1]) {
+    #miss -> false,
+    pr -> {
+      // Entry 2 is now LRU; inserting 40 B evicts it leaving `used = 100`, `live = 2`.
+      p3 = lru_cache_put(pr[0], 3, 33, 40);
+      p3[0].used_bytes == 100 && p3[0].live_count == 2
+    },
+  };
+  ri1 = rc_cache_insert(rc_cache_new(), 10, 64);
+  ri2 = rc_cache_insert(ri1[0], 20, 32);
+  r_rel = rc_cache_release(rc_cache_release(rc_cache_retain(ri2[0], ri1[1]), ri1[1]), ri2[1]);
+  sw = rc_cache_sweep_zero(r_rel);
+  flat_ok && lru_ok && sw[1] == 1 && sw[0].live_bytes == 64 && sw[0].live_count == 1
+}
+
+/// Verifies alpha-invariant graph hashing, semantic diffs, impact cones, and atomic patching.
+case_diff_patch() -> bool {
+  g1 = AlphaGraph(node_count: 2, op_tags: [1, 2], const_vals: [10, 20], edge_src: [0], edge_dst: [1]);
+  g2 = AlphaGraph(node_count: 2, op_tags: [1, 2], const_vals: [10, 21], edge_src: [0], edge_dst: [1]);
+  h_ok = match alpha_graph_hash(g1) {
+    #invalidGraph -> false,
+    d1 -> match alpha_graph_hash(g2) {
+      #invalidGraph -> false,
+      d2 -> diff_digest_eq_o1(d1, d1) == 2 && !digest_eq(d1, d2),
+    },
+  };
+  diff_ok = match semantic_diff_snapshots([1, 2, 4], [10, 20, 40], [1, 3, 4], [10, 30, 41]) {
+    #unsortedSnapshot -> false,
+    sd -> sd.added == 1 && sd.removed == 1 && sd.modified == 1 && sd.unchanged == 1,
+  };
+  uns_rej = match semantic_diff_snapshots([2, 1], [1, 2], [1], [1]) { #unsortedSnapshot -> true, _ -> false };
+  imp_ok = match compute_impact_cone(4, [0, 1, 2], [1, 2, 3], [1]) {
+    #invalidGraph -> false,
+    #cyclic -> false,
+    rep -> rep.affected_count == 3 && u8_eq(rep.affected_order, [1, 2, 3]),
+  };
+  base = [97, 98, 99, 100, 101];
+  bh = blake3_u8(base);
+  patch_ok = match apply_patch_atomic(base, bh, [PatchHunk(start: 1, end: 3, replacement: [88])]) {
+    #staleHash -> false,
+    #overlapConflict -> false,
+    #outOfBounds -> false,
+    out -> u8_eq(out, [97, 88, 100, 101]),
+  };
+  stale_rej = match apply_patch_atomic(base, blake3_u8([0]), []) { #staleHash -> true, _ -> false };
+  ovl_rej = match apply_patch_atomic(
+    base,
+    bh,
+    [PatchHunk(start: 1, end: 3, replacement: []), PatchHunk(start: 2, end: 4, replacement: [])],
+  ) {
+    #overlapConflict -> true,
+    _ -> false,
+  };
+  bad_g = AlphaGraph(node_count: 2, op_tags: [1, 2], const_vals: [0, 0], edge_src: [0], edge_dst: [9]);
+  bad_g_rej = match alpha_graph_hash(bad_g) { #invalidGraph -> true, _ -> false };
+  h_ok && bad_g_rej && diff_ok && uns_rej && imp_ok && patch_ok && stale_rej && ovl_rej
+}
+
+/// Verifies strict RFC 8259 JSON parsing, UTF-16 surrogates, LSP framing, and NDJSON rejection.
+case_json_rpc() -> bool {
+  // Valid nested JSON `{"k":[1,true,null]}` encoded into an LSP `Content-Length` frame.
+  ok_body = [123, 34, 107, 34, 58, 91, 49, 44, 116, 114, 117, 101, 44, 110, 117, 108, 108, 93, 125];
+  framed = rpc_encode_frame(ok_body);
+  f_ok = match rpc_decode_frame(framed, 1024, 16) {
+    #malformedHeader -> false,
+    #frameTooLarge -> false,
+    #truncatedFrame -> false,
+    #invalidJson -> false,
+    #nestingTooDeep -> false,
+    fr -> fr.content_length == ok_body.len && fr.summary.root_kind == 6 && fr.summary.max_depth_seen == 2,
+  };
+  // Accept valid UTF-16 surrogate pair; reject lone surrogate and leading-zero number.
+  sur_pair = [34, 92, 117, 68, 56, 51, 68, 92, 117, 68, 69, 48, 48, 34];
+  sur_lone = [34, 92, 117, 68, 56, 48, 48, 34];
+  sur_ok = match json_parse_strict(sur_pair, 8) {
+    #invalidJson -> false,
+    #nestingTooDeep -> false,
+    s -> s.root_kind == 4,
+  };
+  lone_rej = match json_parse_strict(sur_lone, 8) { #invalidJson -> true, _ -> false };
+  lz_rej = match json_parse_strict([48, 49], 8) { #invalidJson -> true, _ -> false };
+  nd_ok = match rpc_decode_ndjson_line(ok_body, 1024, 16) {
+    #frameTooLarge -> false,
+    #invalidJson -> false,
+    #nestingTooDeep -> false,
+    s -> s.root_kind == 6,
+  };
+  // Multi-header order (`X: 1\r\nContent-Length: 2\r\n\r\n{}`), duplicate CL, and NDJSON LF checks.
+  cl_hdr = [67, 111, 110, 116, 101, 110, 116, 45, 76, 101, 110, 103, 116, 104, 58, 32, 50, 13, 10];
+  mh = [88, 58, 32, 49, 13, 10].concat(cl_hdr).concat([13, 10, 123, 125]);
+  mh_ok = match rpc_decode_frame(mh, 64, 8) {
+    #malformedHeader -> false,
+    #frameTooLarge -> false,
+    #truncatedFrame -> false,
+    #invalidJson -> false,
+    #nestingTooDeep -> false,
+    fr -> fr.content_length == 2,
+  };
+  // Reject duplicate `Content-Length` headers, embedded newlines in NDJSON, and oversized frames.
+  dup_cl = cl_hdr.concat(cl_hdr).concat([13, 10, 123, 125]);
+  dup_rej = match rpc_decode_frame(dup_cl, 64, 8) { #malformedHeader -> true, _ -> false };
+  nd_nl_rej = match rpc_decode_ndjson_line([123, 10, 125], 64, 8) { #invalidJson -> true, _ -> false };
+  big_rej = match rpc_decode_frame(framed, 4, 16) { #frameTooLarge -> true, _ -> false };
+  // Canonical string serializer escapes quotes cleanly; O(1) JSON-RPC error-code lookup returns 4.
+  esc_s = json_serialize_canon_str([97, 34, 98]);
+  f_ok
+    && mh_ok
+    && dup_rej
+    && nd_nl_rej
+    && sur_ok
+    && lone_rej
+    && lz_rej
+    && nd_ok
+    && big_rej
+    && esc_s.len >= 4
+    && rpc_err_code_lookup_o1(-32602) == 4
+}

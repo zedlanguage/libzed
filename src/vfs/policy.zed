@@ -1,5 +1,5 @@
-// Cost-driven 4-plan VFS materialization policy, shared `VfsAllowance` anti-bomb budget,
-// and Perceus FD/spill telemetry tracker (`libzed::vfs::policy`, `PortCaps = []`).
+// Cost-driven 4-plan VFS materialization policy, shared `VfsAllowance` anti-bomb budget, and Perceus FD/spill
+// telemetry tracker (`libzed::vfs::policy`, `PortCaps = []`).
 //
 // Encodes the pure decision rules mirrored against `zed_rt::vfs`:
 // 1. 4-plan materialization matrix (`ZeroCopySlice`, `StreamDirect`, `MemCache`, `TempSpill`).
@@ -49,8 +49,8 @@ struct VfsCachePolicy {
   has_temp_dir_cap: bool,
 }
 
-/// Returns conservative default cache policy (256 KiB mem threshold, 16 MiB mem, 128 MiB spill,
-/// no temp-dir capability granted by default).
+/// Returns conservative default cache policy (256 KiB mem threshold, 16 MiB mem, 128 MiB spill, no temp-dir
+/// capability granted by default).
 vfs_cache_policy_default() -> VfsCachePolicy = VfsCachePolicy(
   mem_cache_threshold: 262144,
   max_mem_cache_bytes: 16777216,
@@ -62,10 +62,10 @@ vfs_cache_policy_default() -> VfsCachePolicy = VfsCachePolicy(
 ///
 /// - Stored entries always pick `VFS_PLAN_ZERO_COPY` (`O(1)` view, zero bytes copied).
 /// - Compressed single-pass entries pick `VFS_PLAN_STREAM_DIRECT`.
-/// - Compressed repeated (`expected_reads >= 2`), random, or nested entries pick
-///   `VFS_PLAN_MEM_CACHE` when `<= mem_cache_threshold`, otherwise `VFS_PLAN_TEMP_SPILL` if
-///   `has_temp_dir_cap` is granted and `uncompressed_size <= max_spill_bytes` (else fails closed
-///   with `#missingTempDirCap` or `#limitExceeded`).
+/// - Compressed repeated (`expected_reads >= 2`), random, or nested entries pick `VFS_PLAN_MEM_CACHE` when
+///   `<= mem_cache_threshold`, otherwise `VFS_PLAN_TEMP_SPILL` if `has_temp_dir_cap` is granted and
+///   `uncompressed_size <= max_spill_bytes` (else fails closed with `#missingTempDirCap` or
+///   `#limitExceeded`).
 vfs_decide_materialization(
   policy: VfsCachePolicy,
   is_stored: bool,

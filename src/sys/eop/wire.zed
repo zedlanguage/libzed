@@ -1,14 +1,14 @@
-// Declarative acyclic service dependency-graph assembler (`WireGraph`/`LayerSpec`) and typed
-// external configuration binder (`libzed::sys::eop::wire`, `PortCaps = []`).
+// Declarative acyclic service dependency-graph assembler (`WireGraph`/`LayerSpec`) and typed external
+// configuration binder (`libzed::sys::eop::wire`, `PortCaps = []`).
 //
 // Provides:
 // - `O(V + E)` FIFO Kahn topological dependency resolution with fail-closed diagnostics for
-//   `#missingProvider(key)`, `#ambiguousProvider(key)`, and `#cyclicDependency(path)` (canonical
-//   directed dependency cycle through the smallest cyclic layer via `src.algo.graph.shortest_cycle`).
+//   `#missingProvider(key)`, `#ambiguousProvider(key)`, and `#cyclicDependency(path)` (canonical directed
+//   dependency cycle through the smallest cyclic layer via `src.algo.graph.shortest_cycle`).
 // - Deterministic `O(V + E)` iterative ASCII dependency-tree visualization (`wire_render_tree`) with
 //   shared-node deduplication so diamond DAGs never expand exponentially.
-// - Typed external configuration parsing (`parse_config_env`, `parse_config_lines`) and schema-driven
-//   binding (`bind_config`) supporting required/default, string, boolean, and bounded-integer fields.
+// - Typed external configuration parsing (`parse_config_env`, `parse_config_lines`) and schema-driven binding
+//   (`bind_config`) supporting required/default, string, boolean, and bounded-integer fields.
 
 import src.algo.graph.{digraph_from_edges, shortest_cycle};
 
@@ -90,13 +90,8 @@ wire_add_layer(g: WireGraph, spec: LayerSpec) -> WireGraph {
 /// Resolves every `requires` key into flat dependency edges (`O(V + E)`), failing on missing providers.
 ///
 /// Computes `indeg[v] = layer.requires.len` directly via `.push` (zero random `.set` updates).
-local wire_build_edges(g: WireGraph) -> (
-  [int],
-  [int],
-  [int],
-  [int],
-  [int],
-) | #missingProvider(key: Utf8String) {
+local wire_build_edges(g: WireGraph) -> ([int], [int], [int], [int], [int])
+  | #missingProvider(key: Utf8String) {
   n = g.layers.len;
   st = loop v {
     initial .fwd_srcs: [int] = [];
@@ -209,9 +204,7 @@ wire_resolve(g: WireGraph) -> WirePlan | WireError = if g.ambiguous_keys.len > 0
       n = g.layers.len;
       fwd = digraph_from_edges(n, edges[0], edges[1]);
       order = wire_kahn_order(n, fwd.offsets, fwd.targets, edges[2]);
-      if order.len < n {
-        #cyclicDependency(path: wire_cycle_names(g, edges[1], edges[0]))
-      } else {
+      if order.len < n { #cyclicDependency(path: wire_cycle_names(g, edges[1], edges[0])) } else {
         meta = loop i {
           initial .names: [Utf8String] = [];
           initial .provs: [Utf8String] = [];
@@ -348,9 +341,9 @@ parse_config_lines(lines: [Utf8String]) -> Utf8String ->? Utf8String = loop i {
     parts = trimmed.split("=");
     if parts.len >= 2 {
       k_str = (parts[0] else #outOfBounds -> "").trim();
-      v_raw = if parts.len == 2 {
-        parts[1] else #outOfBounds -> ""
-      } else { join_str(parts.slice(1, parts.len), "=") };
+      v_raw = if parts.len == 2 { parts[1] else #outOfBounds -> "" } else {
+        join_str(parts.slice(1, parts.len), "=")
+      };
       v_str = v_raw.trim();
       if k_str.byte_len > 0 {
         m' = m.set(k_str, v_str);
@@ -360,19 +353,17 @@ parse_config_lines(lines: [Utf8String]) -> Utf8String ->? Utf8String = loop i {
 }.m;
 
 /// Parses a raw string value against `spec.kind`, enforcing exact bool and bounded-int constraints.
-local parse_config_field(
-  spec: ConfigFieldSpec,
-  raw: Utf8String,
-) -> ConfigValue | ConfigError = match spec.kind {
+local parse_config_field(spec: ConfigFieldSpec, raw: Utf8String) -> ConfigValue
+  | ConfigError = match spec.kind {
   #cfgStr -> #strVal(v: raw),
   #cfgBool -> if raw == "true" || raw == "1" || raw == "yes" { #boolVal(v: true) } else if raw == "false"
     || raw == "0"
     || raw == "no" { #boolVal(v: false) } else { #invalidBool(key: spec.key, raw:) },
   #cfgInt(min_val, max_val) -> match dec_u8_to_int(fs_str_to_u8(raw)) {
     #invalidInt -> #invalidInt(key: spec.key, raw:),
-    v -> if v < min_val || v > max_val {
-      #intOutOfRange(key: spec.key, val: v, min_val:, max_val:)
-    } else { #intVal(v:) },
+    v -> if v < min_val || v > max_val { #intOutOfRange(key: spec.key, val: v, min_val:, max_val:) } else {
+      #intVal(v:)
+    },
   },
 };
 
@@ -431,13 +422,13 @@ bind_config(specs: [ConfigFieldSpec], env: Utf8String ->? Utf8String) -> BoundCo
 }
 
 /// Reads a bound string value for `key`, failing closed with `#notFound` or `#typeMismatch`.
-cfg_get_str(
-  cfg: BoundConfig,
-  key: Utf8String,
-) -> Utf8String | #notFound | #typeMismatch = match cfg.values.get(key) {
+cfg_get_str(cfg: BoundConfig, key: Utf8String) -> Utf8String
+  | #notFound
+  | #typeMismatch = match cfg.values.get(key) {
   #notFound -> #notFound,
   #strVal(v) -> v,
-  _ -> #typeMismatch,
+  #boolVal(_) -> #typeMismatch,
+  #intVal(_) -> #typeMismatch,
 };
 
 /// Reads a bound integer value for `key`, failing closed with `#notFound` or `#typeMismatch`.
@@ -446,7 +437,8 @@ cfg_get_int(cfg: BoundConfig, key: Utf8String) -> int | #notFound | #typeMismatc
 ) {
   #notFound -> #notFound,
   #intVal(v) -> v,
-  _ -> #typeMismatch,
+  #strVal(_) -> #typeMismatch,
+  #boolVal(_) -> #typeMismatch,
 };
 
 /// Reads a bound boolean value for `key`, failing closed with `#notFound` or `#typeMismatch`.
@@ -455,5 +447,6 @@ cfg_get_bool(cfg: BoundConfig, key: Utf8String) -> bool | #notFound | #typeMisma
 ) {
   #notFound -> #notFound,
   #boolVal(v) -> v,
-  _ -> #typeMismatch,
+  #strVal(_) -> #typeMismatch,
+  #intVal(_) -> #typeMismatch,
 };

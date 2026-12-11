@@ -1,0 +1,171 @@
+// Config-binding, `TestClock`, `TestRandom`, and `TestAspect` test case implementations for `tests.eop_test`
+// (`PortCaps = []`).
+//
+// Imported by `tests/eop_test.zed` so every test file stays `<= 500` LOC and every function `<= 80` LOC.
+
+import src.sys.eop as eop;
+
+/// Extracts the `id` of `ts[idx]`, or `-1` when out of bounds.
+local timer_id_at(ts: [eop.TimerEntry], idx: int) -> int = match ts[idx] { #outOfBounds -> -1, t -> t.id };
+
+/// Verifies typed external config binding (`parse_config_env`, `parse_config_lines`, `bind_config`).
+case_eop_config_binding() -> bool {
+  env_lines = eop.parse_config_lines(
+    [
+      "# comment",
+      "  HOST = localhost ",
+      "PORT=8080",
+      "TLS=true",
+      "NAME=café",
+      "CITY=Zürich",
+      "URL=https://a?x=1",
+    ],
+  );
+  specs = [
+    eop.cfg_field("HOST", #cfgStr, true, ""),
+    eop.cfg_field("PORT", #cfgInt(min_val: 1, max_val: 65535), true, "80"),
+    eop.cfg_field("TLS", #cfgBool, false, "false"),
+    eop.cfg_field("WORKERS", #cfgInt(min_val: 1, max_val: 64), false, "4"),
+    eop.cfg_field("NAME", #cfgStr, true, ""),
+    eop.cfg_field("CITY", #cfgStr, true, ""),
+    eop.cfg_field("URL", #cfgStr, true, ""),
+    eop.cfg_field("HOST", #cfgStr, true, ""),
+  ];
+  cfg_ok = match eop.bind_config(specs, env_lines) {
+    (#missingConfig(_) | #invalidBool(_, _) | #invalidInt(_, _) | #intOutOfRange(_, _, _, _)) -> false,
+    cfg -> cfg.bound_count == 7
+      && (eop.cfg_get_str(cfg, "HOST") else #notFound -> "" else #typeMismatch -> "") == "localhost"
+      && (eop.cfg_get_str(cfg, "NAME") else #notFound -> "" else #typeMismatch -> "") == "café"
+      && (eop.cfg_get_str(cfg, "CITY") else #notFound -> "" else #typeMismatch -> "") == "Zürich"
+      && (eop.cfg_get_str(cfg, "URL") else #notFound -> "" else #typeMismatch -> "") == "https://a?x=1"
+      && (eop.cfg_get_int(cfg, "PORT") else #notFound -> 0 else #typeMismatch -> 0) == 8080
+      && (eop.cfg_get_int(cfg, "WORKERS") else #notFound -> 0 else #typeMismatch -> 0) == 4
+      && (eop.cfg_get_bool(cfg, "TLS") else #notFound -> false else #typeMismatch -> false),
+  };
+  c_miss = match eop.bind_config(specs, eop.parse_config_env([("PORT", "8080")])) {
+    #missingConfig(_) -> true,
+    _ -> false,
+  };
+  c_bool = match eop.bind_config(
+    specs,
+    eop.parse_config_env([("HOST", "h"), ("PORT", "80"), ("TLS", "maybe")]),
+  ) {
+    #invalidBool(_, _) -> true,
+    _ -> false,
+  };
+  c_int = match eop.bind_config(specs, eop.parse_config_env([("HOST", "h"), ("PORT", "abc")])) {
+    #invalidInt(_, _) -> true,
+    _ -> false,
+  };
+  c_rng = match eop.bind_config(specs, eop.parse_config_env([("HOST", "h"), ("PORT", "70000")])) {
+    #intOutOfRange(_, _, _, _) -> true,
+    _ -> false,
+  };
+  cfg_ok && c_miss && c_bool && c_int && c_rng
+}
+
+/// Verifies composable `TestAspect` composition, flaky retry execution, and timeout budgets.
+local check_eop_test_aspects() -> bool {
+  asps: [eop.TestAspect] = [
+    #timeout(budget_ms: 5000),
+    #repeatN(count: 2),
+    #flakyRetry(max_retries: 2),
+    #seeded(seed: 42),
+    #hostileClockBackwards(jump_ms: 50),
+    #hostileConstRng(val: 9),
+  ];
+  cfg = eop.test_aspects_compose(asps);
+  run_pass = eop.test_aspect_run(
+    [#repeatN(count: 2), #flakyRetry(max_retries: 2), #seeded(seed: 7)],
+    (_clk, _rng, att) -> att >= 2,
+  );
+  run_fail = eop.test_aspect_run([#flakyRetry(max_retries: 1)], (_clk, _rng, att) -> att >= 2);
+  run_to_ok = eop.test_aspect_run([#timeout(budget_ms: 3), #repeatN(count: 3)], (_c, _r, _a) -> true);
+  run_to_hit = eop.test_aspect_run([#timeout(budget_ms: 2), #repeatN(count: 5)], (_c, _r, _a) -> true);
+  cfg.timeout_ms == 5000
+    && cfg.repeat_count == 2
+    && cfg.flaky_retries == 2
+    && cfg.has_seed
+    && cfg.seed == 42
+    && cfg.clock_backwards_ms == 50
+    && cfg.hostile_const_rng
+    && cfg.const_rng_val == 9
+    && run_pass.passed
+    && !run_pass.timed_out
+    && run_pass.retries_used == 4
+    && !run_fail.passed
+    && run_to_ok.passed
+    && !run_to_ok.timed_out
+    && run_to_ok.runs == 3
+    && !run_to_hit.passed
+    && run_to_hit.timed_out
+    && run_to_hit.runs == 2
+}
+
+/// Verifies instant 24h virtual clock advance, tie-breaking, hang detection, seeded RNG, and aspects.
+case_eop_test_clock_random_and_aspects() -> bool {
+  c0 = eop.test_clock_new(0);
+  (c1, id0) = eop.test_clock_schedule_after(c0, 1000, 10);
+  (c2, id1) = eop.test_clock_schedule_after(c1, 500, 20);
+  (c3, id2) = eop.test_clock_schedule_after(c2, 500, 30);
+  (c4, _id3) = eop.test_clock_schedule_after(c3, 86400000, 40);
+  prog_ok = match eop.test_clock_detect_hang(c4) { #progressing(ms) -> ms == 500, _ -> false };
+  peek_ok = (eop.test_clock_peek_next_ms(c4) else #none -> 0) == 500;
+  (c5, f1) = eop.test_clock_adjust(c4, 600);
+  ord1 = f1.len == 2
+    && timer_id_at(f1, 0) == id1
+    && timer_id_at(f1, 1) == id2
+    && eop.test_clock_pending(c5) == 2;
+  (c6, f2) = eop.test_clock_adjust(c5, 86400000);
+  ord2 = eop.test_clock_now(c6) == 86400600
+    && f2.len == 2
+    && timer_id_at(f2, 0) == id0
+    && eop.test_clock_pending(c6) == 0
+    && eop.test_clock_detect_hang(c6) is #idle;
+  c_wait = eop.test_clock_add_waiter(eop.test_clock_add_waiter(c6));
+  hang_ok = match eop.test_clock_detect_hang(c_wait) { #clockHang(w) -> w == 2, _ -> false };
+  unhang_ok = eop.test_clock_detect_hang(
+    eop.test_clock_release_waiter(eop.test_clock_release_waiter(c_wait)),
+  ) is #idle;
+  back_ok = eop.test_clock_hostile_backwards(c6, 1000) == 86399600
+    && eop.test_clock_hostile_backwards(eop.test_clock_new(50), 200) == 0;
+  (r1a, v1a) = eop.test_random_next_int(eop.test_random_new(12345));
+  (r1b, v1b) = eop.test_random_next_int(eop.test_random_new(12345));
+  (_, v2) = eop.test_random_next_int(eop.test_random_new(54321));
+  (_, vr) = eop.test_random_next_range(r1a, 10, 20);
+  (_, vs) = eop.test_random_next_int(eop.test_random_split(r1b, 3));
+  (rc1, vc1) = eop.test_random_next_int(eop.test_random_const(7));
+  (_, vc2) = eop.test_random_next_int(rc1);
+  rng_ok = v1a == v1b && v1a != v2 && v1a != vs && vr >= 10 && vr < 20 && vc1 == 7 && vc2 == 7;
+  prog_ok && peek_ok && ord1 && ord2 && hang_ok && unhang_ok && back_ok && rng_ok && check_eop_test_aspects()
+}
+
+/// Verifies geometric Bentley-Saxe `<= log2(N) + 1` run counts across decreasing batches/drains and
+/// multi-repeat `#hostileClockBackwards` headroom (`init_now = jump * repeat * (retries + 1)`).
+case_eop_clock_bentley_saxe_and_backwards() -> bool {
+  run_back = eop.test_aspect_run(
+    [#repeatN(count: 2), #flakyRetry(max_retries: 2), #hostileClockBackwards(jump_ms: 50)],
+    (clk, _r, att) -> eop.test_clock_now(clk) >= 50 && att == 2,
+  );
+  c_bs = loop j {
+    initial .clk = eop.test_clock_new(0);
+    while j < 32;
+    sz = 65 - j * 2;
+    c_b = loop k {
+      initial .c = clk;
+      while k < sz;
+      c' = eop.test_clock_schedule_at(c, if k == 0 then 0 else if k == 1 then 1 else 200, j * 100 + k)[0];
+    }.c;
+    clk' = eop.test_clock_adjust(c_b, 0)[0];
+  }.clk;
+  (c_dr, fired_dr) = eop.test_clock_adjust(c_bs, 1);
+  run_back.passed
+    && run_back.retries_used == 4
+    && c_bs.pending.len == 0
+    && c_bs.runs.len >= 1
+    && c_bs.runs.len <= 11
+    && fired_dr.len == 32
+    && c_dr.runs.len >= 1
+    && c_dr.runs.len <= 11
+    && c_dr.live_sorted == 1024
+}

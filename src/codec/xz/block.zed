@@ -1,9 +1,9 @@
 // `.xz` v1.0.4 block, index, and stream-footer decoder (`libzed::codec::xz::block`, `PortCaps = []`).
 //
-// Parses `.xz` block headers (CRC-32, optional compressed/uncompressed VLIs, single LZMA2 filter
-// `0x21` with validated dictionary property `<= 40`, zero header padding), decodes LZMA2 payloads,
-// verifies block padding and integrity checks, and validates the stream index, footer CRC-32,
-// backward size, stream flags, `"YZ"` magic, and trailing 4-byte zero stream padding. Zero cycles.
+// Parses `.xz` block headers (CRC-32, optional compressed/uncompressed VLIs, single LZMA2 filter `0x21` with
+// validated dictionary property `<= 40`, zero header padding), decodes LZMA2 payloads, verifies block padding
+// and integrity checks, and validates the stream index, footer CRC-32, backward size, stream flags, `"YZ"`
+// magic, and trailing 4-byte zero stream padding. Zero cycles.
 
 import src.codec.crc.{codec_get_u8, codec_u32_le, crc32_ieee_slice};
 
@@ -22,9 +22,9 @@ local xz_read_opt_vli(data: [int], pos: int[0..], h_lim: int[0..], present: bool
 
 /// Parses and validates an `.xz` block header of length `hdr_len` starting at `pos`.
 ///
-/// Checks header CRC-32, single-filter LZMA2 descriptor (`id = 0x21`, `prop_size = 1`,
-/// `dict_prop <= 40`), zero reserved flags, and zero header padding. Returns
-/// `(opt_decl_comp, opt_decl_uncomp)` or `#badXz` / `#corruptChecksum`.
+/// Checks header CRC-32, single-filter LZMA2 descriptor (`id = 0x21`, `prop_size = 1`, `dict_prop <= 40`),
+/// zero reserved flags, and zero header padding. Returns `(opt_decl_comp, opt_decl_uncomp)` or `#badXz` /
+/// `#corruptChecksum`.
 local xz_parse_block_header(data: [int], pos: int[0..], hdr_len: int[0..]) -> (
   int[0..] | #none,
   int[0..] | #none,
@@ -160,9 +160,9 @@ local xz_verify_index_records(data: [int], start: int[0..], unpads: [int], uncom
 
 /// Validates the `.xz` stream index, 12-byte stream footer, and trailing 4-byte zero padding.
 ///
-/// Checks record count, every `(unpadded, uncompressed)` pair, index zero-padding + CRC-32,
-/// footer CRC-32 + backward size + stream flags + `"YZ"` (`89, 90`) magic, and returns the byte
-/// offset of the next concatenated `.xz` stream (or `data.len`).
+/// Checks record count, every `(unpadded, uncompressed)` pair, index zero-padding + CRC-32, footer CRC-32 +
+/// backward size + stream flags + `"YZ"` (`89, 90`) magic, and returns the byte offset of the next
+/// concatenated `.xz` stream (or `data.len`).
 xz_verify_index_and_footer(
   data: [int],
   idx_start: int[0..],

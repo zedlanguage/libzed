@@ -1,9 +1,9 @@
 // Mersenne-prime (`2^61 - 1`) rolling prefix hashes and bounded Optimal String Alignment
 // (Damerau-Levenshtein) edit distance (`libzed::core::intern::spelling`, `PortCaps = []`).
 //
-// Isolated as a pure array-level submodule so `src.core.intern` stays modular and cycle-free.
-// Rolling hashes enable `O(1)` substring and single-deletion queries; the bounded OSA distance
-// uses a three-row rolling DP (`prev2`, `prev1`, `cur`) in `O(la * lb)` time and `O(lb)` space.
+// Isolated as a pure array-level submodule so `src.core.intern` stays modular and cycle-free. Rolling hashes
+// enable `O(1)` substring and single-deletion queries; the bounded OSA distance uses a three-row rolling DP
+// (`prev2`, `prev1`, `cur`) in `O(la * lb)` time and `O(lb)` space.
 
 // --- Mersenne-Prime (`2^61 - 1`) Modular Arithmetic ---
 
@@ -105,8 +105,8 @@ local dl_step_row(a: [int], b: [int], i: int[1..], prev2: [int], prev1: [int], c
   }.cur
 }
 
-/// Computes bounded Optimal String Alignment (Damerau-Levenshtein) edit distance between `a`
-/// and `b` (insert, delete, substitute, adjacent transposition).
+/// Computes bounded Optimal String Alignment (Damerau-Levenshtein) edit distance between `a` and `b` (insert,
+/// delete, substitute, adjacent transposition).
 ///
 /// Returns `max_dist + 1` whenever the true distance exceeds `max_dist`.
 damerau_levenshtein_impl(a: [int], b: [int], max_dist: int) -> int {

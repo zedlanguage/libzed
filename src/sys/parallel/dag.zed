@@ -1,17 +1,15 @@
-// Deterministic Kahn level-synchronized DAG wave scheduling (`src.sys.parallel.dag`,
-// `PortCaps = []`).
+// Deterministic Kahn level-synchronized DAG wave scheduling (`src.sys.parallel.dag`, `PortCaps = []`).
 //
-// Imported by the public `src.sys.parallel` facade. Computes per-node in-degrees and
-// peels zero-in-degree frontiers level-by-level in `O(V + E)` time, using
-// `else #outOfBounds -> []` on `.set(...)` so Perceus preserves unique `RC = 1`
-// in-place buffer updates.
+// Imported by the public `src.sys.parallel` facade. Computes per-node in-degrees and peels zero-in-degree
+// frontiers level-by-level in `O(V + E)` time, using `else #outOfBounds -> []` on `.set(...)` so Perceus
+// preserves unique `RC = 1` in-place buffer updates.
 
 import src.algo.graph.{DiGraph, digraph_node_count, digraph_out_neighbors};
 
 import src.core.ds.{fill_ints};
 
-/// Bounds-checked in-place integer array update preserving Perceus `RC = 1` reuse
-/// via `else #outOfBounds -> []`.
+/// Bounds-checked in-place integer array update preserving Perceus `RC = 1` reuse via
+/// `else #outOfBounds -> []`.
 local par_set_int(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len {
   xs.set(idx, val) else #outOfBounds -> []
 } else { xs };
@@ -42,12 +40,14 @@ local collect_zero_indegree(indeg: [int], n: int) -> [int] = loop {
   initial u = 0;
   initial .fr: [int] = [];
   while u < n;
-  fr' = if (indeg[u] else #outOfBounds -> 1) == 0 { fr.push(u) } else { fr };
+  if (indeg[u] else #outOfBounds -> 1) == 0 {
+    fr' = fr.push(u);
+  };
   u' = u + 1;
 }.fr;
 
-/// Peels one ready `frontier` wave by decrementing every successor's remaining in-degree
-/// and collecting newly unblocked nodes into `(next_deg, next_frontier)`.
+/// Peels one ready `frontier` wave by decrementing every successor's remaining in-degree and collecting newly
+/// unblocked nodes into `(next_deg, next_frontier)`.
 local peel_dag_frontier(g: DiGraph, n: int, frontier: [int], deg: [int]) -> ([int], [int]) {
   pass = loop {
     initial i = 0;
@@ -79,8 +79,8 @@ local peel_dag_frontier(g: DiGraph, n: int, frontier: [int], deg: [int]) -> ([in
   (pass.d, pass.nxt)
 }
 
-/// Groups an acyclic `DiGraph` into level-synchronized waves where wave `k` depends
-/// solely on waves `< k`, returning `(waves, scheduled_count)` or `#cyclic`.
+/// Groups an acyclic `DiGraph` into level-synchronized waves where wave `k` depends solely on waves `< k`,
+/// returning `(waves, scheduled_count)` or `#cyclic`.
 schedule_dag_waves_core(g: DiGraph) -> ([[int]], int) | #cyclic {
   n = digraph_node_count(g);
   indeg0 = compute_indegrees(g, n);

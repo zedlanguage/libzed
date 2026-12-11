@@ -1,9 +1,9 @@
-// UTF-8 byte boundary validation, source spans, `O(log L)` line/column indices, immutable
-// source maps, and pure integer/ASCII text utilities (`libzed::text::text`, `PortCaps = []`).
+// UTF-8 byte boundary validation, source spans, `O(log L)` line/column indices, immutable source maps, and
+// pure integer/ASCII text utilities (`libzed::text::text`, `PortCaps = []`).
 //
-// Public facade exporting all `Span`, `LineCol`, `LineIndex`, `SourceFile`, and `SourceMap`
-// types alongside ASCII, decimal/hex, slice, and RFC 3629 UTF-8 helpers delegated to
-// `src.text.text.{ascii,utf8_slices}`. Pure, zero global state, zero-alloc binary search.
+// Public facade exporting all `Span`, `LineCol`, `LineIndex`, `SourceFile`, and `SourceMap` types alongside
+// ASCII, decimal/hex, slice, and RFC 3629 UTF-8 helpers delegated to `src.text.text.{ascii,utf8_slices}`.
+// Pure, zero global state, zero-alloc binary search.
 
 import src.core.brand.{
   ByteOff,
@@ -95,7 +95,7 @@ ascii_to_lower(b: int) -> int = ascii_fold_lower(b);
 ascii_to_upper(b: int) -> int = ascii_fold_upper(b);
 
 /// Decodes one ASCII hex digit to `0..=15`, or returns `#invalidHex`.
-ascii_hex_val(b: int) -> int | #invalidHex = ascii_decode_hex_val(b);
+ascii_hex_val(b: int) -> int[0..=15] | #invalidHex = ascii_decode_hex_val(b);
 
 /// Converts a printable ASCII byte (or TAB/LF/CR) to a 1-byte `Utf8String`, else `"?"`.
 ascii_byte_str(b: int) -> Utf8String = ascii_format_byte(b);
@@ -160,8 +160,8 @@ utf8_is_cont(b: int) -> bool = utf8_check_cont(b);
 /// Returns expected UTF-8 sequence length (`1..=4`) from lead byte `b`, or `0` if invalid.
 utf8_lead_len(b: int) -> int[0..=4] = utf8_check_lead_len(b);
 
-/// Validates strict RFC 3629 UTF-8 (rejects overlongs, UTF-16 surrogates, `> U+10FFFF`).
-/// Returns `#ok` or `#badUtf8(at: byte_offset)`.
+/// Validates strict RFC 3629 UTF-8 (rejects overlongs, UTF-16 surrogates, `> U+10FFFF`). Returns `#ok` or
+/// `#badUtf8(at: byte_offset)`.
 utf8_validate_u8(bs: [int]) -> #ok | #badUtf8(at: int) = utf8_validate_slice(bs);
 
 /// Largest valid UTF-8 character boundary `<= idx` (`O(1)`, at most 3 steps).
@@ -171,7 +171,7 @@ utf8_floor_boundary(bs: [int], idx: int) -> int = utf8_floor_at(bs, idx);
 utf8_ceil_boundary(bs: [int], idx: int) -> int = utf8_ceil_at(bs, idx);
 
 /// Counts UTF-8 Unicode scalar values in clamped `bs[lo..hi]` (`O(hi - lo)`).
-utf8_scalar_count_range(bs: [int], lo: int, hi: int) -> int = utf8_count_scalars(bs, lo, hi);
+utf8_scalar_count_range(bs: [int], lo: int, hi: int) -> int[0..] = utf8_count_scalars(bs, lo, hi);
 
 // --- Spans, O(log L) LineIndex, and SourceMap ---
 
@@ -186,7 +186,7 @@ span_new(file: FileIdx, start: int, end: int) -> Span {
 }
 
 /// Returns the byte length `end - start` of `sp` (saturated at `0`).
-span_len(sp: Span) -> int = sat_sub(byte_off_raw(sp.end), byte_off_raw(sp.start));
+span_len(sp: Span) -> int[0..] = max(0, byte_off_raw(sp.end) - byte_off_raw(sp.start));
 
 /// Returns `true` when `sp` is zero-width (`span_len(sp) == 0`).
 span_is_empty(sp: Span) -> bool = span_len(sp) == 0;
@@ -227,7 +227,7 @@ struct LineIndex { local _tag: #lineIndex = #lineIndex, line_starts: [int], byte
 line_index_build(bs: [int]) -> LineIndex = LineIndex(line_starts: line_starts_build(bs), byte_len: bs.len);
 
 /// Returns the total number of lines tracked by `idx` (always `>= 1` for built indices).
-line_index_line_count(idx: LineIndex) -> int = idx.line_starts.len;
+line_index_line_count(idx: LineIndex) -> int[0..] = idx.line_starts.len;
 
 /// Locates 0-based `LineIdx` containing byte `offset` in `O(log L)` zero-alloc binary search.
 line_index_line_at(idx: LineIndex, offset: int) -> LineIdx {
@@ -257,7 +257,7 @@ struct SourceMap { local _tag: #sourceMap = #sourceMap, files: [SourceFile] }
 source_map_new() -> SourceMap = SourceMap(files: []);
 
 /// Returns the number of registered files in `sm`.
-source_map_len(sm: SourceMap) -> int = sm.files.len;
+source_map_len(sm: SourceMap) -> int[0..] = sm.files.len;
 
 /// Registers a new source file (`name`, `content`), returning `(updated_map, FileIdx)`.
 source_map_add(sm: SourceMap, name: Utf8String, content: [int]) -> (SourceMap, FileIdx) {

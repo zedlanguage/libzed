@@ -1,9 +1,9 @@
 // Pure-Zed canonical bzip2 (`BZh9`) encoder and facade (`libzed::codec::bzip2`, `PortCaps = []`).
 //
-// Emits spec-exact `BZh9` streams (RLE1 + `O(N log N)` prefix-doubling cyclic BWT + MTF +
-// bijective base-2 RLE2 + Kraft-balanced canonical Huffman + MSB CRC-32) and exposes default-cap
-// bzip2 decoding via `src.codec.bzip2_dec`. Heavy transform and encoding stages live in
-// `src.codec.bzip2.{transform,encode}` with zero import cycles.
+// Emits spec-exact `BZh9` streams (RLE1 + `O(N log N)` prefix-doubling cyclic BWT + MTF + bijective base-2
+// RLE2 + Kraft-balanced canonical Huffman + MSB CRC-32) and exposes default-cap bzip2 decoding via
+// `src.codec.bzip2_dec`. Heavy transform and encoding stages live in `src.codec.bzip2.{transform,encode}`
+// with zero import cycles.
 
 import src.codec.bzip2.encode.{bz2_encode_raw};
 

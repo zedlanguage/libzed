@@ -1,9 +1,9 @@
-// Reverse-mode VJP tape validation, backward cotangent propagation, and hierarchical
-// layout coalescing / GF(2) swizzle kernels (`libzed::math::tensor_ad::vjp`, `PortCaps = []`).
+// Reverse-mode VJP tape validation, backward cotangent propagation, and hierarchical layout coalescing /
+// GF(2) swizzle kernels (`libzed::math::tensor_ad::vjp`, `PortCaps = []`).
 //
-// Isolated as a pure array-level submodule so `src.math.tensor_ad` remains cycle-free and
-// well under the 500 LOC / 80 LOC-per-function budgets. Every `.set` uses `-> []` after
-// bounds checks to retain Perceus `RC = 1` in-place updates.
+// Isolated as a pure array-level submodule so `src.math.tensor_ad` remains cycle-free and well under the 500
+// LOC / 80 LOC-per-function budgets. Every `.set` uses `-> []` after bounds checks to retain Perceus `RC = 1`
+// in-place updates.
 
 import src.math.num.{f64_is_nan};
 
@@ -45,8 +45,8 @@ swizzle_valid_raw(bits: int, base: int, shift: int) -> bool = bits >= 0
 swizzle_eval_raw(bits: int, base: int, shift: int, addr: int) -> int
   | #invalidSwizzle = if !swizzle_valid_raw(bits, base, shift) || addr < 0 { #invalidSwizzle } else if bits
   == 0 { addr } else {
-  // Non-overlapping source `[base+shift, base+shift+bits)` and target `[base, base+bits)`
-  // bitfields guarantee that XOR is a strict involution (`swizzle(swizzle(x)) == x`).
+  // Non-overlapping source `[base+shift, base+shift+bits)` and target `[base, base+bits)` bitfields guarantee
+  // that XOR is a strict involution (`swizzle(swizzle(x)) == x`).
   src_div = tad_pow2(base + shift);
   dst_mul = tad_pow2(base);
   mask = tad_pow2(bits) - 1;
@@ -105,8 +105,8 @@ layout_coalesce_raw(shape: [int], strides: [int]) -> ([int], [int]) = if shape.l
 
 // --- Reverse-Mode VJP Tape Validation and Backward Pass ---
 
-/// Validates tape parallel-array lengths, opcode range (`0..=7`), and strict topological
-/// parent ordering (`0 <= parent < i`) for all nodes `0..=out_id`.
+/// Validates tape parallel-array lengths, opcode range (`0..=7`), and strict topological parent ordering
+/// (`0 <= parent < i`) for all nodes `0..=out_id`.
 local ad_tape_validate(
   ops: [int],
   arg_a: [int],
@@ -193,8 +193,8 @@ local ad_vjp_step_node(
   },
 };
 
-/// Executes the `O(|tape|)` reverse-mode VJP sweep starting from `out_id` seeded with
-/// `seed_cotangent`, returning `#invalidTape` or `#notDifferentiable` fail-closed.
+/// Executes the `O(|tape|)` reverse-mode VJP sweep starting from `out_id` seeded with `seed_cotangent`,
+/// returning `#invalidTape` or `#notDifferentiable` fail-closed.
 ad_tape_vjp_reverse_raw(
   ops: [int],
   arg_a: [int],

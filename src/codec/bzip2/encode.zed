@@ -1,8 +1,8 @@
 // Canonical `BZh9` bitstream emitter and block framing (`libzed::codec::bzip2::encode`).
 //
-// Implements MSB-first bit-writer primitives on raw `(out, buf, cnt)` tuples, 16x16 active-byte
-// bitmap emission, Kraft-balanced canonical Huffman tables and codeword emission, 512-byte block
-// framing, and rolling combined MSB CRC-32 EOS trailers. Pure (`PortCaps = []`), zero cycles.
+// Implements MSB-first bit-writer primitives on raw `(out, buf, cnt)` tuples, 16x16 active-byte bitmap
+// emission, Kraft-balanced canonical Huffman tables and codeword emission, 512-byte block framing, and
+// rolling combined MSB CRC-32 EOS trailers. Pure (`PortCaps = []`), zero cycles.
 
 import src.codec.bzip2.transform.{bz_bwt_forward, bz_mtf_rle2, bz_rle1_encode};
 
@@ -82,8 +82,8 @@ local bz_emit_in_use_raw(out: [int], buf: int, cnt: int, used: [int]) -> ([int],
 
 /// Emits two identical delta-coded Kraft-balanced Huffman length tables for `alpha_size` symbols.
 ///
-/// The first `short_cnt` symbols receive length `k_bits - 1` and the rest receive length `k_bits`,
-/// yielding a complete prefix tree (`short_cnt * 2^(1-k) + (alpha_size - short_cnt) * 2^(-k) = 1`).
+/// The first `short_cnt` symbols receive length `k_bits - 1` and the rest receive length `k_bits`, yielding a
+/// complete prefix tree (`short_cnt * 2^(1-k) + (alpha_size - short_cnt) * 2^(-k) = 1`).
 local bz_emit_huff_tables_raw(bw_in: ([int], int, int), alpha_size: int, k_bits: int, short_cnt: int) -> (
   [int],
   int,
@@ -114,8 +114,8 @@ local bz_emit_huff_tables_raw(bw_in: ([int], int, int), alpha_size: int, k_bits:
 
 /// Emits canonical MSB-first Huffman codewords for every symbol in `syms`.
 ///
-/// Symbols `< short_cnt` take `(k_bits - 1)`-bit codeword `s`; remaining symbols take `k_bits`-bit
-/// codeword `short_cnt * 2 + (s - short_cnt)`.
+/// Symbols `< short_cnt` take `(k_bits - 1)`-bit codeword `s`; remaining symbols take `k_bits`-bit codeword
+/// `short_cnt * 2 + (s - short_cnt)`.
 local bz_emit_huff_syms_raw(bw_in: ([int], int, int), syms: [int], k_bits: int, short_cnt: int) -> (
   [int],
   int,
@@ -133,8 +133,8 @@ local bz_emit_huff_syms_raw(bw_in: ([int], int, int), syms: [int], k_bits: int, 
 
 /// Encodes one raw payload chunk as a complete bzip2 block and returns `(next_bw, block_crc)`.
 ///
-/// Pipeline: MSB CRC-32 -> RLE1 -> cyclic forward BWT -> MTF/RLE2 -> block magic/header ->
-/// 16x16 bitmap -> 2-table selectors -> delta Huffman tables -> canonical Huffman payload.
+/// Pipeline: MSB CRC-32 -> RLE1 -> cyclic forward BWT -> MTF/RLE2 -> block magic/header -> 16x16 bitmap ->
+/// 2-table selectors -> delta Huffman tables -> canonical Huffman payload.
 local bz_emit_block_raw(bw: ([int], int, int), chunk: [int]) -> (([int], int, int), int) {
   bcrc = crc32_msb(chunk);
   rle = bz_rle1_encode(chunk);

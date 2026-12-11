@@ -1,8 +1,8 @@
-// Strictly iterative Tarjan Strongly Connected Components (`O(V + E)`) and Bourdoncle
-// Weak Topological Ordering (WTO) kernels (`libzed::algo::graph::scc`, `PortCaps = []`).
+// Strictly iterative Tarjan Strongly Connected Components (`O(V + E)`) and Bourdoncle Weak Topological
+// Ordering (WTO) kernels (`libzed::algo::graph::scc`, `PortCaps = []`).
 //
-// Uses explicit heap stacks with zero native recursion so deep graphs never overflow the
-// call stack. Returns primitive/array tuples so `src.algo.graph` remains a clean cycle-free facade.
+// Uses explicit heap stacks with zero native recursion so deep graphs never overflow the call stack. Returns
+// primitive/array tuples so `src.algo.graph` remains a clean cycle-free facade.
 
 import src.algo.graph.csr.{
   csr_dfs_orders_raw,
@@ -78,8 +78,26 @@ local tarjan_step_stacks(
   (next_u, next_e)
 }
 
-/// Explores all vertices reachable from unvisited `root` via iterative Tarjan DFS, updating
-/// shared discovery, lowlink, stack, and packed SCC output arrays in-place.
+/// Computes the next `low` array for one iterative Tarjan DFS step (`RC = 1` in-place update).
+local tarjan_next_low(
+  low: [int],
+  u: int,
+  v: int,
+  v_unseen: bool,
+  v_on: bool,
+  has_edge: bool,
+  top_i: int,
+  timer: int,
+  lu: int,
+  v_disc: int,
+  parent: int,
+  lp: int,
+) -> [int] = if v_unseen { set_int_in_bounds(low, v, timer) } else if v_on {
+  set_int_in_bounds(low, u, min(lu, v_disc))
+} else if !has_edge && top_i > 0 { set_int_in_bounds(low, parent, min(lp, lu)) } else { low };
+
+/// Explores all vertices reachable from unvisited `root` via iterative Tarjan DFS, updating shared discovery,
+/// lowlink, stack, and packed SCC output arrays in-place.
 local tarjan_explore_root(
   offsets: [int],
   targets: [int],
@@ -97,10 +115,9 @@ local tarjan_explore_root(
   d0 = set_int_in_bounds(disc_in, root, timer0);
   l0 = set_int_in_bounds(low_in, root, timer0);
   os0 = set_bool_in_bounds(on_stack_in, root, true);
-  r_lo = offsets[root] else #outOfBounds -> 0;
   res = loop {
     initial dfs_u = [root];
-    initial dfs_e = [r_lo];
+    initial dfs_e = [offsets[root] else #outOfBounds -> 0];
     initial .timer = timer0 + 1;
     initial .disc = d0;
     initial .low = l0;
@@ -111,42 +128,38 @@ local tarjan_explore_root(
     initial .comp_nodes = comp_nodes_in;
     initial .comp_count = comp_count_in;
     while dfs_u.len > 0;
-    // Inspect top frame `(u, ei)` and classify the current edge `(u -> v)` if any remain.
     top_i = dfs_u.len - 1;
     u = dfs_u[top_i] else #outOfBounds -> 0;
     ei = dfs_e[top_i] else #outOfBounds -> 0;
-    hi = offsets[u + 1] else #outOfBounds -> ei;
-    has_edge = ei < hi;
+    has_edge = ei < (offsets[u + 1] else #outOfBounds -> ei);
     v = if has_edge { targets[ei] else #outOfBounds -> 0 } else { 0 };
     v_disc = if has_edge { disc[v] else #outOfBounds -> -1 } else { -1 };
     v_unseen = has_edge && v_disc < 0;
     v_on = has_edge && !v_unseen && (on_stack[v] else #outOfBounds -> false);
     du = disc[u] else #outOfBounds -> 0;
     lu = low[u] else #outOfBounds -> 0;
-    // Parent frame on the explicit stack receives `low[u]` propagation when `u` finishes.
     parent = if !has_edge && top_i > 0 { dfs_u[top_i - 1] else #outOfBounds -> 0 } else { 0 };
     lp = if !has_edge && top_i > 0 { low[parent] else #outOfBounds -> 0 } else { 0 };
-    // When `u` finishes with `low[u] == disc[u]`, pop its complete SCC from `t_stack`.
     finish_scc = !has_edge && lu == du;
     popped = if finish_scc { tarjan_pop_scc(t_stack, on_stack, comp_of, comp_nodes, u, comp_count) } else {
       (t_stack, on_stack, comp_of, comp_nodes)
     };
     stacks = tarjan_step_stacks(offsets, dfs_u, dfs_e, top_i, ei, v, has_edge, v_unseen);
-    // Lowlink update: init `low[v]` on tree edge, tighten on back-edge, propagate to parent on pop.
-    next_low = if v_unseen { set_int_in_bounds(low, v, timer) } else if v_on {
-      set_int_in_bounds(low, u, min(lu, v_disc))
-    } else if !has_edge && top_i > 0 { set_int_in_bounds(low, parent, min(lp, lu)) } else { low };
     dfs_u' = stacks[0];
     dfs_e' = stacks[1];
-    timer' = if v_unseen { timer + 1 } else { timer };
-    disc' = if v_unseen { set_int_in_bounds(disc, v, timer) } else { disc };
-    low' = next_low;
+    if v_unseen {
+      timer' = timer + 1;
+      disc' = set_int_in_bounds(disc, v, timer);
+    };
+    low' = tarjan_next_low(low, u, v, v_unseen, v_on, has_edge, top_i, timer, lu, v_disc, parent, lp);
     on_stack' = if v_unseen { set_bool_in_bounds(popped[1], v, true) } else { popped[1] };
     t_stack' = if v_unseen { popped[0].push(v) } else { popped[0] };
     comp_of' = popped[2];
     comp_nodes' = popped[3];
-    comp_offsets' = if finish_scc { comp_offsets.push(popped[3].len) } else { comp_offsets };
-    comp_count' = if finish_scc { comp_count + 1 } else { comp_count };
+    if finish_scc {
+      comp_offsets' = comp_offsets.push(popped[3].len);
+      comp_count' = comp_count + 1;
+    };
   };
   (
     res.timer,
@@ -213,8 +226,8 @@ tarjan_scc_raw(n: int[0..], offsets: [int], targets: [int]) -> ([int], [int], [i
 
 // --- Iterative Bourdoncle Weak Topological Ordering (WTO) Helpers ---
 
-/// Picks the earliest DFS-preorder vertex inside nontrivial SCC `nodes` as the Bourdoncle head
-/// and returns `(head, remaining_body_nodes)`.
+/// Picks the earliest DFS-preorder vertex inside nontrivial SCC `nodes` as the Bourdoncle head and returns
+/// `(head, remaining_body_nodes)`.
 local wto_split_head(nodes: [int], pre_rank: [int], inf_rank: int) -> (int, [int]) {
   // Scan `nodes` for the vertex minimizing DFS preorder rank (`pre_rank[v]`).
   best0 = nodes[0] else #outOfBounds -> 0;
@@ -226,8 +239,10 @@ local wto_split_head(nodes: [int], pre_rank: [int], inf_rank: int) -> (int, [int
     while j < nodes.len;
     cand = nodes[j] else #outOfBounds -> 0;
     cr = pre_rank[cand] else #outOfBounds -> inf_rank;
-    best' = if cr < best_r { cand } else { best };
-    best_r' = min(cr, best_r);
+    if cr < best_r {
+      best' = cand;
+      best_r' = cr;
+    };
     j' = j + 1;
   }.best;
   // Filter out `head` to form the remaining component body for recursive WTO decomposition.
@@ -236,7 +251,9 @@ local wto_split_head(nodes: [int], pre_rank: [int], inf_rank: int) -> (int, [int
     initial .bs = [];
     while j < nodes.len;
     x = nodes[j] else #outOfBounds -> 0;
-    bs' = if x != head { bs.push(x) } else { bs };
+    if x != head {
+      bs' = bs.push(x);
+    };
     j' = j + 1;
   }.bs;
   (head, body)

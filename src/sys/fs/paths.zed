@@ -26,7 +26,7 @@ fs_has_os_traversal_u8(bs: [int]) -> bool = if bs.len == 0 { true } else {
     initial .bad = false;
     while i < bs.len && !bad;
     b = bs[i] else #outOfBounds -> 0;
-    if b == 0 || b == 92 {
+    if b is int[0, 92] {
       bad' = true;
     } else if b == 47 {
       bad' = seg_len == 2 && dots == 2;
@@ -34,7 +34,9 @@ fs_has_os_traversal_u8(bs: [int]) -> bool = if bs.len == 0 { true } else {
       dots' = 0;
     } else {
       seg_len' = seg_len + 1;
-      dots' = if b == 46 { dots + 1 } else { dots };
+      if b == 46 {
+        dots' = dots + 1;
+      };
     };
   };
   st.bad || st.seg_len == 2 && st.dots == 2
@@ -58,7 +60,7 @@ fs_u8_path_key(bs: [int]) -> Utf8String {
   join_str(frags, "")
 }
 
-/// Joins non-empty path segments with `'/'` (`47`), prepending `'/'` iff `absolute` is `true`.
+/// Joins non-empty path segments with `'/'` (`47`) in strict `O(N)` time, prepending `'/'` iff `absolute`.
 local join_u8_segments(segs: [[int]], absolute: bool) -> [int] {
   init = init_path_buf(absolute);
   loop {
@@ -67,7 +69,11 @@ local join_u8_segments(segs: [[int]], absolute: bool) -> [int] {
     while i < segs.len;
     seg = segs[i] else #outOfBounds -> fs_empty_u8();
     with_sep = if i > 0 { out.push(47) } else { out };
-    out' = with_sep.concat(seg);
+    out' = loop j {
+      initial .acc = with_sep;
+      while j < seg.len;
+      acc' = acc.push(seg[j] else #outOfBounds -> 0);
+    }.acc;
     i' = i + 1;
   }.out
 }
@@ -85,7 +91,7 @@ fs_normalize_path_u8(raw: [int]) -> [int] | #pathTraversal {
     while i <= raw.len && !escaped;
     at_end = i == raw.len;
     b = if at_end { 47 } else { raw[i] else #outOfBounds -> 0 };
-    if !at_end && (b == 0 || b == 92) {
+    if !at_end && b is int[0, 92] {
       escaped' = true;
     } else if b == 47 {
       slen = i - seg_start;

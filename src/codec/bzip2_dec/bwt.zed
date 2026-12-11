@@ -1,8 +1,8 @@
 // bzip2 symbol decoding, RLE2/MTF, inverse BWT, and RLE1 (`libzed::codec::bzip2_dec::bwt`).
 //
-// Decodes 50-symbol Huffman groups with bijective base-2 RUNA/RUNB zero-runs and MTF expansion
-// into last-column BWT bytes, then performs `O(N)` LF-mapping inverse BWT fused with bzip2 RLE1
-// decoding. Pure (`PortCaps = []`), zero I/O, zero cycle with `src.codec.bzip2_dec`.
+// Decodes 50-symbol Huffman groups with bijective base-2 RUNA/RUNB zero-runs and MTF expansion into
+// last-column BWT bytes, then performs `O(N)` LF-mapping inverse BWT fused with bzip2 RLE1 decoding. Pure
+// (`PortCaps = []`), zero I/O, zero cycle with `src.codec.bzip2_dec`.
 
 import src.codec.bzip2_dec.bits.{bz_decode_sym_raw};
 
@@ -21,8 +21,8 @@ local bz_push_repeat(out: [int], val: int, count: int) -> [int] = loop {
 
 /// Builds the `O(N)` LF-mapping link vector `tt` from the last-column `bwt` and histogram `cftab`.
 ///
-/// Phase 1 computes exclusive cumulative counts (`base[c]`), and Phase 2 links each sorted
-/// first-column slot `p` to the row `i` in `bwt` holding byte `ch`.
+/// Phase 1 computes exclusive cumulative counts (`base[c]`), and Phase 2 links each sorted first-column slot
+/// `p` to the row `i` in `bwt` holding byte `ch`.
 local bz_build_bwt_tt(bwt: [int], cftab: [int]) -> [int] {
   // Phase 1: exclusive prefix sum over byte frequencies gives first-column row offsets.
   base = loop {
@@ -50,8 +50,8 @@ local bz_build_bwt_tt(bwt: [int], cftab: [int]) -> [int] {
 
 /// Runs `O(N)` LF-mapping inverse BWT fused with bzip2 RLE1 decoding (runs of 4 + extra byte).
 ///
-/// Tracks `has_prev` explicitly so no signed sentinel is needed. Rejects out-of-range `orig_ptr`
-/// or a truncated RLE1 repeat byte with `#badBzip2`, and output overflow with `#limitExceeded`.
+/// Tracks `has_prev` explicitly so no signed sentinel is needed. Rejects out-of-range `orig_ptr` or a
+/// truncated RLE1 repeat byte with `#badBzip2`, and output overflow with `#limitExceeded`.
 bz_inv_bwt_and_rle1(bwt: [int], cftab: [int], orig_ptr: int, max_out: int) -> [int]
   | #badBzip2
   | #limitExceeded = if orig_ptr < 0 || orig_ptr >= bwt.len { #badBzip2 } else {
@@ -151,7 +151,7 @@ local bz_apply_nonrun_sym(
   cftab: [int],
   run_len: int,
   block_limit: int[0..],
-) -> ([int], [int], [int], bool, int) {
+) -> ([int], [int], [int], bool, int[0..=2]) {
   eob = seq.len + 1;
   // Flush any accumulated bijective base-2 zero-run of `mtf[0]` before processing `sym`.
   r0 = if run_len >= 0 { run_len } else { 0 };
@@ -181,8 +181,8 @@ local bz_apply_nonrun_sym(
 
 /// Decodes Huffman-coded RUNA/RUNB/MTF symbols into BWT bytes and byte histogram `cftab`.
 ///
-/// Processes symbols in 50-symbol selector groups until the end-of-block symbol (`seq.len + 1`),
-/// enforcing `block_limit` on both RLE2 zero-runs and literal MTF emissions.
+/// Processes symbols in 50-symbol selector groups until the end-of-block symbol (`seq.len + 1`), enforcing
+/// `block_limit` on both RLE2 zero-runs and literal MTF emissions.
 bz_decode_block_syms_raw(
   data: [int],
   pos: int,
@@ -215,7 +215,7 @@ bz_decode_block_syms_raw(
     initial run_len = 0;
     initial run_pow = 1;
     initial done = false;
-    initial .err = 0;
+    initial .err: int[0..=2] = 0;
     while !done && err == 0;
     match bz_decode_group_sym(data, p, b, c, sels, all_counts, all_syms, all_max, sym_idx) {
       #badBzip2 -> {
@@ -249,5 +249,5 @@ bz_decode_block_syms_raw(
       },
     }
   };
-  match st.err { 1 -> #badBzip2, 2 -> #limitExceeded, _ -> (st.p, st.b, st.c, st.bwt, st.cftab) }
+  match st.err { 0 -> (st.p, st.b, st.c, st.bwt, st.cftab), 1 -> #badBzip2, 2 -> #limitExceeded }
 }

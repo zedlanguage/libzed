@@ -89,7 +89,7 @@ local jr_scan_string(bs: [int], start: int) -> int | #badStr = if start >= bs.le
       // Closing double-quote terminates the string cleanly.
       p' = p + 1;
       closed' = true;
-    } else if b < 32 || b > 255 {
+    } else if b is not int[32..=255] {
       // Unescaped control characters (`0x00..=0x1F`) or non-bytes are forbidden.
       err' = true;
     } else if b == 92 {
@@ -129,10 +129,10 @@ local jr_scan_num_tail(bs: [int], p1: int) -> int | #badNum {
     fp -> {
       // Optional exponent (`e`/`E`) with optional sign (`+`/`-`) and >= 1 digit.
       eb = if fp < bs.len { jr_get(bs, fp, 0) } else { 0 };
-      if eb == 101 || eb == 69 {
+      if eb is int[69, 101] {
         s1 = fp + 1;
         sb = if s1 < bs.len { jr_get(bs, s1, 0) } else { 0 };
-        s2 = if sb == 43 || sb == 45 { s1 + 1 } else { s1 };
+        s2 = if sb is int[43, 45] { s1 + 1 } else { s1 };
         if s2 >= bs.len || !is_ascii_digit(jr_get(bs, s2, 0)) { #badNum } else { jr_scan_digits(bs, s2 + 1) }
       } else { fp }
     },

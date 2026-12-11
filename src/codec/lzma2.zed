@@ -1,15 +1,14 @@
 // Pure-Zed LZMA2 + LZMA1 range-coded chunk decoder and canonical LZMA2 encoder facade
 // (`libzed::codec::lzma2`, `PortCaps = []`).
 //
-// Decodes both uncompressed (`0x01`/`0x02`) and full LZMA1 range-coded (`0x80..=0xFF`) chunks
-// matching standard `xz` streams bit-for-bit, and encodes canonical 64 KiB LZMA2 chunk streams.
-// Heavy range-coder, LZMA1 chunk, and LZMA2 framing kernels live in
-// `src.codec.lzma2.{rc,chunk,stream}` with zero import cycles.
+// Decodes both uncompressed (`0x01`/`0x02`) and full LZMA1 range-coded (`0x80..=0xFF`) chunks matching
+// standard `xz` streams bit-for-bit, and encodes canonical 64 KiB LZMA2 chunk streams. Heavy range-coder,
+// LZMA1 chunk, and LZMA2 framing kernels live in `src.codec.lzma2.{rc,chunk,stream}` with zero import cycles.
 
 import src.codec.lzma2.stream.{lzma2_decode_raw, lzma2_encode_chunks_raw};
 
-/// 11-bit adaptive range decoder state; flat `probs` layout:
-/// `0..191 isMatch`, `192..239 isRep`, `240..431 rep0Long`, `432..818 dist`, `819..1846 len`, `1847+ lit`.
+/// 11-bit adaptive range decoder state; flat `probs` layout: `0..191 isMatch`, `192..239 isRep`,
+/// `240..431 rep0Long`, `432..818 dist`, `819..1846 len`, `1847+ lit`.
 struct LzmaRc { data: [int], pos: int, end_pos: int, range: int, code: int, probs: [int] }
 
 /// Decoded LZMA2 stream payload and byte offset immediately past the `0x00` EOP marker.
@@ -40,8 +39,8 @@ struct Lzma2Loop {
 
 /// Decodes an LZMA2 stream (`0x01`/`0x02` stored and `0x80..=0xFF` LZMA1 chunks) up to `max_out`.
 ///
-/// Returns `Lzma2Out(bytes, next_pos)` on success, `#badXz` on malformed control/range-coded data,
-/// or `#limitExceeded` when decompressed length would exceed `max_out`.
+/// Returns `Lzma2Out(bytes, next_pos)` on success, `#badXz` on malformed control/range-coded data, or
+/// `#limitExceeded` when decompressed length would exceed `max_out`.
 lzma2_decode(data: [int], start_pos: int, max_out: int) -> Lzma2Out
   | #badXz
   | #limitExceeded = match lzma2_decode_raw(data, start_pos, max_out) {

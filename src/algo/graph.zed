@@ -1,10 +1,10 @@
-// Flat CSR directed graphs and strictly iterative graph algorithms facade
-// (`libzed::algo::graph`, `PortCaps = []`).
+// Flat CSR directed graphs and strictly iterative graph algorithms facade (`libzed::algo::graph`,
+// `PortCaps = []`).
 //
-// Exports `DiGraph` build/transpose (`O(V + E)`), Kahn min-heap `topo_sort`, iterative Tarjan
-// SCC, Bourdoncle WTO, Cooper-Harvey-Kennedy immediate dominators & dominance frontiers, and
-// canonical BFS shortest directed cycle extraction. Heavy kernels live in
-// `src.algo.graph.{csr,topo,scc,dom,cycle}` while preserving 100% of public types and functions.
+// Exports `DiGraph` build/transpose (`O(V + E)`), Kahn min-heap `topo_sort`, iterative Tarjan SCC, Bourdoncle
+// WTO, Cooper-Harvey-Kennedy immediate dominators & dominance frontiers, and canonical BFS shortest directed
+// cycle extraction. Heavy kernels live in `src.algo.graph.{csr,topo,scc,dom,cycle}` while preserving 100% of
+// public types and functions.
 
 import src.algo.graph.csr.{csr_build_raw, csr_reverse_raw};
 
@@ -140,8 +140,7 @@ dom_frontier(dom: DomResult, v: int) -> [int] = if v < 0 || v + 1 >= dom.df_offs
 
 // --- Canonical Shortest Directed Cycle Extraction (`O(V + E)` BFS) ---
 
-/// Returns `[]` if `g` is acyclic, else the shortest directed cycle starting at the smallest
-/// cyclic vertex.
+/// Returns `[]` if `g` is acyclic, else the shortest directed cycle starting at the smallest cyclic vertex.
 shortest_cycle(g: DiGraph) -> [int] = shortest_cycle_raw(g.node_count, g.offsets, g.targets) test {
   digraph_from_edges(4, [0, 1, 2, 2], [1, 2, 1, 3]) -> [1, 2],
   digraph_from_edges(3, [0, 1], [1, 2]) -> [],

@@ -1,8 +1,7 @@
-// Zero-copy `VfsSlice` byte windows, fail-closed relative path normalization, and `!/`
-// nested container chain splitting (`libzed::vfs::slice`, `PortCaps = []`).
+// Zero-copy `VfsSlice` byte windows, fail-closed relative path normalization, and `!/` nested container chain
+// splitting (`libzed::vfs::slice`, `PortCaps = []`).
 //
-// Provides the foundational zero-copy slice abstraction shared by every VFS view and container
-// resolver:
+// Provides the foundational zero-copy slice abstraction shared by every VFS view and container resolver:
 // - `VfsSlice`: immutable `[offset, offset + len)` window over a shared `[int]` backing buffer.
 // - `vfs_slice_subslice` & `vfs_slice_read_*`: strictly `O(1)`, zero-allocation child views/reads.
 // - `vfs_normalize_vfs_path` & `vfs_normalize_entry_path`: fail-closed POSIX/Windows path guards.
@@ -128,7 +127,7 @@ vfs_slice_read_all(s: VfsSlice, max_bytes: int) -> [int] | #limitExceeded = if s
 // --- Path Normalization & `!/` Nested Chain Splitting ---
 
 /// Returns `true` when ASCII byte `b` is an uppercase (`A-Z`) or lowercase (`a-z`) letter.
-local vfs_is_ascii_alpha(b: int) -> bool = b is int[65..=90] || b is int[97..=122];
+local vfs_is_ascii_alpha(b: int) -> bool = b is int[65..=90, 97..=122];
 
 /// Scans `raw[start..end]` and returns `true` if it contains any colon `:` (58).
 local vfs_seg_has_colon(raw: [int], start: int, end: int) -> bool = loop {
@@ -153,8 +152,8 @@ local vfs_append_seg(out: [int], raw: [int], start: int, end: int) -> [int] {
 
 /// Validates and appends one `/`- or `\`-delimited path component `raw[seg_start..seg_end]`.
 ///
-/// Skips empty and `.` components; rejects `..` traversal, Windows drive prefixes (`C:`), and any
-/// embedded `:` byte with `#unsafeArchivePath`.
+/// Skips empty and `.` components; rejects `..` traversal, Windows drive prefixes (`C:`), and any embedded
+/// `:` byte with `#unsafeArchivePath`.
 local vfs_push_norm_seg(out: [int], raw: [int], seg_start: int, seg_end: int) -> [int] | #unsafeArchivePath {
   slen = seg_end - seg_start;
   if slen == 0 {
@@ -177,11 +176,11 @@ local vfs_push_norm_seg(out: [int], raw: [int], seg_start: int, seg_end: int) ->
   }
 }
 
-/// Fail-closed relative VFS path normalizer rejecting NUL, leading `/` or `\`, `..`, and `:`
-/// drive prefixes; empty or `.`-only paths return `[]`.
+/// Fail-closed relative VFS path normalizer rejecting NUL, leading `/` or `\`, `..`, and `:` drive prefixes;
+/// empty or `.`-only paths return `[]`.
 vfs_normalize_vfs_path(raw: [int]) -> [int] | #unsafeArchivePath = if raw.len == 0 { codec_empty() } else {
   b0 = codec_get_u8(raw, 0);
-  if b0 == 47 || b0 == 92 {
+  if b0 is int[47, 92] {
     // Reject leading POSIX `/` or Windows `\` (including UNC `\\server\share`).
     #unsafeArchivePath
   } else {
@@ -191,10 +190,7 @@ vfs_normalize_vfs_path(raw: [int]) -> [int] | #unsafeArchivePath = if raw.len ==
       initial .out = codec_empty();
       initial .bad = false;
       while i <= raw.len && !bad;
-      at_sep = if i == raw.len { true } else {
-        ch = codec_get_u8(raw, i);
-        ch == 47 || ch == 92
-      };
+      at_sep = if i == raw.len { true } else { codec_get_u8(raw, i) is int[47, 92] };
       if i < raw.len && codec_get_u8(raw, i) == 0 {
         // Reject embedded NUL bytes immediately.
         bad' = true;

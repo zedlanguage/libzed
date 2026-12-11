@@ -1,11 +1,10 @@
-// Verification suite covering `src.core.{brand,ds,hash}`, `src.algo.graph`, and
-// `src.math.num` (`PortCaps = []`).
+// Verification suite covering `src.core.{brand,ds,hash}`, `src.algo.graph`, and `src.math.num`
+// (`PortCaps = []`).
 //
-// Exercises zero-byte nominal brand facets, flat arenas, dense maps, 60-bit bitsets,
-// union-find path compression, undo rollback, signed/stable radix sort, CSR graph
-// algorithms (topo sort, Tarjan SCC, Bourdoncle WTO, dominators, dominance frontiers,
-// shortest cycle), exact unbounded number theory, canonical rationals, interval and
-// congruence domains, IEEE 754 `totalOrder`, tensor broadcasting, BLAKE3-256, FNV-1a,
+// Exercises zero-byte nominal brand facets, flat arenas, dense maps, 60-bit bitsets, union-find path
+// compression, undo rollback, signed/stable radix sort, CSR graph algorithms (topo sort, Tarjan SCC,
+// Bourdoncle WTO, dominators, dominance frontiers, shortest cycle), exact unbounded number theory, canonical
+// rationals, interval and congruence domains, IEEE 754 `totalOrder`, tensor broadcasting, BLAKE3-256, FNV-1a,
 // and reproducible SplitMix64 streams.
 
 import src.algo.graph.{
@@ -149,8 +148,8 @@ import src.math.num.{
   shape_rank,
 };
 
-/// Verifies zero-byte `#semantic` brand metadata, tag codes/names, validity predicates,
-/// and branded byte-offset arithmetic.
+/// Verifies zero-byte `#semantic` brand metadata, tag codes/names, validity predicates, and branded
+/// byte-offset arithmetic.
 test_brand_facets() -> bool {
   meta = brand_meta(#symIdx);
   off = byte_off_add(byte_off(12), 8);
@@ -205,8 +204,8 @@ test_ds_arenas_and_bitsets() -> bool {
     && (ones[1] else #outOfBounds -> -1) == 199
 }
 
-/// Verifies `UnionFind` chain compression, nested `UndoLog` rollback, and signed/stable
-/// 8-bit LSD radix sort with mismatched-length clamping.
+/// Verifies `UnionFind` chain compression, nested `UndoLog` rollback, and signed/stable 8-bit LSD radix sort
+/// with mismatched-length clamping.
 test_ds_uf_undo_and_radix() -> bool {
   // Merge a 16-element chain into one connected component.
   uf_done = loop {
@@ -266,8 +265,8 @@ test_ds_uf_undo_and_radix() -> bool {
     && (simple[4] else #outOfBounds -> -1) == 9
 }
 
-/// Verifies CSR graph construction, transpose, cycle-detecting Kahn sort, Tarjan SCC,
-/// Bourdoncle WTO, Cooper-Harvey-Kennedy dominators, entry/dedup frontiers, and shortest cycle.
+/// Verifies CSR graph construction, transpose, cycle-detecting Kahn sort, Tarjan SCC, Bourdoncle WTO,
+/// Cooper-Harvey-Kennedy dominators, entry/dedup frontiers, and shortest cycle.
 test_graph_algorithms() -> bool {
   // Nested loop graph: 0 -> 1 -> 2 -> 3 -> 2, 3 -> 1, 1 -> 4.
   g = digraph_from_edges(5, [0, 1, 2, 3, 3, 1], [1, 2, 3, 2, 1, 4]);
@@ -376,8 +375,8 @@ local check_num_domains_and_f64() -> bool {
     && f64_approx_eq(dequant_affine(12, 0.25, 4), 2.0, 0.000001)
 }
 
-/// Checks NumPy-style broadcasting (incl. zero-extent and negative-dim rejection), strides,
-/// quantization packing, binomial Revolve capacity, and PMU scaling predicates.
+/// Checks NumPy-style broadcasting (incl. zero-extent and negative-dim rejection), strides, quantization
+/// packing, binomial Revolve capacity, and PMU scaling predicates.
 local check_num_tensors_and_scaling() -> bool {
   bad_bcast = match broadcast_shapes(shape_new([2, 3]), shape_new([2, 4])) {
     #shapeMismatch -> true,
@@ -419,8 +418,8 @@ test_num_exact_and_tensors() -> bool = check_num_exact_and_rats()
   && check_num_domains_and_f64()
   && check_num_tensors_and_scaling();
 
-/// Verifies official BLAKE3-256 single/multi-chunk vectors, framed domain separation,
-/// unbounded `int` hashing, 64-bit FNV-1a parity, and SplitMix64 reference vectors.
+/// Verifies official BLAKE3-256 single/multi-chunk vectors, framed domain separation, unbounded `int`
+/// hashing, 64-bit FNV-1a parity, and SplitMix64 reference vectors.
 test_hash_blake3_and_prng() -> bool {
   // Official single-chunk and multi-chunk (`> 1024` B) BLAKE3 hashing.
   h_empty = blake3_u8([]);

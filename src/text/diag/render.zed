@@ -36,10 +36,10 @@ import src.text.text.{
 /// Formats a single Unicode codepoint for diagnostic display: invalid or surrogate values become `\u{fffd}`,
 /// TAB/LF stay literal, control/bidi/non-ASCII scalars become `\u{XXXX}`, and printable ASCII passes through
 /// unchanged.
-local sanitize_scalar(b: int) -> Utf8String = if b < 0 || b > 1114111 || b is int[55296..=57343] {
+local sanitize_scalar(b: int) -> Utf8String = if b is not int[0..=55295, 57344..=1114111] {
   // Out-of-range scalars and UTF-16 surrogates (`U+D800..U+DFFF`) map to U+FFFD.
   "\\u{fffd}"
-} else if b == 9 || b == 10 {
+} else if b is int[9..=10] {
   // Preserve horizontal tab and newline so multi-line snippets remain readable.
   ascii_byte_str(b)
 } else if b >= 127 || text_escape_needed(b) {

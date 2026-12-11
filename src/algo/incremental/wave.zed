@@ -1,8 +1,8 @@
-// Topological-rank binary min-heap, DAG validation, node transfer evaluator, and Adapton
-// early-cutoff incremental wave kernels (`libzed::algo::incremental::wave`, `PortCaps = []`).
+// Topological-rank binary min-heap, DAG validation, node transfer evaluator, and Adapton early-cutoff
+// incremental wave kernels (`libzed::algo::incremental::wave`, `PortCaps = []`).
 //
-// Isolated as a pure array/CSR submodule importing only `src.algo.graph` and `src.core.ds`
-// so `src.algo.incremental` stays modular, cycle-free, and well under 500 LOC / 80 LOC-per-fn.
+// Isolated as a pure array/CSR submodule importing only `src.algo.graph` and `src.core.ds` so
+// `src.algo.incremental` stays modular, cycle-free, and well under 500 LOC / 80 LOC-per-fn.
 
 import src.algo.graph.{DiGraph};
 
@@ -11,8 +11,7 @@ import src.algo.graph.{DiGraph};
 /// Reads `xs[idx]`, returning `def` when out of bounds.
 inc_get_i(xs: [int], idx: int, def: int) -> int = xs[idx] else #outOfBounds -> def;
 
-/// Writes `xs[idx] = val` in-place (`RC = 1`) when `0 <= idx < xs.len`; returns `xs` unchanged
-/// otherwise.
+/// Writes `xs[idx] = val` in-place (`RC = 1`) when `0 <= idx < xs.len`; returns `xs` unchanged otherwise.
 inc_set_i(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len {
   xs.set(idx, val) else #outOfBounds -> []
 } else { xs };
@@ -22,8 +21,8 @@ local inc_pop(xs: [int]) -> [int] = match xs.pop() { #empty -> [], p -> p[0] };
 
 // --- DAG Validation & Node Transfer Evaluation ---
 
-/// Validates edge endpoints (in `0..<node_count`, no self-loops) and node opcodes (`0..=4`,
-/// positive modulus for `Mod` opcode `3`).
+/// Validates edge endpoints (in `0..<node_count`, no self-loops) and node opcodes (`0..=4`, positive modulus
+/// for `Mod` opcode `3`).
 inc_validate_dag_raw(node_count: int[0..], srcs: [int], dsts: [int], op_kinds: [int], params: [int]) -> bool {
   edges_ok = loop {
     initial i = 0;
@@ -90,9 +89,13 @@ local inc_heap_push(h_nodes: [int], h_ranks: [int], node: int, rk: int) -> ([int
     in_ = inc_get_i(hn, i, 0);
     // Order primarily by ascending topological rank, breaking ties by ascending node ID.
     swap = ir < pr || ir == pr && in_ < pn;
-    hn' = if swap { inc_set_i(inc_set_i(hn, i, pn), p, in_) } else { hn };
-    hr' = if swap { inc_set_i(inc_set_i(hr, i, pr), p, ir) } else { hr };
-    i' = if swap { p } else { 0 };
+    if swap {
+      hn' = inc_set_i(inc_set_i(hn, i, pn), p, in_);
+      hr' = inc_set_i(inc_set_i(hr, i, pr), p, ir);
+      i' = p;
+    } else {
+      i' = 0;
+    };
   };
   (st.hn, st.hr)
 }
@@ -136,8 +139,10 @@ local inc_heap_pop(h_nodes: [int], h_ranks: [int]) -> ([int], [int], int) {
       swapped = best != i;
       br = inc_get_i(hr, best, 0);
       bn = inc_get_i(hn, best, 0);
-      hn' = if swapped { inc_set_i(inc_set_i(hn, i, bn), best, cur_n) } else { hn };
-      hr' = if swapped { inc_set_i(inc_set_i(hr, i, br), best, cur_r) } else { hr };
+      if swapped {
+        hn' = inc_set_i(inc_set_i(hn, i, bn), best, cur_n);
+        hr' = inc_set_i(inc_set_i(hr, i, br), best, cur_r);
+      };
       i' = best;
       done' = !swapped;
     };
@@ -147,8 +152,8 @@ local inc_heap_pop(h_nodes: [int], h_ranks: [int]) -> ([int], [int], int) {
 
 // --- Glitch-Free Adapton Early-Cutoff Wave Propagation ---
 
-/// Enqueues every unvisited forward dependent of `u` into the rank-ordered wave heap using
-/// `O(1)` epoch stamping `seen_epoch[w] == epoch`.
+/// Enqueues every unvisited forward dependent of `u` into the rank-ordered wave heap using `O(1)` epoch
+/// stamping `seen_epoch[w] == epoch`.
 local inc_enqueue_dependents(
   fwd: DiGraph,
   topo_rank: [int],
@@ -170,17 +175,19 @@ local inc_enqueue_dependents(
     w = inc_get_i(fwd.targets, ei, 0);
     // Epoch check deduplicates diamond fan-in in `O(1)` without clearing visited tables.
     seen = inc_get_i(qse, w, 0) == epoch;
-    pushed = if !seen { inc_heap_push(qn, qr, w, inc_get_i(topo_rank, w, 0)) } else { (qn, qr) };
-    qn' = pushed[0];
-    qr' = pushed[1];
-    qse' = if !seen { inc_set_i(qse, w, epoch) } else { qse };
+    if !seen {
+      pushed = inc_heap_push(qn, qr, w, inc_get_i(topo_rank, w, 0));
+      qn' = pushed[0];
+      qr' = pushed[1];
+      qse' = inc_set_i(qse, w, epoch);
+    };
     ei' = ei + 1;
   };
   (res.qn, res.qr, res.qse)
 }
 
-/// Executes a glitch-free incremental wave from `edited_node -> new_val` with Adapton early
-/// cutoff, returning `(next_vals, next_seen_epoch, evaluated_count, cutoff_count)`.
+/// Executes a glitch-free incremental wave from `edited_node -> new_val` with Adapton early cutoff, returning
+/// `(next_vals, next_seen_epoch, evaluated_count, cutoff_count)`.
 inc_run_wave_raw(
   fwd: DiGraph,
   rev: DiGraph,

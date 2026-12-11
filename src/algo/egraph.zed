@@ -257,8 +257,10 @@ eg_saturate_bounded(eg: EGraph, max_iters: int) -> EGraph = loop {
     while i < n;
     op = eg_get(cur.node_op, i, 0);
     r = uf_find_root(cur.uf, eg_get(cur.node_cls, i, 0));
-    has' = if op == 0 { eg_set(has, r, 1) } else { has };
-    vals' = if op == 0 { eg_set(vals, r, eg_get(cur.node_val, i, 0)) } else { vals };
+    if op == 0 {
+      has' = eg_set(has, r, 1);
+      vals' = eg_set(vals, r, eg_get(cur.node_val, i, 0));
+    };
     i' = i + 1;
   };
   // Apply ring rewrite rules across all currently materialized e-nodes.

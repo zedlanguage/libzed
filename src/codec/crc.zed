@@ -1,7 +1,7 @@
 // Checksum primitives and LE/BE binary byte helpers (`libzed::codec::crc`, `PortCaps = []`).
 //
-// Provides pure, zero-allocation byte array accessors, little-endian and big-endian fixed-width
-// integer readers/writers, and four standard integrity digests:
+// Provides pure, zero-allocation byte array accessors, little-endian and big-endian fixed-width integer
+// readers/writers, and four standard integrity digests:
 // 1. CRC-32 IEEE 802.3 (LSB-first reflected polynomial `0xEDB88320`, used by GZIP/ZIP/RAR/XZ).
 // 2. CRC-32 MSB-first (non-reflected polynomial `0x04C11DB7`, used by BZIP2 blocks/streams).
 // 3. CRC-64-ECMA-182 (reflected polynomial `0xC96C5795_D7870F42` as unboxed `(hi, lo)` u32 pair).
@@ -9,8 +9,8 @@
 
 /// Unboxed `(hi, lo)` pair of unsigned 32-bit halves representing a 64-bit CRC-64-ECMA-182 digest.
 ///
-/// Splitting into two `u32` lanes keeps all bit-shifts safely inside non-negative integer ranges
-/// without relying on 64-bit wraparound arithmetic.
+/// Splitting into two `u32` lanes keeps all bit-shifts safely inside non-negative integer ranges without
+/// relying on 64-bit wraparound arithmetic.
 struct Crc64 {
   /// Upper 32 bits (`bits 63..32`) of the 64-bit digest.
   hi: int,
@@ -48,8 +48,8 @@ codec_fill(n: int, v: int) -> [int] = loop {
 
 /// Sets `xs[idx] = v` in place when `0 <= idx < xs.len`, leaving `xs` unchanged when out of bounds.
 ///
-/// The empty `[]` error arm avoids retaining an extra reference to `xs`, enabling Perceus in-place
-/// mutation (`RC == 1`) on every in-bounds update.
+/// The empty `[]` error arm avoids retaining an extra reference to `xs`, enabling Perceus in-place mutation
+/// (`RC == 1`) on every in-bounds update.
 codec_set_i(xs: [int], idx: int, v: int) -> [int] = if idx >= 0 && idx < xs.len {
   xs.set(idx, v) else #outOfBounds -> []
 } else { xs };
@@ -160,8 +160,8 @@ crc32_ieee_table() -> [int] = loop {
 
 /// Updates a running CRC-32 IEEE digest over `data[start..start+len]` using prebuilt `tbl`.
 ///
-/// Pre-inverts `init_crc` before processing and post-inverts the final register with `0xFFFFFFFF`
-/// so callers can chain updates seamlessly across streamed chunks.
+/// Pre-inverts `init_crc` before processing and post-inverts the final register with `0xFFFFFFFF` so callers
+/// can chain updates seamlessly across streamed chunks.
 crc32_ieee_update(tbl: [int], init_crc: int, data: [int], start: int, len: int) -> int {
   raw = loop {
     initial i = 0;

@@ -1,11 +1,10 @@
-// Zero-copy `VfsSlice` `.tar` container parser (ustar / GNU `'L'` / PAX `'x'`/`'g'` /
-// positive base-256) recording exact slice offsets with zero payload copying
-// (`libzed::vfs::tar_view`, `PortCaps = []`).
+// Zero-copy `VfsSlice` `.tar` container parser (ustar / GNU `'L'` / PAX `'x'`/`'g'` / positive base-256)
+// recording exact slice offsets with zero payload copying (`libzed::vfs::tar_view`, `PortCaps = []`).
 //
-// Low-level block checks, octal/base-256 numeric parsing, checksum verification, and PAX
-// record decoding live in `src.vfs.tar_view.header`. This facade drives the 512-byte block
-// state machine (`VtScan`), normalizes every entry path fail-closed, rejects dangling PAX/GNU
-// metadata headers and duplicate normalized paths, and produces an `O(1)`-indexed `VfsMount`.
+// Low-level block checks, octal/base-256 numeric parsing, checksum verification, and PAX record decoding live
+// in `src.vfs.tar_view.header`. This facade drives the 512-byte block state machine (`VtScan`), normalizes
+// every entry path fail-closed, rejects dangling PAX/GNU metadata headers and duplicate normalized paths, and
+// produces an `O(1)`-indexed `VfsMount`.
 //
 // Pure, zero ambient capabilities (`PortCaps = []`).
 
@@ -19,14 +18,14 @@ import src.vfs.tar_view.header.{vt_block_zero, vt_parse_num, vt_parse_pax, vt_us
 
 import src.vfs.zip_view.{VFS_FMT_TAR, VfsEntryRec, VfsMount, vfs_build_mount};
 
-/// Strictly `O(1)` zero-alloc TAR header sniff (`len >= 512`, non-zero block, valid checksum).
-/// Used by `vfs_sniff_slice` to identify uncompressed `.tar` slices without scanning entries.
+/// Strictly `O(1)` zero-alloc TAR header sniff (`len >= 512`, non-zero block, valid checksum). Used by
+/// `vfs_sniff_slice` to identify uncompressed `.tar` slices without scanning entries.
 vfs_tar_header_valid(s: VfsSlice) -> bool = s.len >= 512
   && !vt_block_zero(s.data, s.offset)
   && vt_verify_csum(s.data, s.offset);
 
-/// Incremental state machine threaded across 512-byte TAR header blocks during `vfs_mount_tar`.
-/// Tracks pending per-entry (`next_*`) and global (`glob_*`) GNU/PAX overrides (`-1` = unset).
+/// Incremental state machine threaded across 512-byte TAR header blocks during `vfs_mount_tar`. Tracks
+/// pending per-entry (`next_*`) and global (`glob_*`) GNU/PAX overrides (`-1` = unset).
 struct VtScan {
   pos: int,
   recs: [VfsEntryRec],
@@ -35,12 +34,11 @@ struct VtScan {
   glob_path: [int],
   glob_size: int,
   done: bool,
-  err: int,
+  err: int[0..=4],
 }
 
-/// Processes a GNU LongName (`'L' = 76`) or PAX extended header (`'x' = 120`, `'g' = 103`)
-/// block, updating pending next-entry or global overrides in `cur` and advancing past the
-/// 512-byte-padded metadata payload.
+/// Processes a GNU LongName (`'L' = 76`) or PAX extended header (`'x' = 120`, `'g' = 103`) block, updating
+/// pending next-entry or global overrides in `cur` and advancing past the 512-byte-padded metadata payload.
 local vt_step_meta(cur: VtScan, s: VfsSlice, tf: int, hsz: int) -> VtScan {
   // Round metadata payload size up to the next 512-byte TAR block boundary.
   pad = (hsz + 511) div 512 * 512;
@@ -74,9 +72,9 @@ local vt_step_meta(cur: VtScan, s: VfsSlice, tf: int, hsz: int) -> VtScan {
   }
 }
 
-/// Processes a regular TAR data or directory header block at `cur.pos`, resolving effective
-/// size and path from pending PAX/GNU overrides, enforcing fail-closed path normalization and
-/// `max_entries`, and recording a zero-copy `VfsEntryRec` pointing directly at `cur.pos + 512`.
+/// Processes a regular TAR data or directory header block at `cur.pos`, resolving effective size and path
+/// from pending PAX/GNU overrides, enforcing fail-closed path normalization and `max_entries`, and recording
+/// a zero-copy `VfsEntryRec` pointing directly at `cur.pos + 512`.
 local vt_step_entry(cur: VtScan, s: VfsSlice, abs: int, tf: int, hsz: int, max_entries: int) -> VtScan {
   // Precedence: per-entry PAX override -> global PAX override -> classic header size field.
   sz = if cur.next_size >= 0 { cur.next_size } else if cur.glob_size >= 0 { cur.glob_size } else { hsz };
@@ -123,8 +121,8 @@ local vt_step_entry(cur: VtScan, s: VfsSlice, abs: int, tf: int, hsz: int, max_e
   }
 }
 
-/// Advances `VtScan` by one 512-byte header block, validating EOF alignment, zero-block
-/// termination, dangling PAX/GNU metadata rejection, header checksums, and entry dispatch.
+/// Advances `VtScan` by one 512-byte header block, validating EOF alignment, zero-block termination, dangling
+/// PAX/GNU metadata rejection, header checksums, and entry dispatch.
 local vt_step(cur: VtScan, s: VfsSlice, max_entries: int) -> VtScan {
   has_dangling = cur.next_path.len > 0 || cur.next_size >= 0;
   if cur.pos == s.len {
@@ -181,7 +179,6 @@ vfs_mount_tar(s: VfsSlice, max_entries: int) -> VfsMount
     2 -> #corruptChecksum,
     3 -> #unsafeArchivePath,
     4 -> #limitExceeded,
-    _ -> #badTar,
   }
 };
 

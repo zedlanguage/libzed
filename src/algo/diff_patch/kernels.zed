@@ -1,17 +1,16 @@
-// Array-level kernels for semantic snapshot merging, CSR impact-cone reachability,
-// and slice copying (`libzed::algo::diff_patch::kernels`, `PortCaps = []`).
+// Array-level kernels for semantic snapshot merging, CSR impact-cone reachability, and slice copying
+// (`libzed::algo::diff_patch::kernels`, `PortCaps = []`).
 //
-// Isolated as a pure primitive/array submodule so `src.algo.diff_patch` stays modular,
-// cycle-free, and well under 500 LOC / 80 LOC-per-function limits. Every `.set` uses
-// `-> []` after bounds checks so Perceus maintains `RC = 1` in-place mutation.
+// Isolated as a pure primitive/array submodule so `src.algo.diff_patch` stays modular, cycle-free, and well
+// under 500 LOC / 80 LOC-per-function limits. Every `.set` uses `-> []` after bounds checks so Perceus
+// maintains `RC = 1` in-place mutation.
 
 import src.core.ds.{fill_ints};
 
 /// Reads `xs[idx]`, returning `def` when out of bounds.
 dp_get(xs: [int], idx: int, def: int) -> int = xs[idx] else #outOfBounds -> def;
 
-/// Writes `xs[idx] = val` in-place (`RC = 1`) when `0 <= idx < xs.len`; returns `xs` unchanged
-/// otherwise.
+/// Writes `xs[idx] = val` in-place (`RC = 1`) when `0 <= idx < xs.len`; returns `xs` unchanged otherwise.
 dp_set(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len {
   xs.set(idx, val) else #outOfBounds -> []
 } else { xs };
@@ -36,8 +35,8 @@ dp_edges_in_bounds(node_count: int[0..], edge_src: [int], edge_dst: [int]) -> bo
   i' = i + 1;
 }.ok;
 
-/// Two-pointer `O(N + M)` merge over strictly ascending `(old_ids, old_hashes)` and
-/// `(new_ids, new_hashes)`, returning `(added, removed, modified, unchanged, changed_ids)`.
+/// Two-pointer `O(N + M)` merge over strictly ascending `(old_ids, old_hashes)` and `(new_ids, new_hashes)`,
+/// returning `(added, removed, modified, unchanged, changed_ids)`.
 dp_merge_snapshots_raw(old_ids: [int], old_hashes: [int], new_ids: [int], new_hashes: [int]) -> (
   int[0..],
   int[0..],
@@ -85,9 +84,12 @@ dp_merge_snapshots_raw(old_ids: [int], old_hashes: [int], new_ids: [int], new_ha
         same = dp_get(old_hashes, i, 0) == dp_get(new_hashes, j, 0);
         i' = i + 1;
         j' = j + 1;
-        mod_' = if same { mod_ } else { mod_ + 1 };
-        unc' = if same { unc + 1 } else { unc };
-        chg' = if same { chg } else { chg.push(oid) };
+        if same {
+          unc' = unc + 1;
+        } else {
+          mod_' = mod_ + 1;
+          chg' = chg.push(oid);
+        };
       }
     };
   };
@@ -119,8 +121,8 @@ local dp_seed_impact_bfs(node_count: int[0..], changed_nodes: [int]) -> (bool, [
   (seeds.ok, seeds.vis, seeds.q)
 }
 
-/// Runs forward BFS over CSR `(offsets, targets)` from `changed_nodes` and filters `topo`
-/// into deterministic topological impact order; returns `(ok, affected_order)`.
+/// Runs forward BFS over CSR `(offsets, targets)` from `changed_nodes` and filters `topo` into deterministic
+/// topological impact order; returns `(ok, affected_order)`.
 dp_impact_bfs_raw(
   node_count: int[0..],
   offsets: [int],
@@ -146,8 +148,10 @@ dp_impact_bfs_raw(
         while ei < hi;
         w = dp_get(targets, ei, 0);
         unseen = dp_get(nvis, w, 0) == 0;
-        nvis' = if unseen { dp_set(nvis, w, 1) } else { nvis };
-        nq' = if unseen { nq.push(w) } else { nq };
+        if unseen {
+          nvis' = dp_set(nvis, w, 1);
+          nq' = nq.push(w);
+        };
         ei' = ei + 1;
       };
       q' = exp.nq;
@@ -160,7 +164,9 @@ dp_impact_bfs_raw(
       initial .out: [int] = [];
       while i < topo.len;
       u = dp_get(topo, i, 0);
-      out' = if dp_get(vis, u, 0) == 1 { out.push(u) } else { out };
+      if dp_get(vis, u, 0) == 1 {
+        out' = out.push(u);
+      };
       i' = i + 1;
     }.out;
     (true, ordered)

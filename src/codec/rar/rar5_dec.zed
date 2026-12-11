@@ -330,7 +330,7 @@ local rar5_read_block_preamble(data: [int], p: int) -> (int, int, int, int)
 };
 
 /// Maps the internal RAR5 scan error code (`0..=6`) to the public fail-closed union.
-local rar5_finish_result(err: int, entries: [ArchiveEntry]) -> [ArchiveEntry]
+local rar5_finish_result(err: int[0..=6], entries: [ArchiveEntry]) -> [ArchiveEntry]
   | #badRar
   | #encryptedArchive
   | #unsupportedRarMethod
@@ -338,13 +338,13 @@ local rar5_finish_result(err: int, entries: [ArchiveEntry]) -> [ArchiveEntry]
   | #corruptChecksum
   | #limitExceeded = match err {
   // Translate loop error tags `1..=6` into exact public error atoms; `0` returns `entries`.
+  0 -> entries,
   1 -> #badRar,
   2 -> #encryptedArchive,
   3 -> #unsupportedRarMethod,
   4 -> #unsafeArchivePath,
   5 -> #corruptChecksum,
   6 -> #limitExceeded,
-  _ -> entries,
 };
 
 /// Advances one RAR5 block starting at `p`, returning `(next_p, entries, tot_u, done, err)`.
@@ -353,7 +353,7 @@ local rar5_step_block(data: [int], p: int, entries: [ArchiveEntry], tot_u: int, 
   [ArchiveEntry],
   int,
   bool,
-  int,
+  int[0..=6],
 ) = match rar5_read_block_preamble(data, p) {
   #badRar -> (p, entries, tot_u, false, 1),
   #corruptChecksum -> (p, entries, tot_u, false, 5),
@@ -402,7 +402,7 @@ rar5_unpack(data: [int], limits: ArchiveLimits) -> [ArchiveEntry]
     initial p = 8;
     initial .entries = archive_empty_entries();
     initial tot_u = 0;
-    initial .err = 0;
+    initial .err: int[0..=6] = 0;
     initial .done = false;
     while p < data.len && !done && err == 0;
     step = rar5_step_block(data, p, entries, tot_u, limits);

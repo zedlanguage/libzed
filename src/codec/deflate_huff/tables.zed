@@ -1,16 +1,16 @@
 // RFC 1951 length/distance tables and canonical Huffman codecs (`libzed::codec::deflate_huff::tables`).
 //
-// Provides the fixed RFC 1951 length (`257..=285`) and distance (`0..=29`) base/extra-bit tables,
-// canonical 1..=15-bit Huffman table construction with Kraft-inequality oversubscription checks,
-// fixed-block code-length builders, and single-symbol decoding over raw bit-reader tuples.
-// Pure (`PortCaps = []`), zero I/O, zero cycle with `src.codec.deflate_huff`.
+// Provides the fixed RFC 1951 length (`257..=285`) and distance (`0..=29`) base/extra-bit tables, canonical
+// 1..=15-bit Huffman table construction with Kraft-inequality oversubscription checks, fixed-block
+// code-length builders, and single-symbol decoding over raw bit-reader tuples. Pure (`PortCaps = []`), zero
+// I/O, zero cycle with `src.codec.deflate_huff`.
 
 import src.codec.crc.{codec_empty, codec_fill, codec_get_u8, codec_set_i, codec_zeros};
 
 /// Returns the RFC 1951 base match length (`3..=258`) for length code offset `k` (`sym - 257`).
 ///
-/// Maps length symbols `257..=285` to their starting match lengths; out-of-range offsets default
-/// to the minimum RFC 1951 match length `3`.
+/// Maps length symbols `257..=285` to their starting match lengths; out-of-range offsets default to the
+/// minimum RFC 1951 match length `3`.
 def_len_base_raw(k: int) -> int {
   tbl = [
     3,
@@ -109,7 +109,7 @@ local def_count_lens(lens: [int]) -> ([int], int[0..=15]) | #badDeflate {
     initial .bad = false;
     while i < lens.len && !bad;
     l = lens[i] else #outOfBounds -> 0;
-    if l < 0 || l > 15 {
+    if l is not int[0..=15] {
       // Length outside RFC 1951's 0..=15 range invalidates the entire table.
       bad' = true;
     } else if l > 0 {
@@ -177,9 +177,9 @@ def_build_huff_raw(lens: [int]) -> ([int], [int], int[0..=15]) | #badDeflate = m
 
 /// Decodes one canonical Huffman symbol from an LSB-first bitstream `(data, pos, buf, cnt)`.
 ///
-/// Walks code lengths `1..=max_bits`, reading one bit per level from the bit reservoir (refilling
-/// 8 bits whenever `cnt == 0`) and comparing against the canonical first code at that length.
-/// Returns `(next_pos, next_buf, next_cnt, sym)` or `#badDeflate` on truncation or invalid code.
+/// Walks code lengths `1..=max_bits`, reading one bit per level from the bit reservoir (refilling 8 bits
+/// whenever `cnt == 0`) and comparing against the canonical first code at that length. Returns
+/// `(next_pos, next_buf, next_cnt, sym)` or `#badDeflate` on truncation or invalid code.
 def_decode_sym_raw(data: [int], pos: int, buf: int, cnt: int, counts: [int], syms: [int], max_bits: int) -> (
   int,
   int,

@@ -1,12 +1,12 @@
-// Pure-Zed POSIX ustar / PAX (`x`/`g`) / GNU longname (`L`) / V7 tar reader and
-// canonical `ustar` archive builder (`libzed::codec::tar`, `PortCaps = []`).
+// Pure-Zed POSIX ustar / PAX (`x`/`g`) / GNU longname (`L`) / V7 tar reader and canonical `ustar` archive
+// builder (`libzed::codec::tar`, `PortCaps = []`).
 //
 // Preserves fail-closed security invariants on every archive block:
 // - Rejects corrupt header checksums (`#corruptChecksum`).
-// - Rejects truncated headers/bodies, negative or overflowing GNU base-256 sizes,
-//   malformed PAX records, and dangling `L`/`x` metadata preceding EOF (`#badTar`).
-// - Enforces `archive_validate_path` against traversal, leading slashes, and NUL
-//   bytes (`#unsafeArchivePath`), plus `ArchiveLimits` caps (`#limitExceeded`).
+// - Rejects truncated headers/bodies, negative or overflowing GNU base-256 sizes, malformed PAX records, and
+//   dangling `L`/`x` metadata preceding EOF (`#badTar`).
+// - Enforces `archive_validate_path` against traversal, leading slashes, and NUL bytes
+//   (`#unsafeArchivePath`), plus `ArchiveLimits` caps (`#limitExceeded`).
 // - Delegates 512-byte wire header parsing/serialization to `src.codec.tar.header`.
 
 import src.codec.archive_base.{
@@ -29,9 +29,9 @@ import src.codec.tar.header.{
   tar_verify_checksum,
 };
 
-/// Incremental scanner state threaded across 512-byte TAR blocks during `tar_unpack`.
-/// Tracks pending per-entry (`L`/`x`) and global (`g`) overrides, accumulated output
-/// byte totals, terminal completion flag, and structured error code (`0..=4`).
+/// Incremental scanner state threaded across 512-byte TAR blocks during `tar_unpack`. Tracks pending
+/// per-entry (`L`/`x`) and global (`g`) overrides, accumulated output byte totals, terminal completion flag,
+/// and structured error code (`0..=4`).
 struct TarScan {
   pos: int,
   entries: [ArchiveEntry],
@@ -41,11 +41,11 @@ struct TarScan {
   glob_path: [int],
   glob_size: int,
   done: bool,
-  err: int,
+  err: int[0..=4],
 }
 
-/// Processes a metadata extension block (`'L'` = 76 GNU longname, `'x'` = 120 PAX
-/// per-entry header, `'g'` = 103 PAX global header), updating pending overrides in `cur`.
+/// Processes a metadata extension block (`'L'` = 76 GNU longname, `'x'` = 120 PAX per-entry header, `'g'` =
+/// 103 PAX global header), updating pending overrides in `cur`.
 local tar_step_meta(cur: TarScan, data: [int], limits: ArchiveLimits, tflag: int, hdr_sz: int) -> TarScan {
   // Metadata payloads are padded to the next 512-byte TAR block boundary.
   padded = (hdr_sz + 511) div 512 * 512;
@@ -79,8 +79,8 @@ local tar_step_meta(cur: TarScan, data: [int], limits: ArchiveLimits, tflag: int
   }
 }
 
-/// Consumes a regular file, directory, or skipped non-file entry block after resolving
-/// per-entry (`L`/`x`) and global (`g`) path/size overrides and enforcing all limits.
+/// Consumes a regular file, directory, or skipped non-file entry block after resolving per-entry (`L`/`x`)
+/// and global (`g`) path/size overrides and enforcing all limits.
 local tar_step_entry(cur: TarScan, data: [int], limits: ArchiveLimits, tflag: int, hdr_sz: int) -> TarScan {
   // Precedence: per-entry PAX size -> global PAX size -> 512-byte header size.
   sz = if cur.next_size >= 0 { cur.next_size } else if cur.glob_size >= 0 { cur.glob_size } else { hdr_sz };
@@ -117,8 +117,8 @@ local tar_step_entry(cur: TarScan, data: [int], limits: ArchiveLimits, tflag: in
   }
 }
 
-/// Advances `TarScan` by one 512-byte header block plus its padded payload, failing
-/// closed on truncated tails, dangling `L`/`x` overrides at EOF, or bad checksums.
+/// Advances `TarScan` by one 512-byte header block plus its padded payload, failing closed on truncated
+/// tails, dangling `L`/`x` overrides at EOF, or bad checksums.
 local tar_step(cur: TarScan, data: [int], limits: ArchiveLimits) -> TarScan = if cur.pos == data.len {
   // Reaching EOF with unconsumed per-entry `L`/`x` metadata is a malformed archive.
   if cur.next_path.len > 0 || cur.next_size >= 0 { cur with { err = 1 } } else { cur with { done = true } }
@@ -141,9 +141,9 @@ local tar_step(cur: TarScan, data: [int], limits: ArchiveLimits) -> TarScan = if
   }
 };
 
-/// Unpacks a POSIX ustar / PAX (`x`/`g`) / GNU longname (`L`) / V7 tar stream under
-/// `limits`, returning normalized `ArchiveEntry` items or a fail-closed error atom
-/// (`#badTar`, `#corruptChecksum`, `#unsafeArchivePath`, `#limitExceeded`).
+/// Unpacks a POSIX ustar / PAX (`x`/`g`) / GNU longname (`L`) / V7 tar stream under `limits`, returning
+/// normalized `ArchiveEntry` items or a fail-closed error atom (`#badTar`, `#corruptChecksum`,
+/// `#unsafeArchivePath`, `#limitExceeded`).
 tar_unpack(data: [int], limits: ArchiveLimits) -> [ArchiveEntry]
   | #badTar
   | #corruptChecksum
@@ -167,18 +167,17 @@ tar_unpack(data: [int], limits: ArchiveLimits) -> [ArchiveEntry]
   }.cur;
   // Translate the internal error code into the public fail-closed union atom.
   match fin.err {
+    0 -> fin.entries,
     1 -> #badTar,
     2 -> #corruptChecksum,
     3 -> #unsafeArchivePath,
     4 -> #limitExceeded,
-    _ -> fin.entries,
   }
 };
 
-/// Emits a canonical POSIX `ustar` archive terminated by two 512-byte zero blocks.
-/// Automatically inserts a GNU `'L'` (`././@LongLink`) metadata header whenever an
-/// entry path exceeds the 100-byte ustar `name` field. Rejects unsafe paths with
-/// `#unsafeArchivePath`.
+/// Emits a canonical POSIX `ustar` archive terminated by two 512-byte zero blocks. Automatically inserts a
+/// GNU `'L'` (`././@LongLink`) metadata header whenever an entry path exceeds the 100-byte ustar `name`
+/// field. Rejects unsafe paths with `#unsafeArchivePath`.
 tar_pack(entries: [ArchiveEntry]) -> [int] | #unsafeArchivePath {
   st = loop {
     initial i = 0;
@@ -211,8 +210,8 @@ tar_pack(entries: [ArchiveEntry]) -> [int] | #unsafeArchivePath {
   if st.bad { #unsafeArchivePath } else { codec_append(st.out, codec_zeros(1024)) }
 }
 
-/// Convenience helper packing a single regular file `(path, data)` into a canonical ustar
-/// archive (`#unsafeArchivePath` if `path` violates traversal guards).
+/// Convenience helper packing a single regular file `(path, data)` into a canonical ustar archive
+/// (`#unsafeArchivePath` if `path` violates traversal guards).
 tar_pack_single(path: [int], data: [int]) -> [int] | #unsafeArchivePath = tar_pack(
   [ArchiveEntry(path:, data:, is_dir: false)],
 );

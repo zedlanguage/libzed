@@ -1,9 +1,9 @@
-// Iterative Packrat / Squirrel left-recursive PEG grammar runtime and bijective printer
-// (`libzed::algo::peg`, `PortCaps = []`).
+// Iterative Packrat / Squirrel left-recursive PEG grammar runtime and bijective printer (`libzed::algo::peg`,
+// `PortCaps = []`).
 //
-// Pure, zero compiler dependencies: flat `(rule, pos)` memo table guarantees `O(|G| * N)` parse
-// time without exponential backtracking. Heavy bytecode validation, well-formedness analysis,
-// and VM transition kernels live in `src.algo.peg.vm` while preserving the full public facade.
+// Pure, zero compiler dependencies: flat `(rule, pos)` memo table guarantees `O(|G| * N)` parse time without
+// exponential backtracking. Heavy bytecode validation, well-formedness analysis, and VM transition kernels
+// live in `src.algo.peg.vm` while preserving the full public facade.
 
 import src.algo.peg.vm.{peg_check_well_formed_raw, peg_get, peg_parse_packrat_raw, peg_validate_rules_raw};
 
@@ -108,8 +108,8 @@ peg_parse_packrat(g: PegGrammar, start_rule: int, input: [int]) -> PegParseResul
   }
 }
 
-/// Squirrel/Warth seed-growing left-recursive parser for `E <- E op_byte atom / atom`
-/// sharing one Packrat memo table (`O(|G| * N)`, returns `(end_pos, atom_count)` or `#parseError`).
+/// Squirrel/Warth seed-growing left-recursive parser for `E <- E op_byte atom / atom` sharing one Packrat
+/// memo table (`O(|G| * N)`, returns `(end_pos, atom_count)` or `#parseError`).
 peg_parse_left_rec(g: PegGrammar, atom_rule: int, op_byte: int, input: [int]) -> (int, int) | #parseError {
   memo0 = fill_ints(g.rule_count * (input.len + 1), -3);
   init = match peg_parse_packrat_raw(g.rule_count, g.ops, g.arg_a, g.arg_b, atom_rule, 0, input, memo0) {

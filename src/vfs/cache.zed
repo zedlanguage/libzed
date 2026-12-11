@@ -1,10 +1,10 @@
-// Genuine `O(log K)` binary min-heap + backward-shift open-addressed hash-indexed LRU
-// transient decompression cache (`libzed::vfs::cache`, `PortCaps = []`).
+// Genuine `O(log K)` binary min-heap + backward-shift open-addressed hash-indexed LRU transient decompression
+// cache (`libzed::vfs::cache`, `PortCaps = []`).
 //
-// Maintains two byte-budgeted LRU tiers (`mem` for RAM slices and `spill` for temp spill files)
-// sharing a monotonic logical `clock`. Heavy open-addressing and heap sift kernels live in
-// `src.vfs.cache.index`; this facade defines `VfsLruTier` and `VfsSliceCache` and enforces exact
-// FD/spill conservation accounting against `VfsTracker`.
+// Maintains two byte-budgeted LRU tiers (`mem` for RAM slices and `spill` for temp spill files) sharing a
+// monotonic logical `clock`. Heavy open-addressing and heap sift kernels live in `src.vfs.cache.index`; this
+// facade defines `VfsLruTier` and `VfsSliceCache` and enforces exact FD/spill conservation accounting against
+// `VfsTracker`.
 
 import src.codec.crc.{codec_empty, codec_set_i, codec_zeros};
 
@@ -25,8 +25,8 @@ import src.vfs.slice.{SLICE_BACKING_BYTES, SLICE_BACKING_SPILL, VfsSlice, vfs_sl
 
 // --- 1. Single-Tier `O(log K)` Indexed Min-Heap LRU ---
 
-/// Single LRU tier backed by a parallel-array min-heap (keyed by logical `ticks`) and a
-/// linear-probing hash table (`ht` stores `slot_id + 1`, `0 = empty`) with free-slot reuse.
+/// Single LRU tier backed by a parallel-array min-heap (keyed by logical `ticks`) and a linear-probing hash
+/// table (`ht` stores `slot_id + 1`, `0 = empty`) with free-slot reuse.
 struct VfsLruTier {
   /// Maximum aggregate payload bytes permitted in this tier.
   cap_bytes: int,

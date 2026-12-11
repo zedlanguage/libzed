@@ -1,5 +1,5 @@
-// Programmable deterministic virtual `TestClock`, `TestRandom`, and composable `TestAspect`
-// descriptors (`libzed::sys::eop::test_clock`, `PortCaps = []`).
+// Programmable deterministic virtual `TestClock`, `TestRandom`, and composable `TestAspect` descriptors
+// (`libzed::sys::eop::test_clock`, `PortCaps = []`).
 //
 // - `TestClock`: Bentley-Saxe logarithmic sorted-run priority queue (`src.core.ds.radix_sort_pairs` +
 //   geometrically decreasing sorted runs `|r_{k-1}| > 2 * |r_k|`) ordered by `(fire_at_ms, timer_id)` so
@@ -23,8 +23,8 @@ struct TimerEntry { id: int[0..], fire_at_ms: int[0..], tag: int }
 /// Result of hanging-clock detection over pending timers and blocked waiters.
 type HangCheck = #progressing(next_fire_ms: int[0..]) | #idle | #clockHang(blocked_waiters: int[1..]);
 
-/// Deterministic virtual clock backed by Bentley-Saxe logarithmic sorted runs (`<= log2(N) + 1` runs)
-/// plus an `O(1)` staging buffer flushed stably via `radix_sort_pairs` (`O(n log n)` worst-case).
+/// Deterministic virtual clock backed by Bentley-Saxe logarithmic sorted runs (`<= log2(N) + 1` runs) plus an
+/// `O(1)` staging buffer flushed stably via `radix_sort_pairs` (`O(n log n)` worst-case).
 struct TestClock {
   local _tag: #testClock = #testClock,
   now_ms: int[0..],
@@ -136,7 +136,7 @@ local compact_empty_runs(runs: [[TimerEntry]], heads: [int]) -> ([[TimerEntry]],
     r = runs[i] else #outOfBounds -> empty_r;
     h = heads[i] else #outOfBounds -> 0;
     rem = r.len - h;
-    if rem <= 0 || (h >= 64 && h * 2 >= r.len) || (i > 0 && rem * 2 >= prev_rem) {
+    if rem <= 0 || h >= 64 && h * 2 >= r.len || i > 0 && rem * 2 >= prev_rem {
       dirty' = true;
     } else {
       prev_rem' = rem;
@@ -237,14 +237,13 @@ test_clock_schedule_at(clk: TestClock, fire_at_ms: int[0..], tag: int) -> (TestC
 }
 
 /// Schedules a timer `delay_ms` milliseconds after `clk.now_ms` in `O(1)` amortized.
-test_clock_schedule_after(
-  clk: TestClock,
-  delay_ms: int[0..],
-  tag: int,
-) -> (TestClock, int[0..]) = test_clock_schedule_at(clk, clk.now_ms + delay_ms, tag);
+test_clock_schedule_after(clk: TestClock, delay_ms: int[0..], tag: int) -> (
+  TestClock,
+  int[0..],
+) = test_clock_schedule_at(clk, clk.now_ms + delay_ms, tag);
 
-/// Advances virtual time instantaneously by `delta_ms` and fires every due timer (`fire_at_ms <= target`)
-/// in deterministic `(fire_at_ms, id)` order (`O(k log n)` worst-case, `O(n)` batch flush).
+/// Advances virtual time instantaneously by `delta_ms` and fires every due timer (`fire_at_ms <= target`) in
+/// deterministic `(fire_at_ms, id)` order (`O(k log n)` worst-case, `O(n)` batch flush).
 test_clock_adjust(clk: TestClock, delta_ms: int[0..]) -> (TestClock, [TimerEntry]) {
   target_ms = clk.now_ms + delta_ms;
   need_flush = clk.pending.len > 0 && clk.pending_min_ms <= target_ms;
@@ -421,14 +420,11 @@ test_aspects_compose(aspects: [TestAspect]) -> TestRunConfig = loop i {
 /// setting `timed_out: true` and halting fail-closed once budget is exceeded. When `cfg.clock_backwards_ms`
 /// is non-zero, the virtual clock starts elevated and steps backwards by `cfg.clock_backwards_ms` on every
 /// subsequent invocation via `test_clock_hostile_backwards`.
-test_aspect_run(
-  aspects: [TestAspect],
-  body: (TestClock, TestRandom, int[0..]) -> bool,
-) -> TestAspectOutcome {
+test_aspect_run(aspects: [TestAspect], body: (TestClock, TestRandom, int[0..]) -> bool) -> TestAspectOutcome {
   cfg = test_aspects_compose(aspects);
-  base_rng = if cfg.hostile_const_rng {
-    test_random_const(cfg.const_rng_val)
-  } else { test_random_new(cfg.seed) };
+  base_rng = if cfg.hostile_const_rng { test_random_const(cfg.const_rng_val) } else {
+    test_random_new(cfg.seed)
+  };
   init_now: int[0..] = cfg.clock_backwards_ms * (cfg.repeat_count * (cfg.flaky_retries + 1));
   st = loop rep {
     initial .all_ok = true;

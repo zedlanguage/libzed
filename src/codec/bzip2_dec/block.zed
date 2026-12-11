@@ -142,7 +142,7 @@ local bz_step_stream_raw(
   ccrc: int,
   max_out: int,
   max_ratio: int,
-) -> (int, int, int, [int], int, bool, int) {
+) -> (int, int, int, [int], int, bool, int[0..=3]) {
   // Read the 48-bit block-or-EOS signature as two consecutive 24-bit big-endian words.
   match bz_br_bits_raw(data, p, b, c, 24) {
     #badBzip2 -> (p, b, c, acc, ccrc, false, 1),
@@ -195,7 +195,7 @@ bz_decode_stream_raw(
   out_in: [int],
   max_out: int,
   max_ratio: int,
-) -> (int, [int], int) {
+) -> (int, [int], int[0..=3]) {
   // Advance one block or EOS frame per iteration until stream completion or failure.
   stream = loop {
     initial .p = start;
@@ -204,7 +204,7 @@ bz_decode_stream_raw(
     initial .acc = out_in;
     initial ccrc = 0;
     initial s_done = false;
-    initial .s_err = 0;
+    initial .s_err: int[0..=3] = 0;
     while !s_done && s_err == 0;
     step = bz_step_stream_raw(data, p, b, c, blim, acc, ccrc, max_out, max_ratio);
     p' = step[0];

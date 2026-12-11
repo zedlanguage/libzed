@@ -1,12 +1,12 @@
 // Singleflight / thundering-herd-proof TTL `Cache` (`libzed::sys::eop::cache`, `PortCaps = []`).
 //
 // Combines:
-// 1. Open-addressed power-of-two hash table (`ht` storing `slot_id + 1`, `0 = empty`) with
-//    tombstone-free backward-shift deletion -> strictly `O(1)` zero-alloc `sf_cache_peek_o1` probe.
+// 1. Open-addressed power-of-two hash table (`ht` storing `slot_id + 1`, `0 = empty`) with tombstone-free
+//    backward-shift deletion -> strictly `O(1)` zero-alloc `sf_cache_peek_o1` probe.
 // 2. Flat-array doubly-linked LRU list + recycled free-slot stack -> strictly `O(1)` MRU touch and
 //    bounded-capacity LRU eviction (zero `O(n)` scans, Perceus `RC = 1` in-place updates).
-// 3. Singleflight in-flight coalescing table tracking active keys and waiter IDs so `k` concurrent
-//    requests for a cold/expired key coalesce into exactly `1` upstream fetch.
+// 3. Singleflight in-flight coalescing table tracking active keys and waiter IDs so `k` concurrent requests
+//    for a cold/expired key coalesce into exactly `1` upstream fetch.
 
 import src.core.ds.{fill_bools, fill_ints};
 
@@ -171,13 +171,7 @@ local sf_ht_rehash(keys: [int], alive: [bool], new_cap: int[16..]) -> [int] = lo
 // --- `O(1)` Flat Doubly-Linked LRU Primitives ---
 
 /// Unlinks slot `idx` from the doubly-linked LRU list in `O(1)`.
-local sf_lru_unlink(
-  head: int,
-  tail: int,
-  prev: [int],
-  next: [int],
-  idx: int,
-) -> (int, int, [int], [int]) {
+local sf_lru_unlink(head: int, tail: int, prev: [int], next: [int], idx: int) -> (int, int, [int], [int]) {
   pr = prev[idx] else #outOfBounds -> -1;
   nx = next[idx] else #outOfBounds -> -1;
   nh = if pr < 0 then nx else head;
@@ -188,13 +182,12 @@ local sf_lru_unlink(
 }
 
 /// Pushes detached slot `idx` onto the MRU front (`head`) of the LRU list in `O(1)`.
-local sf_lru_push_front(
-  head: int,
-  tail: int,
-  prev: [int],
-  next: [int],
-  idx: int,
-) -> (int, int, [int], [int]) {
+local sf_lru_push_front(head: int, tail: int, prev: [int], next: [int], idx: int) -> (
+  int,
+  int,
+  [int],
+  [int],
+) {
   p1 = sf_set_i(prev, idx, -1);
   n1 = sf_set_i(next, idx, head);
   p2 = if head >= 0 { sf_set_i(p1, head, idx) } else { p1 };
@@ -361,8 +354,8 @@ sf_cache_put(
   }
 }
 
-/// Acquires `key` for `caller_id` at `now_ms`: returns `#hit` when fresh, `#coalesced` when an upstream
-/// fetch for `key` is already in flight, or `#fetchLeader` for the single caller elected to load `key`.
+/// Acquires `key` for `caller_id` at `now_ms`: returns `#hit` when fresh, `#coalesced` when an upstream fetch
+/// for `key` is already in flight, or `#fetchLeader` for the single caller elected to load `key`.
 sf_cache_acquire(c: SingleflightCache, key: int, caller_id: int, now_ms: int[0..]) -> (
   SingleflightCache,
   CacheAcquire,
@@ -421,13 +414,10 @@ sf_cache_acquire(c: SingleflightCache, key: int, caller_id: int, now_ms: int[0..
 }
 
 /// Completes a singleflight fetch for `key`, caching `value` with TTL and returning all coalesced waiters.
-sf_cache_complete(
-  c: SingleflightCache,
-  key: int,
-  value: int,
-  now_ms: int[0..],
-  ttl_ms: int[0..],
-) -> (SingleflightCache, [int]) {
+sf_cache_complete(c: SingleflightCache, key: int, value: int, now_ms: int[0..], ttl_ms: int[0..]) -> (
+  SingleflightCache,
+  [int],
+) {
   (c0, ws) = sf_close_flight(c, key);
   (sf_cache_put(c0, key, value, now_ms, ttl_ms), ws)
 }

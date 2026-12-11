@@ -1,9 +1,9 @@
-// Universal extensible `PerceusResource` protocol, constant-stack iterative dependency-DAG
-// drop queue, conservation tracker, and `idempotentWrite` `retry`/`hedge` port policies
-// (`libzed::vfs::resource`, `PortCaps = []`).
+// Universal extensible `PerceusResource` protocol, constant-stack iterative dependency-DAG drop queue,
+// conservation tracker, and `idempotentWrite` `retry`/`hedge` port policies (`libzed::vfs::resource`,
+// `PortCaps = []`).
 //
-// Defines all public resource and policy structs (`ResSpec`, `ResPool`, `WriteIdempPolicy`,
-// `RetryOut`, `HedgeOut`) and delegates heavy DAG teardown and retry/hedge execution to
+// Defines all public resource and policy structs (`ResSpec`, `ResPool`, `WriteIdempPolicy`, `RetryOut`,
+// `HedgeOut`) and delegates heavy DAG teardown and retry/hedge execution to
 // `src.vfs.resource.{dag_drop,policy}` with zero ambient capabilities.
 
 import src.codec.crc.{codec_empty, codec_set_i};
@@ -157,8 +157,8 @@ res_is_conserved(p: ResPool) -> bool = p.open_resources == 0
 
 /// Acquires a managed resource retaining parent dependency handles `deps` (`rc[dep] += 1`).
 ///
-/// Fails closed with `#invalidResource` if `spec.spill_bytes < 0` or any handle in `deps` is
-/// out of range or already released (`rc <= 0`).
+/// Fails closed with `#invalidResource` if `spec.spill_bytes < 0` or any handle in `deps` is out of range or
+/// already released (`rc <= 0`).
 res_acquire_with_deps(p: ResPool, spec: ResSpec, deps: [int]) -> (ResPool, int)
   | #invalidResource = if spec.spill_bytes < 0 { #invalidResource } else {
   // Delegate fail-closed validation and CSR edge retention to `dag_drop.res_retain_deps`.
@@ -406,8 +406,8 @@ struct RetryOut {
   elapsed_ns: int,
 }
 
-/// Deterministic `RetryPolicy` check: rejects non-idempotent external writes before attempt 0
-/// and enforces `deadline_ns` around every attempt/backoff (`status`: `0=Ok, 1=Retryable, 2=Fatal`).
+/// Deterministic `RetryPolicy` check: rejects non-idempotent external writes before attempt 0 and enforces
+/// `deadline_ns` around every attempt/backoff (`status`: `0=Ok, 1=Retryable, 2=Fatal`).
 res_retry_checked(
   pol: WriteIdempPolicy,
   max_retries: int,

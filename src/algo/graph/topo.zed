@@ -1,8 +1,8 @@
 // Deterministic lexicographically smallest Kahn topological sort with binary min-heap
 // (`libzed::algo::graph::topo`, `PortCaps = []`).
 //
-// Runs in `O((V + E) log V)` time, always breaking zero-in-degree ties by smallest vertex ID.
-// Every heap swap and in-degree update uses Perceus `RC = 1` in-place mutation (`-> []`).
+// Runs in `O((V + E) log V)` time, always breaking zero-in-degree ties by smallest vertex ID. Every heap swap
+// and in-degree update uses Perceus `RC = 1` in-place mutation (`-> []`).
 
 import src.algo.graph.csr.{set_int_in_bounds};
 
@@ -47,11 +47,11 @@ local heap_sift_down(h0: [int]) -> [int] {
     do_swap = best2 != i;
     bv2 = arr[best2] else #outOfBounds -> cur;
     // Swap parent `i` with its smaller child `best2` in-place (`RC = 1`).
-    arr' = if do_swap {
+    if do_swap {
       a1: [int] = arr.set(i, bv2) else #outOfBounds -> [];
-      a1.set(best2, cur) else #outOfBounds -> []
-    } else { arr };
-    i' = if do_swap { best2 } else { i };
+      arr' = a1.set(best2, cur) else #outOfBounds -> [];
+      i' = best2;
+    };
     done' = !do_swap;
   }.arr
 }
@@ -78,10 +78,10 @@ local topo_compute_indegrees(n: int[0..], targets: [int]) -> [int] = loop {
   initial .deg = fill_ints(n, 0);
   while ei < targets.len;
   v = targets[ei] else #outOfBounds -> -1;
-  deg' = if v >= 0 && v < n {
+  if v >= 0 && v < n {
     c = deg[v] else #outOfBounds -> 0;
-    set_int_in_bounds(deg, v, c + 1)
-  } else { deg };
+    deg' = set_int_in_bounds(deg, v, c + 1);
+  };
   ei' = ei + 1;
 }.deg;
 
@@ -96,7 +96,9 @@ topo_sort_raw(n: int[0..], offsets: [int], targets: [int]) -> (bool, [int]) {
     initial .hp = [];
     while u < n;
     d = indeg[u] else #outOfBounds -> 1;
-    hp' = if d == 0 { heap_push(hp, u) } else { hp };
+    if d == 0 {
+      hp' = heap_push(hp, u);
+    };
     u' = u + 1;
   }.hp;
   // Phase 2: repeatedly pop the smallest ready vertex and relax its outgoing edges.
@@ -116,9 +118,13 @@ topo_sort_raw(n: int[0..], offsets: [int], targets: [int]) -> (bool, [int]) {
       while ei < hi;
       v = targets[ei] else #outOfBounds -> -1;
       valid_v = v >= 0 && v < n;
-      dv = if valid_v { (d_acc[v] else #outOfBounds -> 1) - 1 } else { -1 };
-      d_acc' = if valid_v { set_int_in_bounds(d_acc, v, dv) } else { d_acc };
-      h_acc' = if valid_v && dv == 0 { heap_push(h_acc, v) } else { h_acc };
+      if valid_v {
+        dv = (d_acc[v] else #outOfBounds -> 1) - 1;
+        d_acc' = set_int_in_bounds(d_acc, v, dv);
+        if dv == 0 {
+          h_acc' = heap_push(h_acc, v);
+        };
+      };
       ei' = ei + 1;
     };
     hp' = relaxed.h_acc;
@@ -132,7 +138,9 @@ topo_sort_raw(n: int[0..], offsets: [int], targets: [int]) -> (bool, [int]) {
       initial .out = [];
       while u < n;
       d = st.deg[u] else #outOfBounds -> 0;
-      out' = if d > 0 { out.push(u) } else { out };
+      if d > 0 {
+        out' = out.push(u);
+      };
       u' = u + 1;
     }.out;
     (false, rem)

@@ -1,9 +1,9 @@
 // LZMA1 range-coded chunk state machine (`libzed::codec::lzma2::chunk`, `PortCaps = []`).
 //
-// Decodes a complete LZMA1 range-coded chunk (`0x00` lead byte + 4-byte BE initial `code` +
-// literal/match/rep symbols up to `uncomp_len` + exact `code == 0` end-of-chunk verification).
-// Bundles range state `rc = (pos, range, code, probs)` and repeat queue `reps = (r0, r1, r2, r3)`
-// into compact tuples so every helper stays concise and cycle-free with `src.codec.lzma2`.
+// Decodes a complete LZMA1 range-coded chunk (`0x00` lead byte + 4-byte BE initial `code` + literal/match/rep
+// symbols up to `uncomp_len` + exact `code == 0` end-of-chunk verification). Bundles range state
+// `rc = (pos, range, code, probs)` and repeat queue `reps = (r0, r1, r2, r3)` into compact tuples so every
+// helper stays concise and cycle-free with `src.codec.lzma2`.
 
 import src.codec.crc.{codec_get_u8, codec_u32_be};
 
@@ -97,8 +97,8 @@ local lz_finish_rep(
 
 /// Dispatches an LZMA1 repeated-distance symbol (`isRepG0`, `isRep0Long`, `isRepG1`, `isRepG2`).
 ///
-/// Short-rep (`isRepG0 == 0 && isRep0Long == 0`) copies 1 byte at `reps[0]` (state `9`/`11`); all
-/// other branches rotate the chosen repeat distance to slot 0 and invoke `lz_finish_rep`.
+/// Short-rep (`isRepG0 == 0 && isRep0Long == 0`) copies 1 byte at `reps[0]` (state `9`/`11`); all other
+/// branches rotate the chosen repeat distance to slot 0 and invoke `lz_finish_rep`.
 local lz_step_rep(
   data: [int],
   end_pos: int,

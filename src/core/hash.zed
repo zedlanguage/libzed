@@ -1,9 +1,9 @@
-// Domain-separated framed BLAKE3-256 hashing, 256-bit digests, 64-bit FNV-1a, and
-// reproducible keyed SplitMix64 PRNG (`libzed::core::hash`, `PortCaps = []`).
+// Domain-separated framed BLAKE3-256 hashing, 256-bit digests, 64-bit FNV-1a, and reproducible keyed
+// SplitMix64 PRNG (`libzed::core::hash`, `PortCaps = []`).
 //
 // Pure and zero global state: delegates core BLAKE3 compression and Merkle-tree chunking to
-// `src.core.hash.blake3` and hexadecimal byte formatting to the standard prelude's `byte_to_hex`.
-// Matches official BLAKE3 test vectors and exact 64-bit FNV-1a / SplitMix64 reference streams.
+// `src.core.hash.blake3` and hexadecimal byte formatting to the standard prelude's `byte_to_hex`. Matches
+// official BLAKE3 test vectors and exact 64-bit FNV-1a / SplitMix64 reference streams.
 
 import src.core.hash.blake3.{b3_hash_with_key, b3_iv, u64_add, u64_mask, u64_mul};
 

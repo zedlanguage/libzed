@@ -1,8 +1,8 @@
-// RFC 1951 LSB-first bit-stream I/O, canonical Huffman tables, length/distance tables,
-// and dynamic Huffman header decoder (`libzed::codec::deflate_huff`, `PortCaps = []`).
+// RFC 1951 LSB-first bit-stream I/O, canonical Huffman tables, length/distance tables, and dynamic Huffman
+// header decoder (`libzed::codec::deflate_huff`, `PortCaps = []`).
 //
-// Preserves the complete public struct and function surface while delegating heavy bitstream,
-// canonical table, and dynamic-header algorithms to `src.codec.deflate_huff.{bits,tables,dynamic}`.
+// Preserves the complete public struct and function surface while delegating heavy bitstream, canonical
+// table, and dynamic-header algorithms to `src.codec.deflate_huff.{bits,tables,dynamic}`.
 
 import src.codec.crc.{codec_empty, codec_zeros};
 

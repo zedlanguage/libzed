@@ -1,11 +1,9 @@
-// Composable deterministic retry/repeat `Schedule` algebra (`libzed::sys::eop::schedule`,
-// `PortCaps = []`).
+// Composable deterministic retry/repeat `Schedule` algebra (`libzed::sys::eop::schedule`, `PortCaps = []`).
 //
-// Stores schedule combinator trees in a flat `[SchedNode]` arena so every `sched_step` runs
-// strictly iteratively in `O(size)` time and `O(depth)` explicit stack space with zero unbounded
-// recursion and zero mutable ambient state. Jitter is deterministic over `SplitMix64` from
-// `src.core.hash`; exponential backoff uses overflow-safe bounded multiplication capped at
-// `max_ms`.
+// Stores schedule combinator trees in a flat `[SchedNode]` arena so every `sched_step` runs strictly
+// iteratively in `O(size)` time and `O(depth)` explicit stack space with zero unbounded recursion and zero
+// mutable ambient state. Jitter is deterministic over `SplitMix64` from `src.core.hash`; exponential backoff
+// uses overflow-safe bounded multiplication capped at `max_ms`.
 
 import src.core.ds.{fill_bools, fill_ints};
 
@@ -80,9 +78,7 @@ local fallback_node() -> SchedNode = SchedNode(
 
 /// Wraps a single leaf `SchedNode` as a 1-node `Schedule`.
 local leaf_sched(kind: SchedKind, p0: int[0..], p1: int[0..], p2: int[0..]) -> Schedule = Schedule(
-  nodes: [
-    SchedNode(kind:, p0:, p1:, p2:, left: -1, right: -1, phase: 0, base_attempt: 0, step_count: 0),
-  ],
+  nodes: [SchedNode(kind:, p0:, p1:, p2:, left: -1, right: -1, phase: 0, base_attempt: 0, step_count: 0)],
   root: 0,
 );
 
@@ -196,12 +192,9 @@ sched_node_count(sched: Schedule) -> int[0..] = sched.nodes.len;
 // --- Overflow-Safe `O(1)` / Bounded Delay Math ---
 
 /// Tail-recursive zero-allocation exponential backoff multiplier capped at `max_ms`.
-local sched_exp_rec(
-  cur: int[0..],
-  factor: int[1..],
-  max_ms: int[0..],
-  rem: int[0..],
-) -> int[0..] = if rem <= 0 || cur >= max_ms { cur } else if cur > max_ms div factor { max_ms } else {
+local sched_exp_rec(cur: int[0..], factor: int[1..], max_ms: int[0..], rem: int[0..]) -> int[0..] = if rem
+  <= 0
+  || cur >= max_ms { cur } else if cur > max_ms div factor { max_ms } else {
   nxt = cur * factor;
   sched_exp_rec(if nxt >= max_ms then max_ms else nxt, factor, max_ms, rem - 1)
 };
@@ -244,7 +237,12 @@ local eval_leaf_node(node: SchedNode, eff: int[0..]) -> (bool, int[0..], SchedNo
     d = sched_exp_delay_o1(node.p0, max(1, node.p1), node.p2, eff);
     (true, d, node with { step_count = eff + 1 })
   },
-  _ -> (false, 0, node),
+  #jittered -> (false, 0, node),
+  #andThen -> (false, 0, node),
+  #both -> (false, 0, node),
+  #either -> (false, 0, node),
+  #whileOutput -> (false, 0, node),
+  #whileElapsed -> (false, 0, node),
 };
 
 // --- Strictly Iterative Explicit-Stack Schedule Stepper ---
@@ -308,7 +306,11 @@ local combine_sched_node(
     d = if lc && rc then min(ld, rd) else if lc then ld else if rc then rd else 0;
     (nodes, set_bool(r_cont, idx, ok), set_int(r_delay, idx, d))
   },
-  _ -> (nodes, set_bool(r_cont, idx, false), r_delay),
+  #once -> (nodes, set_bool(r_cont, idx, false), r_delay),
+  #forever -> (nodes, set_bool(r_cont, idx, false), r_delay),
+  #recurs -> (nodes, set_bool(r_cont, idx, false), r_delay),
+  #spaced -> (nodes, set_bool(r_cont, idx, false), r_delay),
+  #exponential -> (nodes, set_bool(r_cont, idx, false), r_delay),
 };
 
 /// Enters node `idx` during phase 0 of `sched_step`: evaluates leaves directly or pushes child ops.

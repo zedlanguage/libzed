@@ -53,7 +53,7 @@ res_retry_run(
     initial .bo = 0;
     initial done = false;
     // Closed error code: `0 = running/ok`, `1 = #timeout`, `2 = #retryExhausted`, `3 = #nonRetryableErr`.
-    initial .err = 0;
+    initial .err: int[0..=3] = 0;
     while !done && err == 0;
     if deadline_ns >= 0 && cur_ns >= deadline_ns {
       // Deadline expired before launching the next attempt.
@@ -96,10 +96,10 @@ res_retry_run(
     };
   };
   match st.err {
+    0 -> (st.att, st.bo, st.cur_ns - start_ns),
     1 -> #timeout,
     2 -> #retryExhausted,
     3 -> #nonRetryableErr,
-    _ -> (st.att, st.bo, st.cur_ns - start_ns),
   }
 }
 

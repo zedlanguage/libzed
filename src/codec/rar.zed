@@ -1,14 +1,14 @@
-// Pure-Zed RAR4 (`Rar!\x1a\x07\x00`) & RAR5 (`Rar!\x1a\x07\x01\x00`) container parser,
-// Stored + Method 1..5 LZSS/Huffman extractor, and canonical RAR5 builders
-// (`libzed::codec::rar`, `PortCaps = []`). Pure, zero ambient capabilities.
+// Pure-Zed RAR4 (`Rar!\x1a\x07\x00`) & RAR5 (`Rar!\x1a\x07\x01\x00`) container parser, Stored + Method 1..5
+// LZSS/Huffman extractor, and canonical RAR5 builders (`libzed::codec::rar`, `PortCaps = []`). Pure, zero
+// ambient capabilities.
 //
-// Public facade delegating low-level vint/framing, RAR4 decoding, and RAR5 decoding
-// to zero-cycle submodules under `src.codec.rar.*`:
+// Public facade delegating low-level vint/framing, RAR4 decoding, and RAR5 decoding to zero-cycle submodules
+// under `src.codec.rar.*`:
 // - `src.codec.rar.vint`: RAR4/RAR5 magic matchers, LEB128 vint codec, block framing.
 // - `src.codec.rar.rar4`: RAR4 container parser & Stored (`0x30`) extractor.
 // - `src.codec.rar.rar5_dec`: RAR5 container parser & Stored / LZSS+Huffman extractor.
-// - Builders emit canonical RAR5 headers protected by IEEE CRC-32 (`rar5_pack_stored`,
-//   `rar5_pack_lzss`, `rar5_pack_single_lzss`).
+// - Builders emit canonical RAR5 headers protected by IEEE CRC-32 (`rar5_pack_stored`, `rar5_pack_lzss`,
+//   `rar5_pack_single_lzss`).
 
 import src.codec.archive_base.{ArchiveEntry, ArchiveLimits, archive_limits_default, archive_validate_path};
 
@@ -22,9 +22,8 @@ import src.codec.rar.vint.{rar5_frame_block, rar_is_v4_sig, rar_is_v5_sig, rar_p
 
 import src.codec.rar_lzss.{rar5_encode_huff_lzss_block};
 
-/// Builds a canonical RAR5 file header block for entry `e` with packed payload
-/// length `comp_len`, raw payload bytes `raw`, and RAR5 `comp_info` field (`0` for
-/// Stored, `128` for Method 1 LZSS/Huffman version 0).
+/// Builds a canonical RAR5 file header block for entry `e` with packed payload length `comp_len`, raw payload
+/// bytes `raw`, and RAR5 `comp_info` field (`0` for Stored, `128` for Method 1 LZSS/Huffman version 0).
 local rar5_build_file_hdr(e: ArchiveEntry, raw: [int], comp_len: int, cinfo: int) -> [int] {
   // File flags: bit 0 (`1`) = directory; bit 2 (`4`) = IEEE CRC-32 present for files.
   fflags = if e.is_dir { 1 } else { 4 };
@@ -38,9 +37,9 @@ local rar5_build_file_hdr(e: ArchiveEntry, raw: [int], comp_len: int, cinfo: int
   rar5_frame_block(h2)
 }
 
-/// Builds a canonical RAR5 archive using Method 1 LZSS/Huffman compression (`comp_info = 128`).
-/// Fails closed with `#unsafeArchivePath` on invalid entry paths or `#limitExceeded` if
-/// any compressed block exceeds the 24-bit RAR5 block size ceiling.
+/// Builds a canonical RAR5 archive using Method 1 LZSS/Huffman compression (`comp_info = 128`). Fails closed
+/// with `#unsafeArchivePath` on invalid entry paths or `#limitExceeded` if any compressed block exceeds the
+/// 24-bit RAR5 block size ceiling.
 rar5_pack_lzss(entries: [ArchiveEntry]) -> [int] | #unsafeArchivePath | #limitExceeded {
   // RAR5 8-byte signature `Rar!\x1a\x07\x01\x00` followed by Main archive header (type=1).
   sig = [82, 97, 114, 33, 26, 7, 1, 0];
@@ -49,7 +48,7 @@ rar5_pack_lzss(entries: [ArchiveEntry]) -> [int] | #unsafeArchivePath | #limitEx
   st = loop {
     initial i = 0;
     initial .out = codec_append(sig, main_blk);
-    initial .err = 0;
+    initial .err: int[0..=2] = 0;
     while i < entries.len && err == 0;
     e = entries[i] else #outOfBounds -> ArchiveEntry(path: codec_empty(), data: codec_empty(), is_dir: false);
     if !archive_validate_path(e.path) {
@@ -74,14 +73,14 @@ rar5_pack_lzss(entries: [ArchiveEntry]) -> [int] | #unsafeArchivePath | #limitEx
   };
   // Append RAR5 End-of-Archive block (type=5, flags=0, end_flags=0) on success.
   match st.err {
+    0 -> codec_append(st.out, rar5_frame_block([5, 0, 0])),
     1 -> #unsafeArchivePath,
     2 -> #limitExceeded,
-    _ -> codec_append(st.out, rar5_frame_block([5, 0, 0])),
   }
 }
 
-/// Auto-detects RAR4 or RAR5 magic and unpacks under `limits`; fails closed on
-/// corrupt CRCs, encrypted archives, solid/split volumes, or unsafe paths.
+/// Auto-detects RAR4 or RAR5 magic and unpacks under `limits`; fails closed on corrupt CRCs, encrypted
+/// archives, solid/split volumes, or unsafe paths.
 rar_unpack(data: [int], limits: ArchiveLimits) -> [ArchiveEntry]
   | #badRar
   | #encryptedArchive
@@ -93,8 +92,8 @@ rar_unpack(data: [int], limits: ArchiveLimits) -> [ArchiveEntry]
   rar5_unpack(data, limits)
 } else if rar_is_v4_sig(data) { rar4_unpack(data, limits) } else { #badRar };
 
-/// Canonical RAR5 Stored (`method 0`, `comp_info = 0`) container builder with IEEE
-/// CRC-32 protected headers and file payloads (`#unsafeArchivePath` on invalid paths).
+/// Canonical RAR5 Stored (`method 0`, `comp_info = 0`) container builder with IEEE CRC-32 protected headers
+/// and file payloads (`#unsafeArchivePath` on invalid paths).
 rar5_pack_stored(entries: [ArchiveEntry]) -> [int] | #unsafeArchivePath {
   // RAR5 8-byte magic + Main header block (type=1, flags=0, archive_flags=0).
   sig = [82, 97, 114, 33, 26, 7, 1, 0];
@@ -119,8 +118,7 @@ rar5_pack_stored(entries: [ArchiveEntry]) -> [int] | #unsafeArchivePath {
   if st.bad { #unsafeArchivePath } else { codec_append(st.out, rar5_frame_block([5, 0, 0])) }
 }
 
-/// Convenience helper packing a single regular file `(path, data)` into a Method-1
-/// LZSS/Huffman RAR5 archive.
+/// Convenience helper packing a single regular file `(path, data)` into a Method-1 LZSS/Huffman RAR5 archive.
 rar5_pack_single_lzss(path: [int], data: [int]) -> [int]
   | #unsafeArchivePath
   | #limitExceeded = rar5_pack_lzss([ArchiveEntry(path:, data:, is_dir: false)]);
