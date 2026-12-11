@@ -1,11 +1,11 @@
-// Deterministic content-addressed caches: open-addressed power-of-2 probe table (`O(1)`
-// zero-alloc lookup), bounded-byte flat-array LRU cache, and zero-threshold refcount-GC
-// cache (`libzed::sys::cache`, `PortCaps = []`).
+// Deterministic content-addressed caches: open-addressed power-of-2 probe table (`O(1)` zero-alloc lookup),
+// bounded-byte flat-array LRU cache, and zero-threshold refcount-GC cache (`libzed::sys::cache`,
+// `PortCaps = []`).
 //
-// Public facade exporting `FlatCache`, `LruCache`, and `RcCache` and all operations,
-// keeping the `O(1)` zero-allocation `flat_cache_get_o1` probe directly in this unit
-// (`ExpectZero`) while delegating probe scans and eviction array wiring to
-// `src.sys.cache.{flat_ops,evict_ops}`. Pure, zero compiler deps, strictly iterative.
+// Public facade exporting `FlatCache`, `LruCache`, and `RcCache` and all operations, keeping the `O(1)`
+// zero-allocation `flat_cache_get_o1` probe directly in this unit (`ExpectZero`) while delegating probe scans
+// and eviction array wiring to `src.sys.cache.{flat_ops,evict_ops}`. Pure, zero compiler deps, strictly
+// iterative.
 
 import src.core.ds.{fill_ints};
 
@@ -24,16 +24,20 @@ import src.sys.cache.flat_ops.{
 
 // --- 256-Bit Digest Key Splitting Helpers ---
 
-/// Extracts the lower 60-bit cache key half from a `Digest256` (`words[0..2]`).
-cache_digest_key_lo(d: Digest256) -> int = c_get(d.words, 0, 0) + c_get(d.words, 1, 0) * 16777216;
+/// Extracts the lower non-overlapping 60-bit cache key half from `Digest256` (`words[0]` + 28 bits of
+/// `words[1]`).
+cache_digest_key_lo(d: Digest256) -> int = bitAnd(c_get(d.words, 0, 0), 4294967295)
+  + bitAnd(c_get(d.words, 1, 0), 268435455) * 4294967296;
 
-/// Extracts the upper 60-bit cache key half from a `Digest256` (`words[2..4]`).
-cache_digest_key_hi(d: Digest256) -> int = c_get(d.words, 2, 0) + c_get(d.words, 3, 0) * 16777216;
+/// Extracts the upper non-overlapping 60-bit cache key half from `Digest256` (`words[2]` + 28 bits of
+/// `words[3]`).
+cache_digest_key_hi(d: Digest256) -> int = bitAnd(c_get(d.words, 2, 0), 4294967295)
+  + bitAnd(c_get(d.words, 3, 0), 268435455) * 4294967296;
 
 // --- 1. Flat Open-Addressed Content-Addressed Cache (`O(1)` Zero-Alloc Lookup) ---
 
-/// Open-addressed power-of-2 hash table keyed by 120-bit `(k_lo, k_hi)` pairs
-/// (`states`: `0=Empty`, `1=Occupied`, `2=Tombstone`; rehashes at 50% load).
+/// Open-addressed power-of-2 hash table keyed by 120-bit `(k_lo, k_hi)` pairs (`states`: `0=Empty`,
+/// `1=Occupied`, `2=Tombstone`; rehashes at 50% load).
 struct FlatCache {
   local _tag: #flatCache = #flatCache,
   cap: int,
@@ -59,8 +63,8 @@ flat_cache_new(min_cap: int) -> FlatCache {
   )
 }
 
-/// Strictly tail-recursive `O(1)` zero-allocation linear probe (`0 -> 0 B` `ExpectZero`).
-/// Returns `-1` on miss (empty slot or full table wrap), or the stored integer value.
+/// Strictly tail-recursive `O(1)` zero-allocation linear probe (`0 -> 0 B` `ExpectZero`). Returns `-1` on
+/// miss (empty slot or full table wrap), or the stored integer value.
 local flat_probe_tail(c: FlatCache, k_lo: int, k_hi: int, slot: int, steps: int) -> int = if steps >= c.cap {
   // Full table wrap: key absent (defensive termination guard).
   -1
@@ -98,23 +102,33 @@ flat_cache_get_digest(c: FlatCache, d: Digest256) -> int = flat_cache_get_o1(
   cache_digest_key_hi(d),
 );
 
-/// Inserts `(k_lo, k_hi) -> val` into `c` without resizing (caller ensures load `< 50%`).
+/// Inserts `(k_lo, k_hi) -> val` into `c` without resizing (caller ensures load `<= 50%`).
 local flat_insert_no_grow(c: FlatCache, k_lo: int, k_hi: int, val: int) -> FlatCache {
-  // Delegate probe-chain search to `flat_ops` to locate existing key or reusable slot.
-  scan = flat_scan_insert_slot(c.states, c.keys_lo, c.keys_hi, c.cap, k_lo, k_hi);
-  if !scan[0] { c } else {
+  // Unpack all fields before updating so Perceus preserves unique `RC = 1` in-place mutation.
+  cap = c.cap;
+  cnt = c.count;
+  tombs = c.tombstones;
+  klo = c.keys_lo;
+  khi = c.keys_hi;
+  vs = c.vals;
+  sts = c.states;
+  scan = flat_scan_insert_slot(sts, klo, khi, cap, k_lo, k_hi);
+  if !scan[0] {
+    FlatCache(cap:, count: cnt, tombstones: tombs, keys_lo: klo, keys_hi: khi, vals: vs, states: sts)
+  } else {
     dst = scan[1];
     existed = scan[2];
     // Reclaiming a tombstone (`state == 2`) decrements `tombstones` while incrementing `count`.
-    was_tomb = !existed && c_get(c.states, dst, 0) == 2;
-    c with {
-      count = if existed { c.count } else { c.count + 1 },
-      tombstones = if was_tomb { c.tombstones - 1 } else { c.tombstones },
-      keys_lo = c_set(c.keys_lo, dst, k_lo),
-      keys_hi = c_set(c.keys_hi, dst, k_hi),
-      vals = c_set(c.vals, dst, val),
-      states = c_set(c.states, dst, 1),
-    }
+    was_tomb = !existed && c_get(sts, dst, 0) == 2;
+    FlatCache(
+      cap:,
+      count: if existed { cnt } else { cnt + 1 },
+      tombstones: if was_tomb { tombs - 1 } else { tombs },
+      keys_lo: c_set(klo, dst, k_lo),
+      keys_hi: c_set(khi, dst, k_hi),
+      vals: c_set(vs, dst, val),
+      states: c_set(sts, dst, 1),
+    )
   }
 }
 
@@ -141,11 +155,11 @@ local flat_rehash(c: FlatCache, new_cap: int) -> FlatCache {
   }.out
 }
 
-/// Amortized `O(1)` insert; compacts tombstones in place or doubles capacity at 50% load.
+/// Amortized `O(1)` insert; compacts tombstones in place or doubles capacity above 50% load.
 flat_cache_insert(c: FlatCache, k_lo: int, k_hi: int, val: int) -> FlatCache = if !flat_cache_valid(c) {
   c
 } else {
-  base = if (c.count + c.tombstones + 1) * 2 >= c.cap {
+  base = if (c.count + c.tombstones + 1) * 2 > c.cap {
     // Rehash in place when live count is `<= 25%` (tombstone cleanup), else double.
     new_cap = if (c.count + 1) * 4 <= c.cap { c.cap } else { c.cap * 2 };
     flat_rehash(c, new_cap)
@@ -163,8 +177,8 @@ flat_cache_delete(c: FlatCache, k_lo: int, k_hi: int) -> FlatCache = if !flat_ca
 
 // --- 2. Bounded-Byte Deterministic LRU Cache (Flat Doubly-Linked Index Arrays) ---
 
-/// Bounded-byte deterministic LRU cache backed by flat doubly-linked index arrays
-/// (`head`=MRU, `tail`=LRU, `-1`=empty boundary sentinel).
+/// Bounded-byte deterministic LRU cache backed by flat doubly-linked index arrays (`head`=MRU, `tail`=LRU,
+/// `-1`=empty boundary sentinel).
 struct LruCache {
   local _tag: #lruCache = #lruCache,
   max_bytes: int,
@@ -222,8 +236,8 @@ lru_cache_evict_to_budget(c: LruCache) -> LruCache = loop {
   };
 }.cur;
 
-/// Inserts `(key, val)` at MRU head and evicts LRU tail entries until `used_bytes <= max_bytes`.
-/// Returns `(updated_cache, entry_idx)`.
+/// Inserts `(key, val)` at MRU head and evicts LRU tail entries until `used_bytes <= max_bytes`. Returns
+/// `(updated_cache, entry_idx)`.
 lru_cache_put(c: LruCache, key: int, val: int, byte_size: int) -> (LruCache, int) {
   // Clamp every entry to at least 1 byte so eviction progress is strictly monotonic.
   sz = max(1, byte_size);
@@ -305,8 +319,8 @@ rc_cache_release(c: RcCache, id: int) -> RcCache = if id < 0
   c with { refcounts = c_set(c.refcounts, id, sat_sub(rc, 1)) }
 };
 
-/// Deterministic `O(N)` sweep reclaiming every alive entry whose refcount reached `0`.
-/// Returns `(updated_cache, freed_entry_count)`.
+/// Deterministic `O(N)` sweep reclaiming every alive entry whose refcount reached `0`. Returns
+/// `(updated_cache, freed_entry_count)`.
 rc_cache_sweep_zero(c: RcCache) -> (RcCache, int) {
   sw = rc_sweep_arrays(c.alive, c.refcounts, c.sizes, c.live_bytes, c.live_count);
   (c with { alive = sw[0], live_bytes = sw[1], live_count = sw[2] }, sw[3])

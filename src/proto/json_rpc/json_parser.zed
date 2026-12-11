@@ -1,12 +1,11 @@
 // Strict RFC 8259 iterative JSON lexical scanners and explicit-stack structural parser
 // (`src.proto.json_rpc.json_parser`, `PortCaps = []`).
 //
-// Imported by the public `src.proto.json_rpc` facade. Rejects unescaped control bytes,
-// invalid escapes, lone UTF-16 surrogates, leading-zero numbers, trailing commas, trailing
-// garbage, and container nesting exceeding `max_depth`, returning a raw `(root_kind,
-// token_count, max_depth_seen)` triple so zero module cycles exist.
+// Imported by the public `src.proto.json_rpc` facade. Rejects unescaped control bytes, invalid escapes, lone
+// UTF-16 surrogates, leading-zero numbers, trailing commas, trailing garbage, and container nesting exceeding
+// `max_depth`, returning a raw `(root_kind, token_count, max_depth_seen)` triple so zero module cycles exist.
 
-import src.text.text.{ascii_hex_val, is_ascii_digit};
+import src.text.text.{ascii_hex_val, is_ascii_digit, utf8_validate_u8};
 
 // --- Low-Level Byte Access & Whitespace Helpers ---
 
@@ -30,8 +29,8 @@ local jr_skip_json_ws(bs: [int], pos0: int) -> int = loop {
   }
 }.p;
 
-/// Parses exactly 4 ASCII hex digits starting at `bs[pos..pos+4]`, returning `0..=65535`
-/// or `#badHex` if truncated or non-hexadecimal.
+/// Parses exactly 4 ASCII hex digits starting at `bs[pos..pos+4]`, returning `0..=65535` or `#badHex` if
+/// truncated or non-hexadecimal.
 local jr_hex4(bs: [int], pos: int) -> int | #badHex = if pos + 4 > bs.len { #badHex } else {
   match ascii_hex_val(jr_get(bs, pos, 0)) {
     #invalidHex -> #badHex,
@@ -50,9 +49,9 @@ local jr_hex4(bs: [int], pos: int) -> int | #badHex = if pos + 4 > bs.len { #bad
 
 // --- Strict RFC 8259 String, Number & Literal Scanners ---
 
-/// Validates one backslash escape sequence starting at `bs[p] == '\\'`, including
-/// paired UTF-16 surrogates (`\uD800..\uDBFF` followed strictly by `\uDC00..\uDFFF`).
-/// Returns the byte offset immediately after the escape, or `#badEsc`.
+/// Validates one backslash escape sequence starting at `bs[p] == '\\'`, including paired UTF-16 surrogates
+/// (`\uD800..\uDBFF` followed strictly by `\uDC00..\uDFFF`). Returns the byte offset immediately after the
+/// escape, or `#badEsc`.
 local jr_scan_escape(bs: [int], p: int) -> int | #badEsc {
   esc = jr_get(bs, p + 1, 0);
   // Single-character RFC 8259 escapes: `\"`, `\/`, `\\`, `\b`, `\f`, `\n`, `\r`, `\t`.
@@ -76,8 +75,8 @@ local jr_scan_escape(bs: [int], p: int) -> int | #badEsc {
   } else { #badEsc }
 }
 
-/// Scans a strict RFC 8259 quoted string starting at `bs[start] == '"'`, returning the
-/// index immediately after the closing `"` or `#badStr`.
+/// Scans a strict RFC 8259 quoted string starting at `bs[start] == '"'`, returning the index immediately
+/// after the closing `"` or `#badStr`.
 local jr_scan_string(bs: [int], start: int) -> int | #badStr = if start >= bs.len
   || jr_get(bs, start, 0) != 34 { #badStr } else {
   run = loop {
@@ -116,8 +115,8 @@ local jr_scan_digits(bs: [int], start: int) -> int = loop {
   p' = p + 1;
 }.p;
 
-/// Scans the optional `.digits` fraction and optional `[eE][+-]?digits` exponent parts
-/// of an RFC 8259 JSON number starting at `p1`, returning end offset or `#badNum`.
+/// Scans the optional `.digits` fraction and optional `[eE][+-]?digits` exponent parts of an RFC 8259 JSON
+/// number starting at `p1`, returning end offset or `#badNum`.
 local jr_scan_num_tail(bs: [int], p1: int) -> int | #badNum {
   // Optional decimal fraction: `.` MUST be followed by at least one digit.
   frac = if p1 < bs.len && jr_get(bs, p1, 0) == 46 {
@@ -140,8 +139,8 @@ local jr_scan_num_tail(bs: [int], p1: int) -> int | #badNum {
   }
 }
 
-/// Strict RFC 8259 JSON number scanner (forbids leading zeros like `01`, trailing `.`,
-/// and empty exponents), returning the end offset or `#badNum`.
+/// Strict RFC 8259 JSON number scanner (forbids leading zeros like `01`, trailing `.`, and empty exponents),
+/// returning the end offset or `#badNum`.
 local jr_scan_number(bs: [int], start: int) -> int | #badNum {
   p0 = if start < bs.len && jr_get(bs, start, 0) == 45 { start + 1 } else { start };
   if p0 >= bs.len || !is_ascii_digit(jr_get(bs, p0, 0)) { #badNum } else {
@@ -165,8 +164,8 @@ local jr_match_lit(bs: [int], pos: int, lit: [int]) -> bool = if pos + lit.len >
   }.ok
 };
 
-/// Scans one non-container JSON scalar (`string`, `number`, `true`, `false`, or `null`)
-/// at `bs[p]`, returning `(next_pos, root_kind_tag)` (`1=null..4=string`) or `#badVal`.
+/// Scans one non-container JSON scalar (`string`, `number`, `true`, `false`, or `null`) at `bs[p]`, returning
+/// `(next_pos, root_kind_tag)` (`1=null..4=string`) or `#badVal`.
 local jr_scan_scalar(bs: [int], p: int) -> (int, int) | #badVal {
   b = jr_get(bs, p, 0);
   if b == 34 { match jr_scan_string(bs, p) { #badStr -> #badVal, ep -> (ep, 4) } } else if b == 45
@@ -189,8 +188,8 @@ local jr_scan_scalar(bs: [int], p: int) -> (int, int) | #badVal {
 /// Closed parser error status tracked inside `JpState`.
 type JsonScanErr = #ok | #invalidJson | #nestingTooDeep;
 
-/// Internal explicit-stack state threaded across iterations of `json_parse_strict_core`.
-/// `stack` entries: `1=Array, 2=Object`; `expect`: `0=Val, 1=After, 2=KeyOrEnd, 3=Key, 4=Colon`.
+/// Internal explicit-stack state threaded across iterations of `json_parse_strict_core`. `stack` entries:
+/// `1=Array, 2=Object`; `expect`: `0=Val, 1=After, 2=KeyOrEnd, 3=Key, 4=Colon`.
 local struct JpState {
   pos: int,
   stack: [int],
@@ -277,11 +276,14 @@ local jp_step_after(st: JpState, p: int, at_end: bool, b: int) -> JpState = if s
   } else { st with { err = #invalidJson } }
 };
 
-/// Iterative RFC 8259 JSON parser enforcing `max_depth`, returning `(root_kind,
-/// token_count, max_depth_seen)` (`root_kind`: `1=null..6=object`) or an error atom.
+/// Iterative RFC 8259 JSON parser enforcing `max_depth`, returning `(root_kind, token_count, max_depth_seen)`
+/// (`root_kind`: `1=null..6=object`) or an error atom.
 json_parse_strict_core(bs: [int], max_depth: int) -> (int, int, int)
   | #invalidJson
-  | #nestingTooDeep = if max_depth < 1 { #nestingTooDeep } else {
+  | #nestingTooDeep = if max_depth < 1 { #nestingTooDeep } else if !(utf8_validate_u8(bs) is #ok) {
+  // RFC 8259 §8.1 mandates strictly valid UTF-8 across the entire JSON text.
+  #invalidJson
+} else {
   init = JpState(
     pos: jr_skip_json_ws(bs, 0),
     stack: [],

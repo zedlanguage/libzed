@@ -246,7 +246,13 @@ os_proc_audit_allowlist(
 ) -> OsProcAudit {
   filtered = env_filter_apply(filter, host_env);
   cap_ok = proc_cap_validate(cap, allowed_spec) is #ok;
-  cap_denied = match proc_cap_validate(cap, cap_blocked_spec) { #programNotAllowed(_) -> true, _ -> false };
+  cap_denied = match proc_cap_validate(cap, cap_blocked_spec) {
+    #programNotAllowed(_) -> true,
+    #ok -> false,
+    #networkDenied -> false,
+    #timeoutExceeded(_, _) -> false,
+    #notStubbed(_) -> false,
+  };
   if !cap_ok {
     OsProcAudit(
       allowed_ok: false,

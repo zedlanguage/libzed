@@ -1,8 +1,8 @@
 // LZMA2 chunk-framing decoder and canonical 64 KiB encoder (`libzed::codec::lzma2::stream`).
 //
-// Parses the LZMA2 control-byte stream (`0x00` EOP, `0x01`/`0x02` uncompressed stored chunks,
-// `0x80..=0xFF` LZMA1 range-coded chunks with modes `0..=3` for state/property/dict resets),
-// and encodes canonical 64 KiB uncompressed LZMA2 chunk streams. Pure (`PortCaps = []`).
+// Parses the LZMA2 control-byte stream (`0x00` EOP, `0x01`/`0x02` uncompressed stored chunks, `0x80..=0xFF`
+// LZMA1 range-coded chunks with modes `0..=3` for state/property/dict resets), and encodes canonical 64 KiB
+// uncompressed LZMA2 chunk streams. Pure (`PortCaps = []`).
 
 import src.codec.crc.{
   codec_append_slice,
@@ -39,9 +39,9 @@ local lz2_parse_props(data: [int], prop_pos: int, need_props: bool, cur_props: (
 
 /// Decodes one LZMA1 compressed LZMA2 chunk (`ctrl` in `0x80..=0xFF`, `mode` in `0..=3`).
 ///
-/// `lz_st` bundles persistent LZMA1 state `(props, has_props, probs, lstate, reps)`.
-/// Modes: `0` continue, `1` reset state/probs, `2` reset + new props, `3` reset + props + dict.
-/// Returns `(next_pos, next_out, next_dict_start, next_lz_st)` or `#badXz` / `#limitExceeded`.
+/// `lz_st` bundles persistent LZMA1 state `(props, has_props, probs, lstate, reps)`. Modes: `0` continue, `1`
+/// reset state/probs, `2` reset + new props, `3` reset + props + dict. Returns
+/// `(next_pos, next_out, next_dict_start, next_lz_st)` or `#badXz` / `#limitExceeded`.
 local lz2_step_lzma(
   data: [int],
   pos: int,
@@ -127,9 +127,13 @@ local lz2_step_stored(
 
 /// Decodes an LZMA2 stream (`0x01`/`0x02` stored and `0x80..=0xFF` LZMA1 chunks) up to `max_out`.
 ///
-/// Returns `(decoded_bytes, next_pos_after_0x00_eop)` on success, `#badXz` on malformed control
-/// bytes or range-coding errors, and `#limitExceeded` if output exceeds `max_out`.
-lzma2_decode_raw(data: [int], start_pos: int, max_out: int) -> ([int], int) | #badXz | #limitExceeded {
+/// Returns `(decoded_bytes, next_pos_after_0x00_eop)` on success, `#badXz` on malformed control bytes or
+/// range-coding errors, and `#limitExceeded` if output exceeds `max_out`.
+lzma2_decode_raw(data: [int], start_pos: int, max_out: int) -> ([int], int)
+  | #badXz
+  | #limitExceeded = if start_pos < 0 || start_pos > data.len { #badXz } else if max_out < 0 {
+  #limitExceeded
+} else {
   // Error codes inside loop state: `0 = ok`, `1 = #badXz`, `2 = #limitExceeded`.
   init_lz = ((3, 0, 2), false, codec_empty(), 0, (0, 0, 0, 0));
   fin = loop {
@@ -137,6 +141,7 @@ lzma2_decode_raw(data: [int], start_pos: int, max_out: int) -> ([int], int) | #b
     initial .out = codec_empty();
     initial dict_start = 0;
     initial need_dict_reset = true;
+    initial need_state_reset = true;
     initial lz_st = init_lz;
     initial done = false;
     initial .err = 0;
@@ -164,24 +169,32 @@ lzma2_decode_raw(data: [int], start_pos: int, max_out: int) -> ([int], int) | #b
             out' = st[1];
             dict_start' = st[2];
             need_dict_reset' = false;
+            // `0x01` resets the dictionary, so a subsequent LZMA1 chunk must reset state.
+            need_state_reset' = need_state_reset || ctrl == 1;
           },
         }
       } else if ctrl >= 128 {
-        // `0x80..=0xFF`: LZMA1 range-coded chunk with optional state/prop/dict resets.
-        match lz2_step_lzma(data, pos, out, dict_start, need_dict_reset, lz_st, ctrl, max_out) {
-          #badXz -> {
-            err' = 1;
-          },
-          #limitExceeded -> {
-            err' = 2;
-          },
-          st -> {
-            pos' = st[0];
-            out' = st[1];
-            dict_start' = st[2];
-            need_dict_reset' = false;
-            lz_st' = st[3];
-          },
+        // `0x80..=0xFF`: LZMA1 range-coded chunk; reject mode 0 when state reset is required.
+        mode = bitAnd(shr(ctrl, 5), 3);
+        if need_state_reset && mode == 0 {
+          err' = 1;
+        } else {
+          match lz2_step_lzma(data, pos, out, dict_start, need_dict_reset, lz_st, ctrl, max_out) {
+            #badXz -> {
+              err' = 1;
+            },
+            #limitExceeded -> {
+              err' = 2;
+            },
+            st -> {
+              pos' = st[0];
+              out' = st[1];
+              dict_start' = st[2];
+              need_dict_reset' = false;
+              need_state_reset' = false;
+              lz_st' = st[3];
+            },
+          }
         }
       } else {
         // Reserved control bytes `0x03..=0x7F` fail closed.
@@ -191,7 +204,7 @@ lzma2_decode_raw(data: [int], start_pos: int, max_out: int) -> ([int], int) | #b
   };
   // Map loop error code back to the typed LZMA2 error union.
   match fin.err { 1 -> #badXz, 2 -> #limitExceeded, _ -> (fin.out, fin.pos) }
-}
+};
 
 /// Canonical `O(N)` LZMA2 encoder emitting 64 KiB uncompressed chunks (`0x01`/`0x02`) + `0x00` EOP.
 ///

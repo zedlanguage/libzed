@@ -1,11 +1,11 @@
-// Unified Container-Agnostic VFS & Universal `PerceusResource` facade (`libzed::vfs::core`,
-// `PortCaps = []`): nested `!/` chain resolution, iterative recursive archive walk, and
-// deterministic cache/spill/FD teardown with conservation audit.
+// Unified Container-Agnostic VFS & Universal `PerceusResource` facade (`libzed::vfs::core`, `PortCaps = []`):
+// nested `!/` chain resolution, iterative recursive archive walk, and deterministic cache/spill/FD teardown
+// with conservation audit.
 //
 // Exports:
 //   - `VfsContext`, `VfsWalkItem`, `VfsWalkFrame`: unified VFS session + DFS walk records.
-//   - Session lifecycle (`vfs_state_new`, `vfs_context_new`, `vfs_context_default`,
-//     `vfs_teardown_state`, `vfs_teardown_context`, `vfs_context_is_clean`).
+//   - Session lifecycle (`vfs_state_new`, `vfs_context_new`, `vfs_context_default`, `vfs_teardown_state`,
+//     `vfs_teardown_context`, `vfs_context_is_clean`).
 //   - `vfs_resolve_chain`: delegates iterative multi-hop `!/` resolution to `src.vfs.core.chain`.
 //   - `vfs_walk_recursive`: constant-stack iterative DFS over nested containers up to
 //     `min(max_depth, remaining_budget_depth)`.
@@ -50,8 +50,8 @@ struct VfsContext {
   resources: ResPool,
 }
 
-/// Constructs a fresh `VfsState` from explicit cache `policy` and anti-bomb `budget`.
-/// Initializes `next_spill_id` at `1` so spill IDs stay distinct from memory slices (`0`).
+/// Constructs a fresh `VfsState` from explicit cache `policy` and anti-bomb `budget`. Initializes
+/// `next_spill_id` at `1` so spill IDs stay distinct from memory slices (`0`).
 vfs_state_new(policy: VfsCachePolicy, budget: VfsBudgetConfig) -> VfsState = VfsState(
   allowance: vfs_allowance_new(budget),
   policy:,
@@ -82,8 +82,8 @@ vfs_teardown_context(ctx: VfsContext) -> VfsContext = ctx with { state = vfs_tea
 vfs_context_is_clean(ctx: VfsContext) -> bool = vfs_tracker_is_clean(ctx.state.tracker)
   && res_is_conserved(ctx.resources);
 
-/// Resolves a nested `!/` chain (`inner.zip!/nested.tar!/hello.txt`) over `root_slice`,
-/// staying zero-copy across stored chains and enforcing nesting/inflation budgets.
+/// Resolves a nested `!/` chain (`inner.zip!/nested.tar!/hello.txt`) over `root_slice`, staying zero-copy
+/// across stored chains and enforcing nesting/inflation budgets.
 vfs_resolve_chain(root_slice: VfsSlice, chain: [int], leaf_hint: int, expected_reads: int, st0: VfsState) -> (
   VfsSlice,
   VfsState,
@@ -132,9 +132,9 @@ struct VfsWalkFrame {
   depth: int,
 }
 
-/// Probes a single non-directory entry `rec` as a potential nested container when `depth < eff_max`
-/// and `vfs_should_probe_nested(rec)` holds. Returns `(next_stack, next_state, err_code)` where
-/// `err_code` is `0` on normal/skipped probe or `1..=3` on hard budget/security/checksum failure.
+/// Probes a single non-directory entry `rec` as a potential nested container when `depth < eff_max` and
+/// `vfs_should_probe_nested(rec)` holds. Returns `(next_stack, next_state, err_code)` where `err_code` is `0`
+/// on normal/skipped probe or `1..=3` on hard budget/security/checksum failure.
 local vfs_walk_probe_child(
   m: VfsMount,
   rec: VfsEntryRec,
@@ -161,8 +161,8 @@ local vfs_walk_probe_child(
   }
 } else { (stk, st, 0) };
 
-/// Emits every entry of mounted container `m` into `out0`, probing candidate child containers
-/// up to `eff_max` depth and pushing sniffed nested containers onto the explicit DFS stack `stk0`.
+/// Emits every entry of mounted container `m` into `out0`, probing candidate child containers up to `eff_max`
+/// depth and pushing sniffed nested containers onto the explicit DFS stack `stk0`.
 local vfs_walk_frame(
   m: VfsMount,
   fr: VfsWalkFrame,
@@ -200,8 +200,8 @@ local vfs_walk_frame(
   (inner.acc_o, inner.acc_s, inner.acc_st, inner.e)
 }
 
-/// Strictly iterative DFS walk across nested containers up to `min(max_depth, budget_depth)`.
-/// Never recurses on the call stack; halts immediately on budget, path, checksum, or format errors.
+/// Strictly iterative DFS walk across nested containers up to `min(max_depth, budget_depth)`. Never recurses
+/// on the call stack; halts immediately on budget, path, checksum, or format errors.
 vfs_walk_recursive(root_slice: VfsSlice, max_depth: int, st0: VfsState) -> ([VfsWalkItem], VfsState)
   | #limitExceeded
   | #unsafeArchivePath
@@ -219,9 +219,13 @@ vfs_walk_recursive(root_slice: VfsSlice, max_depth: int, st0: VfsState) -> ([Vfs
     initial .cur_st = st0;
     initial .err: int[0..=4] = 0;
     while stk.len > 0 && err == 0;
-    top_i = stk.len - 1;
-    fr = stk[top_i] else #outOfBounds -> VfsWalkFrame(slice: root_slice, prefix: codec_empty(), depth: 0);
-    stk0 = stk.slice(0, top_i);
+    // Strictly O(1) stack pop via `.pop()` (avoids `O(N^2)` stack-copying via `.slice`).
+    popped = match stk.pop() {
+      #empty -> (stk, VfsWalkFrame(slice: root_slice, prefix: codec_empty(), depth: 0)),
+      p -> p,
+    };
+    stk0 = popped[0];
+    fr = popped[1];
     match vfs_open_for_walk(fr.slice, cur_st) {
       #limitExceeded -> {
         err' = 1;

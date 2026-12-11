@@ -4,7 +4,7 @@
 // Imported by the capability-bearing `src.sys.fs` facade. Uses prelude `byte_to_hex` (retiring the duplicated
 // 17-arm `hex_nibble` ladder) and balanced `join_str` so zero loop `++` string accumulation exists.
 
-import src.text.text.{join_str, u8_eq, u8_split_byte};
+import src.text.text.{join_str, u8_eq};
 
 /// Empty byte-slice helper for unreachable out-of-bounds array fallbacks.
 fs_empty_u8() -> [int] = [];
@@ -18,27 +18,26 @@ fs_str_to_u8(s: Utf8String) -> [int] = loop i {
 }.out;
 
 /// Returns `true` iff `bs` is empty, contains NUL (`0`) or backslash (`92`), or contains any `..`
-/// parent-traversal path segment (matching runtime `normalize_port_path` fail-closed rules).
+/// parent-traversal path segment (single-pass zero-allocation check matching runtime fail-closed rules).
 fs_has_os_traversal_u8(bs: [int]) -> bool = if bs.len == 0 { true } else {
-  has_bad_byte = loop i {
+  st = loop i {
+    initial .seg_len = 0;
+    initial .dots = 0;
     initial .bad = false;
     while i < bs.len && !bad;
     b = bs[i] else #outOfBounds -> 0;
     if b == 0 || b == 92 {
       bad' = true;
+    } else if b == 47 {
+      bad' = seg_len == 2 && dots == 2;
+      seg_len' = 0;
+      dots' = 0;
+    } else {
+      seg_len' = seg_len + 1;
+      dots' = if b == 46 { dots + 1 } else { dots };
     };
-  }.bad;
-  if has_bad_byte { true } else {
-    parts = u8_split_byte(bs, 47);
-    loop i {
-      initial .bad = false;
-      while i < parts.len && !bad;
-      seg = parts[i] else #outOfBounds -> fs_empty_u8();
-      if seg.len == 2 && (seg[0] else #outOfBounds -> 0) == 46 && (seg[1] else #outOfBounds -> 0) == 46 {
-        bad' = true;
-      };
-    }.bad
-  }
+  };
+  st.bad || st.seg_len == 2 && st.dots == 2
 };
 
 /// Initializes a joined path byte buffer (`"/"` for absolute paths, `[]` for relative).
@@ -73,29 +72,35 @@ local join_u8_segments(segs: [[int]], absolute: bool) -> [int] {
   }.out
 }
 
-/// Lexically normalizes a POSIX byte path (`/`=47, `.`=46), collapsing duplicate slashes and `.`, popping
-/// `..`, and failing closed with `#pathTraversal` on root escape.
+/// Lexically normalizes a POSIX byte path (`/`=47, `.`=46) in one pass, rejecting embedded NUL (`0`) and
+/// backslash (`92`), collapsing duplicate slashes and `.`, popping `..`, and failing closed with
+/// `#pathTraversal` on root escape.
 fs_normalize_path_u8(raw: [int]) -> [int] | #pathTraversal {
   absolute = raw.len > 0 && (raw[0] else #outOfBounds -> 0) == 47;
-  parts = u8_split_byte(raw, 47);
   st = loop {
     initial i = 0;
+    initial seg_start = 0;
     initial .stack: [[int]] = [];
     initial .escaped = false;
-    while i < parts.len && !escaped;
-    seg = parts[i] else #outOfBounds -> fs_empty_u8();
-    is_empty = seg.len == 0;
-    is_dot = seg.len == 1 && (seg[0] else #outOfBounds -> 0) == 46;
-    is_dotdot = seg.len == 2
-      && (seg[0] else #outOfBounds -> 0) == 46
-      && (seg[1] else #outOfBounds -> 0) == 46;
-    if is_dotdot && stack.len == 0 {
-      // Attempting to pop above the path root fails closed immediately.
+    while i <= raw.len && !escaped;
+    at_end = i == raw.len;
+    b = if at_end { 47 } else { raw[i] else #outOfBounds -> 0 };
+    if !at_end && (b == 0 || b == 92) {
       escaped' = true;
-    } else if is_dotdot {
-      stack' = match stack.pop() { #empty -> [], p -> p[0] };
-    } else if !is_empty && !is_dot {
-      stack' = stack.push(seg);
+    } else if b == 47 {
+      slen = i - seg_start;
+      c0 = if slen >= 1 { raw[seg_start] else #outOfBounds -> 0 } else { 0 };
+      c1 = if slen >= 2 { raw[seg_start + 1] else #outOfBounds -> 0 } else { 0 };
+      is_dot = slen == 1 && c0 == 46;
+      is_dotdot = slen == 2 && c0 == 46 && c1 == 46;
+      if is_dotdot && stack.len == 0 {
+        escaped' = true;
+      } else if is_dotdot {
+        stack' = match stack.pop() { #empty -> [], p -> p[0] };
+      } else if slen > 0 && !is_dot {
+        stack' = stack.push(raw.slice(seg_start, i));
+      };
+      seg_start' = i + 1;
     };
     i' = i + 1;
   };
@@ -164,7 +169,7 @@ fs_path_is_under_u8(norm_path: [int], norm_prefix: [int]) -> bool = if norm_pref
   p0 = norm_prefix[0] else #outOfBounds -> 0;
   match p0 {
     47 -> norm_path.len > 0 && (norm_path[0] else #outOfBounds -> 0) == 47,
-    46 -> norm_path.len == 0 || (norm_path[0] else #outOfBounds -> 0) != 47,
+    46 -> norm_path.len > 0 && (norm_path[0] else #outOfBounds -> 0) != 47,
     _ -> norm_path.len >= 1
       && (norm_path[0] else #outOfBounds -> 0) == p0
       && (norm_path.len == 1 || (norm_path[1] else #outOfBounds -> 0) == 47),

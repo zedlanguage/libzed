@@ -1,9 +1,9 @@
 // bzip2 block framing and stream loop decoder (`libzed::codec::bzip2_dec::block`).
 //
-// Coordinates block header parsing (block CRC-32, randomized bit rejection, 24-bit `orig_ptr`,
-// active-byte bitmap, selector & Huffman table counts), per-block MSB CRC-32 verification, and
-// stream-level block (`0x314159265359`) vs EOS (`0x177245385090`) dispatch with rolling combined
-// CRC-32 checks. Pure (`PortCaps = []`), zero I/O, zero cycle with `src.codec.bzip2_dec`.
+// Coordinates block header parsing (block CRC-32, randomized bit rejection, 24-bit `orig_ptr`, active-byte
+// bitmap, selector & Huffman table counts), per-block MSB CRC-32 verification, and stream-level block
+// (`0x314159265359`) vs EOS (`0x177245385090`) dispatch with rolling combined CRC-32 checks. Pure
+// (`PortCaps = []`), zero I/O, zero cycle with `src.codec.bzip2_dec`.
 
 import src.codec.bzip2_dec.bits.{bz_br_align_byte_pos_raw, bz_br_bits_raw, bz_br_u32_raw};
 
@@ -149,8 +149,11 @@ local bz_step_stream_raw(
     mh -> match bz_br_bits_raw(data, mh[0], mh[1], mh[2], 24) {
       #badBzip2 -> (p, b, c, acc, ccrc, false, 1),
       ml -> if mh[3] == 3227993 && ml[3] == 2511705 {
-        // Compressed data block (`0x314159265359`, hex digits of pi).
-        match bz_decode_one_block_raw(data, ml[0], ml[1], ml[2], blim, max_out - acc.len) {
+        // Compressed data block (`0x314159265359`, hex digits of pi). Bound BWT block memory by the exact 5/4
+        // RLE1 upper bound of remaining output budget.
+        rem_out = max_out - acc.len;
+        eff_blim = min(blim, max(0, rem_out) * 5 div 4 + 4);
+        match bz_decode_one_block_raw(data, ml[0], ml[1], ml[2], max(0, eff_blim), rem_out) {
           #badBzip2 -> (p, b, c, acc, ccrc, false, 1),
           #corruptChecksum -> (p, b, c, acc, ccrc, false, 2),
           #limitExceeded -> (p, b, c, acc, ccrc, false, 3),
@@ -183,8 +186,8 @@ local bz_step_stream_raw(
 
 /// Decodes one bzip2 stream body starting right after `BZh<level>` until EOS magic + combined CRC.
 ///
-/// Returns `(aligned_next_pos, accumulated_output, err_code)` where `err_code` is `0 = ok`,
-/// `1 = #badBzip2`, `2 = #corruptChecksum`, `3 = #limitExceeded`.
+/// Returns `(aligned_next_pos, accumulated_output, err_code)` where `err_code` is `0 = ok`, `1 = #badBzip2`,
+/// `2 = #corruptChecksum`, `3 = #limitExceeded`.
 bz_decode_stream_raw(
   data: [int],
   start: int,

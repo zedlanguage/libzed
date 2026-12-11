@@ -1,10 +1,9 @@
-// Flat-arena congruence-closure e-graph, bounded equality saturation, Knuth-Dijkstra
-// acyclic minimum-cost extraction, and independent proof-forest verification
-// (`libzed::algo::egraph`, `PortCaps = []`).
+// Flat-arena congruence-closure e-graph, bounded equality saturation, Knuth-Dijkstra acyclic minimum-cost
+// extraction, and independent proof-forest verification (`libzed::algo::egraph`, `PortCaps = []`).
 //
-// Pure, zero compiler dependencies, strictly iterative. Heavy hash-consing, rebuild,
-// extraction, and certificate verification kernels live in `src.algo.egraph.kernels`
-// while this module preserves the complete public struct and function API.
+// Pure, zero compiler dependencies, strictly iterative. Heavy hash-consing, rebuild, extraction, and
+// certificate verification kernels live in `src.algo.egraph.kernels` while this module preserves the complete
+// public struct and function API.
 
 import src.algo.egraph.kernels.{
   eg_extract_fixpoint_raw,
@@ -107,8 +106,8 @@ eg_find_root_o1(uf: UnionFind, cls: int) -> int = if cls < 0 || cls >= uf.parent
   uf_find_root(uf, cls) + 1
 };
 
-/// Hash-consing e-node insertion; validates opcode arity and child bounds, returning `(eg, -1)`
-/// when invalid or at capacity.
+/// Hash-consing e-node insertion; validates opcode arity and child bounds, returning `(eg, -1)` when invalid
+/// or at capacity.
 eg_add_node(eg: EGraph, op: int, raw_c0: int, raw_c1: int, val: int) -> (EGraph, int) {
   live = eg.node_op.len;
   // Reject unknown opcodes, forward/OOB child references, or missing required operands.
@@ -172,37 +171,40 @@ eg_union(eg: EGraph, a: int, b: int, rule_id: int) -> (EGraph, bool) = if a < 0
 
 // --- Congruence Closure & Bounded Equality Saturation ---
 
-/// Congruence-closure rebuild: re-canonicalizes children, rebuilds hash-cons slots, and merges
-/// congruent e-classes (logging `rule_id = 99`) until fixpoint or 16 passes.
-eg_rebuild(eg: EGraph) -> EGraph = loop {
-  initial .cur = eg;
-  initial merged_any = true;
-  initial guard = 0;
-  while merged_any && guard < 16;
-  pass = eg_rebuild_pass_raw(
-    cur.uf,
-    cur.node_op,
-    cur.node_c0,
-    cur.node_c1,
-    cur.node_val,
-    cur.node_cls,
-    cur.ht_cap,
-    cur.pf_lhs,
-    cur.pf_rhs,
-    cur.pf_rule,
-  );
-  cur' = cur with {
-    uf = pass[0],
-    node_c0 = pass[1],
-    node_c1 = pass[2],
-    ht_slots = pass[3],
-    pf_lhs = pass[4],
-    pf_rhs = pass[5],
-    pf_rule = pass[6],
-  };
-  merged_any' = pass[7];
-  guard' = guard + 1;
-}.cur;
+/// Congruence-closure rebuild: re-canonicalizes children, rebuilds hash-cons slots, and merges congruent
+/// e-classes (logging `rule_id = 99`) until fixpoint.
+eg_rebuild(eg: EGraph) -> EGraph {
+  max_passes = max(16, eg.node_op.len + 1);
+  loop {
+    initial .cur = eg;
+    initial merged_any = true;
+    initial guard = 0;
+    while merged_any && guard < max_passes;
+    pass = eg_rebuild_pass_raw(
+      cur.uf,
+      cur.node_op,
+      cur.node_c0,
+      cur.node_c1,
+      cur.node_val,
+      cur.node_cls,
+      cur.ht_cap,
+      cur.pf_lhs,
+      cur.pf_rhs,
+      cur.pf_rule,
+    );
+    cur' = cur with {
+      uf = pass[0],
+      node_c0 = pass[1],
+      node_c1 = pass[2],
+      ht_slots = pass[3],
+      pf_lhs = pass[4],
+      pf_rhs = pass[5],
+      pf_rule = pass[6],
+    };
+    merged_any' = pass[7];
+    guard' = guard + 1;
+  }.cur
+}
 
 /// Applies standard algebraic ring identities to one e-node `i` using per-class constant tables.
 ///

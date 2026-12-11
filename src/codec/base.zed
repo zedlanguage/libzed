@@ -1,12 +1,12 @@
-// Binary and text codecs (`libzed::codec::base`, `PortCaps = []`) built atop prelude
-// `codec{,_bin,_text}.zed` and `text.zed`:
+// Binary and text codecs (`libzed::codec::base`, `PortCaps = []`) built atop prelude `codec{,_bin,_text}.zed`
+// and `text.zed`:
 // - `BinWriter` / `BinReader`: fixed-width integers, ULEB128/SLEB128 varints, and magic/version frames.
 // - Strict RFC 4648 Hex and Base64 codecs (`hex_*`, `base64_*`).
 // - Deterministic streaming `JsonWriter` and RFC 8259 `json_escape_u8`.
 // - RFC 4180 CSV field and row encoders (`csv_encode_*`).
 //
-// Heavy encoding/decoding kernels live in `src.codec.base.{bin_ops,text_enc}`; this module defines
-// all public structs (`BinWriter`, `BinReader`, `JsonWriter`) and exposes the full public API.
+// Heavy encoding/decoding kernels live in `src.codec.base.{bin_ops,text_enc}`; this module defines all public
+// structs (`BinWriter`, `BinReader`, `JsonWriter`) and exposes the full public API.
 
 import src.codec.base.bin_ops.{
   bin_decode_u16,
@@ -27,6 +27,7 @@ import src.codec.base.text_enc.{
   hex_decode_bytes,
   hex_encode_bytes,
   json_escape_bytes,
+  json_escape_str_impl,
 };
 
 import src.codec.crc.{codec_bytes_eq, codec_get_u8};
@@ -225,6 +226,9 @@ base64_decode_u8(enc: [int]) -> [int] | BadEncoding = base64_decode_bytes(enc);
 /// Escapes an ASCII/Unicode scalar sequence for RFC 8259 JSON string literals.
 json_escape_u8(bs: [int]) -> Utf8String = json_escape_bytes(bs);
 
+/// Escapes a `Utf8String` for RFC 8259 JSON string literals (`\"`, `\\`, controls, Unicode).
+json_escape_str(s: Utf8String) -> Utf8String = json_escape_str_impl(s);
+
 // --- 4. Streaming Deterministic JSON Writer ---
 
 /// Streaming deterministic JSON serializer tracking per-container comma state on `need_comma`.
@@ -243,8 +247,8 @@ json_new() -> JsonWriter = JsonWriter(out: "", need_comma: []);
 /// Extracts the serialized JSON string from `w`.
 json_finish(w: JsonWriter) -> Utf8String = w.out;
 
-/// Emits a leading `,` when required by the innermost open container and marks subsequent items
-/// as needing a comma. Uses `else #outOfBounds -> []` to preserve Perceus `RC == 1` in-place update.
+/// Emits a leading `,` when required by the innermost open container and marks subsequent items as needing a
+/// comma. Uses `else #outOfBounds -> []` to preserve Perceus `RC == 1` in-place update.
 local json_emit_comma(w: JsonWriter) -> JsonWriter = if w.need_comma.len == 0 { w } else {
   top_i = w.need_comma.len - 1;
   need = w.need_comma[top_i] else #outOfBounds -> false;

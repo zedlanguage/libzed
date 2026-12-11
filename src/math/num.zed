@@ -1,10 +1,9 @@
-// Exact unbounded number theory, canonical rationals, interval & congruence domains,
-// IEEE 754 `totalOrder`, tensor shape/stride/broadcasting, and quantization/Revolve helpers
-// (`libzed::math::num`, `PortCaps = []`).
+// Exact unbounded number theory, canonical rationals, interval & congruence domains, IEEE 754 `totalOrder`,
+// tensor shape/stride/broadcasting, and quantization/Revolve helpers (`libzed::math::num`, `PortCaps = []`).
 //
-// Extends prelude `math.zed` / `algebras.zed` without overlap. Heavy number-theory and tensor
-// shape kernels live in `src.math.num.{number_theory,tensor_ops}` while this module preserves
-// all public structs, type aliases, and function entrypoints.
+// Extends prelude `math.zed` / `algebras.zed` without overlap. Heavy number-theory and tensor shape kernels
+// live in `src.math.num.{number_theory,tensor_ops}` while this module preserves all public structs, type
+// aliases, and function entrypoints.
 
 import src.math.num.number_theory.{
   ceil_div_impl,
@@ -47,8 +46,8 @@ mod_inv(a: int, m: int) -> int | #noInverse = mod_inv_impl(a, m);
 /// Refusal-safe Chinese Remainder Theorem solution `x == rem (mod modulus)`.
 struct CrtResult { rem: int, modulus: int }
 
-/// Solves `x == r1 (mod m1)` and `x == r2 (mod m2)` for `m1, m2 > 0`, returning
-/// `#incompatibleModuli` whenever `(r2 - r1) mod gcd(m1, m2) != 0`.
+/// Solves `x == r1 (mod m1)` and `x == r2 (mod m2)` for `m1, m2 > 0`, returning `#incompatibleModuli`
+/// whenever `(r2 - r1) mod gcd(m1, m2) != 0`.
 crt(r1: int, m1: int, r2: int, m2: int) -> CrtResult | #incompatibleModuli = match crt_raw(r1, m1, r2, m2) {
   #incompatibleModuli -> #incompatibleModuli,
   pair -> CrtResult(rem: pair[0], modulus: pair[1]),
@@ -168,8 +167,8 @@ iv_singleton(v: int) -> IntInterval = IntInterval(lo: #finite(v:), hi: #finite(v
 /// Closed finite interval `[lo, hi]` (empty when `lo > hi`).
 iv_range(lo: int, hi: int) -> IntInterval = IntInterval(lo: #finite(v: lo), hi: #finite(v: hi));
 
-/// Returns `true` iff interval `iv` contains zero integers (`!(lo <= hi)`).
-iv_is_empty(iv: IntInterval) -> bool = !bound_le(iv.lo, iv.hi);
+/// Returns `true` iff interval `iv` contains zero integers (`lo == +inf`, `hi == -inf`, or `lo > hi`).
+iv_is_empty(iv: IntInterval) -> bool = iv.lo is #posInf || iv.hi is #negInf || !bound_le(iv.lo, iv.hi);
 
 /// Returns `true` iff integer `x` lies inside `[iv.lo, iv.hi]`.
 iv_contains(iv: IntInterval, x: int) -> bool = !iv_is_empty(iv)
@@ -208,8 +207,8 @@ iv_widen(prev: IntInterval, next: IntInterval) -> IntInterval = if iv_is_empty(p
 
 /// Exact modular congruence `x == rem (mod modulus)`.
 ///
-/// Encoding: `modulus < 0` denotes bottom (empty), `modulus == 0` denotes singleton `{rem}`,
-/// `modulus == 1` denotes top (`Z`), and `modulus > 1` denotes `rem + modulus * Z`.
+/// Encoding: `modulus < 0` denotes bottom (empty), `modulus == 0` denotes singleton `{rem}`, `modulus == 1`
+/// denotes top (`Z`), and `modulus > 1` denotes `rem + modulus * Z`.
 struct Congruence { rem: int, modulus: int }
 
 /// Canonical bottom (empty) congruence.
@@ -254,8 +253,8 @@ f64_is_nan(x: f64) -> bool = x != x;
 /// Returns `true` iff IEEE 754 float `x` is `+inf` or `-inf`.
 f64_is_inf(x: f64) -> bool = x == 1.0 / 0.0 || x == -1.0 / 0.0;
 
-/// IEEE 754 `totalOrder` comparison: `-0.0 < +0.0` (via `1.0 / a` giving `-inf < +inf`) and
-/// NaN ordered strictly above `+inf`.
+/// IEEE 754 `totalOrder` comparison: `-0.0 < +0.0` (via `1.0 / a` giving `-inf < +inf`) and NaN ordered
+/// strictly above `+inf`.
 f64_total_cmp(a: f64, b: f64) -> Ordering = if f64_is_nan(a) {
   if f64_is_nan(b) { #eq } else { #gt }
 } else if f64_is_nan(b) { #lt } else if a == 0.0 && b == 0.0 { compare(1.0 / a, 1.0 / b) } else {
@@ -319,13 +318,14 @@ quant_bits(fmt: QuantFormat) -> int = match fmt {
   #fp8 -> 8,
   #mxfp -> 8,
   #nvfp4 -> 4,
-  #fixed(m, n) -> m + n,
+  #fixed(m, n) -> max(0, m) + max(0, n),
 };
 
 /// Returns the ceiling byte storage required to pack `elems` values of format `fmt`.
-quant_packed_bytes(fmt: QuantFormat, elems: int) -> int = if elems <= 0 { 0 } else {
-  (elems * quant_bits(fmt) + 7) div 8
-};
+quant_packed_bytes(fmt: QuantFormat, elems: int) -> int {
+  bits = quant_bits(fmt);
+  if elems <= 0 || bits <= 0 { 0 } else { (elems * bits + 7) div 8 }
+}
 
 /// Exact binary `int -> f64` conversion in `O(log |n|)` steps.
 int_to_f64(n: int) -> f64 = int_to_f64_impl(n);
@@ -344,19 +344,30 @@ revolve_max_steps(snaps: int, reps: int) -> int[0..] = revolve_max_steps_impl(sn
 
 // --- Hardware-PMU `1x`-vs-`8x` Scaling Ratio Predicates ---
 
-/// Returns `true` iff `scaled / base <= 9.0` (preferred linear `1x -> 8x` scaling bound).
+/// Returns `true` iff `base` and `scaled` are finite and `scaled / base <= 9.0` (preferred bound).
 scaling_within_preferred(base: f64, scaled: f64) -> bool = base > 0.0
+  && !f64_is_inf(base)
   && scaled >= 0.0
+  && !f64_is_inf(scaled)
   && scaled / base <= 9.0;
 
-/// Returns `true` iff `scaled / base < 10.5` (hard cap on linear `1x -> 8x` scaling).
-scaling_within_hard_cap(base: f64, scaled: f64) -> bool = base > 0.0 && scaled >= 0.0 && scaled / base < 10.5;
+/// Returns `true` iff `base` and `scaled` are finite and `scaled / base < 10.5` (hard cap).
+scaling_within_hard_cap(base: f64, scaled: f64) -> bool = base > 0.0
+  && !f64_is_inf(base)
+  && scaled >= 0.0
+  && !f64_is_inf(scaled)
+  && scaled / base < 10.5;
 
-/// Returns `true` iff `scaled / base <= 1.5` (`O(1)` constant-work `1x -> 8x` bound).
-scaling_is_o1(base: f64, scaled: f64) -> bool = base > 0.0 && scaled >= 0.0 && scaled / base <= 1.5;
+/// Returns `true` iff `base` and `scaled` are finite and `scaled / base <= 1.5` (`O(1)` bound).
+scaling_is_o1(base: f64, scaled: f64) -> bool = base > 0.0
+  && !f64_is_inf(base)
+  && scaled >= 0.0
+  && !f64_is_inf(scaled)
+  && scaled / base <= 1.5;
 
-/// Returns `true` iff `scaled / base <= 2.0` (`O(log N)` sublinear `1x -> 8x` bound).
-scaling_is_ologn(base: f64, scaled: f64) -> bool = base > 0.0 && scaled >= 0.0 && scaled / base <= 2.0 test {
-  (100.0, 180.0) -> true,
-  (100.0, 250.0) -> false,
-}
+/// Returns `true` iff `base` and `scaled` are finite and `scaled / base <= 2.0` (`O(log N)` bound).
+scaling_is_ologn(base: f64, scaled: f64) -> bool = base > 0.0
+  && !f64_is_inf(base)
+  && scaled >= 0.0
+  && !f64_is_inf(scaled)
+  && scaled / base <= 2.0 test { (100.0, 180.0) -> true, (100.0, 250.0) -> false }

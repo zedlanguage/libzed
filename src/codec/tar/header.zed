@@ -1,23 +1,22 @@
-// Pure-Zed POSIX ustar / PAX (`x`/`g`) / V7 tar header parser and canonical ustar
-// header builder (`libzed::codec::tar::header`, `PortCaps = []`).
+// Pure-Zed POSIX ustar / PAX (`x`/`g`) / V7 tar header parser and canonical ustar header builder
+// (`libzed::codec::tar::header`, `PortCaps = []`).
 //
-// Encapsulates all 512-byte header-block wire operations without importing the
-// top-level `src.codec.tar` facade (zero-cycle submodule):
+// Encapsulates all 512-byte header-block wire operations without importing the top-level `src.codec.tar`
+// facade (zero-cycle submodule):
 // - Zero-block end-of-archive detection (`tar_block_is_zero`).
-// - Octal and positive GNU base-256 field decoding with fail-closed overflow and
-//   negative-size rejection (`tar_parse_octal`).
-// - Dual unsigned + legacy signed 512-byte header checksum verification
-//   (`tar_verify_checksum`).
+// - Octal and positive GNU base-256 field decoding with fail-closed overflow and negative-size rejection
+//   (`tar_parse_octal`).
+// - Dual unsigned + legacy signed 512-byte header checksum verification (`tar_verify_checksum`).
 // - Strict PAX extended header `<len> <key>=<val>\n` parsing (`tar_parse_pax`).
-// - POSIX ustar `prefix/name` joining (`tar_join_ustar_name`) and canonical
-//   512-byte ustar header serialization (`tar_make_header`).
+// - POSIX ustar `prefix/name` joining (`tar_join_ustar_name`) and canonical 512-byte ustar header
+//   serialization (`tar_make_header`).
 
 import src.codec.archive_base.{archive_trim_nul};
 
 import src.codec.crc.{codec_append, codec_empty, codec_get_u8, codec_set_i, codec_slice_bytes, codec_zeros};
 
-/// Returns `true` when all 512 bytes starting at `pos` are NUL (`0x00`), which marks
-/// a POSIX tar end-of-archive sentinel block.
+/// Returns `true` when all 512 bytes starting at `pos` are NUL (`0x00`), which marks a POSIX tar
+/// end-of-archive sentinel block.
 tar_block_is_zero(data: [int], pos: int) -> bool = loop {
   initial i = 0;
   initial .ok = true;
@@ -27,11 +26,11 @@ tar_block_is_zero(data: [int], pos: int) -> bool = loop {
   i' = i + 1;
 }.ok;
 
-/// Decodes a positive GNU base-256 numeric header field (`b0 == 0x80`), rejecting
-/// high-byte overflow beyond 52-bit exact integer range (`2^52 - 1`).
+/// Decodes a positive GNU base-256 numeric header field (`b0 == 0x80`), rejecting high-byte overflow beyond
+/// 52-bit exact integer range (`2^52 - 1`).
 local tar_parse_base256(data: [int], start: int, len: int) -> int | #badTar {
-  // Only the lowest 7 payload bytes may carry magnitude; any leading byte before
-  // `hi_end` must be zero so the decoded integer never overflows 56 bits.
+  // Only the lowest 7 payload bytes may carry magnitude; any leading byte before `hi_end` must be zero so the
+  // decoded integer never overflows 56 bits.
   hi_end = max(len - 7, 1);
   st = loop {
     initial i = 1;
@@ -50,8 +49,8 @@ local tar_parse_base256(data: [int], start: int, len: int) -> int | #badTar {
   if st.bad || st.acc < 0 || st.acc > 4503599627370495 { #badTar } else { st.acc }
 }
 
-/// Parses a POSIX octal or positive GNU base-256 header field at `data[start..start+len]`.
-/// Fails closed with `#badTar` on negative base-256 (`0xFF`), overflow, or non-octal bytes.
+/// Parses a POSIX octal or positive GNU base-256 header field at `data[start..start+len]`. Fails closed with
+/// `#badTar` on negative base-256 (`0xFF`), overflow, or non-octal bytes.
 tar_parse_octal(data: [int], start: int, len: int) -> int | #badTar = if len <= 0 || start + len > data.len {
   #badTar
 } else {
@@ -85,30 +84,43 @@ tar_parse_octal(data: [int], start: int, len: int) -> int | #badTar = if len <= 
   }
 };
 
-/// Verifies the 512-byte tar header checksum stored in bytes `148..156`, treating the
-/// checksum field itself as ASCII spaces (`0x20`). Accepts both canonical unsigned byte
-/// sums and legacy signed two's-complement byte sums for historical V7/SunOS archives.
-tar_verify_checksum(data: [int], pos: int) -> bool = match tar_parse_octal(data, pos + 148, 8) {
-  #badTar -> false,
-  want -> {
-    sums = loop {
-      initial i = 0;
-      initial .u_sum = 0;
-      initial .s_sum = 0;
-      while i < 512;
-      // Bytes 148..=155 hold the checksum field and must be summed as ASCII space (32).
-      b = if i is int[148..=155] { 32 } else { codec_get_u8(data, pos + i) };
-      sb = if b >= 128 { b - 256 } else { b };
-      u_sum' = u_sum + b;
-      s_sum' = s_sum + sb;
-      i' = i + 1;
-    };
-    want == sums.u_sum || want == sums.s_sum
-  },
+/// Returns `true` iff `data[start..start+len]` contains at least one ASCII octal digit (`'0'..'7'`).
+local tar_has_octal_digit(data: [int], start: int, len: int) -> bool = loop {
+  initial i = 0;
+  initial .found = false;
+  while i < len && !found;
+  found' = codec_get_u8(data, start + i) is int[48..=55];
+  i' = i + 1;
+}.found;
+
+/// Verifies the 512-byte tar header checksum stored in bytes `148..156`, treating the checksum field itself
+/// as ASCII spaces (`0x20`). Accepts both canonical unsigned byte sums and legacy signed two's-complement
+/// byte sums while rejecting blank checksum fields.
+tar_verify_checksum(data: [int], pos: int) -> bool = if !tar_has_octal_digit(data, pos + 148, 8) {
+  false
+} else {
+  match tar_parse_octal(data, pos + 148, 8) {
+    #badTar -> false,
+    want -> {
+      sums = loop {
+        initial i = 0;
+        initial .u_sum = 0;
+        initial .s_sum = 0;
+        while i < 512;
+        // Bytes 148..=155 hold the checksum field and must be summed as ASCII space (32).
+        b = if i is int[148..=155] { 32 } else { codec_get_u8(data, pos + i) };
+        sb = if b >= 128 { b - 256 } else { b };
+        u_sum' = u_sum + b;
+        s_sum' = s_sum + sb;
+        i' = i + 1;
+      };
+      want == sums.u_sum || want == sums.s_sum
+    },
+  }
 };
 
-/// Parses a non-empty unsigned decimal integer in `payload[start..end]` for PAX `size=`
-/// values, rejecting non-digits and overflow past 52-bit safe bounds (`#badTar`).
+/// Parses a non-empty unsigned decimal integer in `payload[start..end]` for PAX `size=` values, rejecting
+/// non-digits and overflow past 52-bit safe bounds (`#badTar`).
 local tar_parse_pax_uint(payload: [int], start: int, end: int) -> int | #badTar = if start >= end {
   #badTar
 } else {
@@ -129,18 +141,21 @@ local tar_parse_pax_uint(payload: [int], start: int, end: int) -> int | #badTar 
   if st.bad { #badTar } else { st.acc }
 };
 
-/// Returns `true` when `payload[start..end]` contains an ASCII `'='` (`61`) delimiter,
-/// as required by every well-formed PAX `<len> <key>=<val>\n` record.
-local tar_pax_has_eq(payload: [int], start: int, end: int) -> bool = loop {
-  initial k = start;
-  initial .found = false;
-  while k < end && !found;
-  found' = codec_get_u8(payload, k) == 61;
-  k' = k + 1;
-}.found;
+/// Returns `true` when `payload[start..end]` has a non-empty key before `'='` (`61`), as required by every
+/// well-formed PAX `<len> <key>=<val>\n` record.
+local tar_pax_has_eq(payload: [int], start: int, end: int) -> bool = if start >= end
+  || codec_get_u8(payload, start) == 61 { false } else {
+  loop {
+    initial k = start + 1;
+    initial .found = false;
+    while k < end && !found;
+    found' = codec_get_u8(payload, k) == 61;
+    k' = k + 1;
+  }.found
+};
 
-/// Checks whether `payload[pos..pos+5]` exactly matches the 5-byte prefix `(c0..c4)`
-/// within `val_end` (used to identify `"path="` and `"size="` PAX keywords).
+/// Checks whether `payload[pos..pos+5]` exactly matches the 5-byte prefix `(c0..c4)` within `val_end` (used
+/// to identify `"path="` and `"size="` PAX keywords).
 local tar_pax_prefix5(
   payload: [int],
   pos: int,
@@ -157,8 +172,8 @@ local tar_pax_prefix5(
   && codec_get_u8(payload, pos + 3) == c3
   && codec_get_u8(payload, pos + 4) == c4;
 
-/// Parses the leading decimal `<len> ` prefix of a single PAX record starting at `p`,
-/// returning `(body_start, rec_len, valid)` where `body_start` points right after `' '`.
+/// Parses the leading decimal `<len> ` prefix of a single PAX record starting at `p`, returning
+/// `(body_start, rec_len, valid)` where `body_start` points right after `' '`.
 local tar_pax_read_len(payload: [int], p: int) -> (int, int, bool) {
   sp = loop {
     initial .i = p;
@@ -184,9 +199,9 @@ local tar_pax_read_len(payload: [int], p: int) -> (int, int, bool) {
   (sp.i, sp.acc, !sp.err && sp.done)
 }
 
-/// Strict POSIX PAX extended header parser (`<len> <key>=<val>\n`).
-/// Returns `(path_bytes, has_size, size_value)` or `#badTar` on any malformed record,
-/// missing newline terminator, missing `'='`, truncated length, or invalid `size=`.
+/// Strict POSIX PAX extended header parser (`<len> <key>=<val>\n`). Returns
+/// `(path_bytes, has_size, size_value)` or `#badTar` on any malformed record, missing newline terminator,
+/// missing `'='`, truncated length, or invalid `size=`.
 tar_parse_pax(payload: [int]) -> ([int], bool, int) | #badTar {
   st = loop {
     initial p = 0;
@@ -236,9 +251,9 @@ tar_parse_pax(payload: [int]) -> ([int], bool, int) | #badTar {
   if st.bad { #badTar } else { (st.path, st.has_size, st.sz) }
 }
 
-/// Reconstructs the entry path from a 512-byte tar header at `pos`.
-/// Reads the 100-byte `name` field (`0..100`) and, when POSIX `ustar` magic is present
-/// at bytes `257..262`, prepends any non-empty 155-byte `prefix` (`345..500`) with `'/'`.
+/// Reconstructs the entry path from a 512-byte tar header at `pos`. Reads the 100-byte `name` field
+/// (`0..100`) and, when POSIX `ustar` magic is present at bytes `257..262`, prepends any non-empty 155-byte
+/// `prefix` (`345..500`) with `'/'`.
 tar_join_ustar_name(data: [int], pos: int) -> [int] {
   name = archive_trim_nul(data, pos, 100);
   // Check 5-byte ASCII `"ustar"` magic at header offset 257.
@@ -253,8 +268,8 @@ tar_join_ustar_name(data: [int], pos: int) -> [int] {
   }
 }
 
-/// Writes non-negative integer `val` as `width - 1` zero-padded ASCII octal digits
-/// followed by a NUL byte at `hdr[off..off+width]`.
+/// Writes non-negative integer `val` as `width - 1` zero-padded ASCII octal digits followed by a NUL byte at
+/// `hdr[off..off+width]`.
 tar_write_octal(hdr: [int], off: int[0..], width: int[2..], val: int) -> [int] {
   // Trailing NUL terminator sits at `off + width - 1`.
   h1 = codec_set_i(hdr, off + width - 1, 0);
@@ -281,9 +296,9 @@ tar_write_bytes(hdr: [int], off: int[0..], src: [int], max_len: int[0..]) -> [in
   }.h
 }
 
-/// Serializes a canonical 512-byte POSIX `ustar` header block with deterministic
-/// permissions (`0755` for directories, `0644` for files), zero uid/gid/mtime,
-/// `"ustar\000"` magic, and verified 6-digit octal + NUL + space header checksum.
+/// Serializes a canonical 512-byte POSIX `ustar` header block with deterministic permissions (`0755` for
+/// directories, `0644` for files), zero uid/gid/mtime, `"ustar\000"` magic, and verified 6-digit octal +
+/// NUL + space header checksum.
 tar_make_header(name: [int], prefix: [int], sz: int[0..], tflag: int[0..=255]) -> [int] {
   // Allocate a clean 512-byte zeroed header block and populate standard ustar fields.
   h0 = codec_zeros(512);

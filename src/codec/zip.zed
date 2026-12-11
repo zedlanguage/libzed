@@ -1,11 +1,9 @@
-// Pure-Zed PKZIP reader, `O(1)` hash-indexed extractor, and canonical builder
-// (`libzed::codec::zip`, `PortCaps = []`). Supports Stored (0), DEFLATE (8), data
-// descriptors (bit 3), UTF-8, ZIP64 EOCD/extra fields, IEEE CRC-32, and fail-closed
-// anti-zip-bomb / traversal / encryption checks.
+// Pure-Zed PKZIP reader, `O(1)` hash-indexed extractor, and canonical builder (`libzed::codec::zip`,
+// `PortCaps = []`). Supports Stored (0), DEFLATE (8), data descriptors (bit 3), UTF-8, ZIP64 EOCD/extra
+// fields, IEEE CRC-32, and fail-closed anti-zip-bomb / traversal / encryption checks.
 //
-// Public facade defining `ZipEntryMeta` and `ZipIndex` directly (zero-cycle Pattern A)
-// and delegating header/ZIP64 parsing to `src.codec.zip.headers` and archive packing
-// to `src.codec.zip.pack`.
+// Public facade defining `ZipEntryMeta` and `ZipIndex` directly (zero-cycle Pattern A) and delegating
+// header/ZIP64 parsing to `src.codec.zip.headers` and archive packing to `src.codec.zip.pack`.
 
 import src.codec.archive_base.{
   ArchiveEntry,
@@ -35,9 +33,9 @@ import src.codec.zip.headers.{zip_apply_zip64_extra, zip_find_eocd, zip_resolve_
 
 import src.codec.zip.pack.{zip_pack_entries};
 
-/// Parsed Central Directory entry metadata with any ZIP64 extra fields already resolved.
-/// Holds normalized path bytes, cached 31-bit FNV-1a path hash, method (`0` or `8`),
-/// general purpose bit flags, IEEE CRC-32, exact compressed/uncompressed sizes, and LFH offset.
+/// Parsed Central Directory entry metadata with any ZIP64 extra fields already resolved. Holds normalized
+/// path bytes, cached 31-bit FNV-1a path hash, method (`0` or `8`), general purpose bit flags, IEEE CRC-32,
+/// exact compressed/uncompressed sizes, and LFH offset.
 struct ZipEntryMeta {
   path: [int],
   path_hash: int,
@@ -50,8 +48,8 @@ struct ZipEntryMeta {
   is_dir: bool,
 }
 
-/// Opened ZIP archive backed by an open-addressed power-of-2 linear-probing bucket table
-/// (`<= 50%` load factor) supporting strictly `O(1)`, zero-allocation path lookup.
+/// Opened ZIP archive backed by an open-addressed power-of-2 linear-probing bucket table (`<= 50%` load
+/// factor) supporting strictly `O(1)`, zero-allocation path lookup.
 struct ZipIndex { data: [int], metas: [ZipEntryMeta], buckets: [int], mask: int }
 
 /// Constructs an empty placeholder `ZipEntryMeta` for total index-read handlers.
@@ -67,9 +65,8 @@ local zip_empty_meta() -> ZipEntryMeta = ZipEntryMeta(
   is_dir: false,
 );
 
-/// Builds an open-addressed power-of-2 bucket table (`cap >= max(16, 2 * metas.len)`)
-/// storing `1`-based entry indices (`0` = empty slot) so `zip_lookup_index` runs in
-/// expected `O(1)` time with zero heap allocations.
+/// Builds an open-addressed power-of-2 bucket table (`cap >= max(16, 2 * metas.len)`) storing `1`-based entry
+/// indices (`0` = empty slot) so `zip_lookup_index` runs in expected `O(1)` time with zero heap allocations.
 local zip_build_hash_buckets(metas: [ZipEntryMeta]) -> ([int], int) {
   // Double bucket capacity starting at 16 until load factor is strictly <= 50%.
   cap = loop {
@@ -97,9 +94,9 @@ local zip_build_hash_buckets(metas: [ZipEntryMeta]) -> ([int], int) {
   (buckets, mask)
 }
 
-/// Parses one 46-byte Central Directory Header (`PK\x01\x02` = `33639248`) at offset `p`
-/// bounded by `cd_end`, resolving ZIP64 extra records and enforcing encryption, method,
-/// path-traversal, total-byte, and compression-ratio guards.
+/// Parses one 46-byte Central Directory Header (`PK\x01\x02` = `33639248`) at offset `p` bounded by `cd_end`,
+/// resolving ZIP64 extra records and enforcing encryption, method, path-traversal, total-byte, and
+/// compression-ratio guards.
 local zip_parse_cd_entry(data: [int], p: int, cd_end: int, tot_u: int, limits: ArchiveLimits) -> (
   ZipEntryMeta,
   int,
@@ -109,9 +106,8 @@ local zip_parse_cd_entry(data: [int], p: int, cd_end: int, tot_u: int, limits: A
   | #unsupportedMethod
   | #unsafeArchivePath
   | #limitExceeded = if p + 46 > cd_end || codec_u32_le(data, p) != 33639248 { #badZip } else {
-  // Fixed PKZIP Central Directory offsets relative to `p`:
-  // +8 flags, +10 method, +16 crc32, +20 comp_size, +24 uncomp_size,
-  // +28 name_len, +30 extra_len, +32 comment_len, +42 local_header_offset.
+  // Fixed PKZIP Central Directory offsets relative to `p`: +8 flags, +10 method, +16 crc32, +20 comp_size,
+  // +24 uncomp_size, +28 name_len, +30 extra_len, +32 comment_len, +42 local_header_offset.
   flags = codec_u16_le(data, p + 8);
   method = codec_u16_le(data, p + 10);
   crc = codec_u32_le(data, p + 16);
@@ -166,9 +162,9 @@ local zip_parse_cd_entry(data: [int], p: int, cd_end: int, tot_u: int, limits: A
   }
 };
 
-/// Parses the EOCD + Central Directory (including ZIP64) and constructs an `O(1)`
-/// hash-indexed `ZipIndex` under `limits`. Fails closed if declared `cd_size` does
-/// not match the exact end of parsed Central Directory entries.
+/// Parses the EOCD + Central Directory (including ZIP64) and constructs an `O(1)` hash-indexed `ZipIndex`
+/// under `limits`. Fails closed if declared `cd_size` does not match the exact end of parsed Central
+/// Directory entries.
 zip_open(data: [int], limits: ArchiveLimits) -> ZipIndex
   | #badZip
   | #encryptedArchive
@@ -232,9 +228,9 @@ zip_open(data: [int], limits: ArchiveLimits) -> ZipIndex
   },
 };
 
-/// Strictly `O(1)` zero-allocation tail-recursive linear probe over `ZipIndex.buckets`,
-/// verifying both the 31-bit FNV-1a `path_hash` and full byte-for-byte `path` equality.
-/// Returns the `0`-based entry index or `-1` if absent.
+/// Strictly `O(1)` zero-allocation tail-recursive linear probe over `ZipIndex.buckets`, verifying both the
+/// 31-bit FNV-1a `path_hash` and full byte-for-byte `path` equality. Returns the `0`-based entry index or
+/// `-1` if absent.
 local zip_probe_rec(
   buckets: [int],
   mask: int,
@@ -259,17 +255,16 @@ local zip_probe_rec(
   }
 };
 
-/// Constant-time `O(1)` zero-allocation path lookup in `zi`; returns the `0`-based
-/// entry index in `zi.metas` or `-1` when `path` is not present in the archive.
+/// Constant-time `O(1)` zero-allocation path lookup in `zi`; returns the `0`-based entry index in `zi.metas`
+/// or `-1` when `path` is not present in the archive.
 zip_lookup_index(zi: ZipIndex, path: [int]) -> int {
   // Compute zero-allocation 31-bit FNV-1a hash and probe from `h & mask`.
   h = archive_hash_path(path);
   zip_probe_rec(zi.buckets, zi.mask, zi.metas, bitAnd(h, zi.mask), h, path, 0)
 }
 
-/// Inflates a DEFLATE (method 8) ZIP entry payload from `zi.data[dstart..dstart+m.comp_size]`,
-/// rejecting trailing garbage bytes, uncompressed-length mismatch, CRC-32 mismatch, and
-/// anti-zip-bomb ratio violations.
+/// Inflates a DEFLATE (method 8) ZIP entry payload from `zi.data[dstart..dstart+m.comp_size]`, rejecting
+/// trailing garbage bytes, uncompressed-length mismatch, CRC-32 mismatch, and anti-zip-bomb ratio violations.
 local zip_extract_deflate(data: [int], dstart: int, m: ZipEntryMeta, limits: ArchiveLimits) -> [int]
   | #badZip
   | #corruptChecksum
@@ -293,9 +288,9 @@ local zip_extract_deflate(data: [int], dstart: int, m: ZipEntryMeta, limits: Arc
   }
 }
 
-/// Extracts entry `idx` from opened `zi`, validating the Local File Header (`PK\x03\x04`),
-/// LFH encryption flags (bits 0 and 6), non-streaming LFH CRC consistency, exact byte
-/// bounds, Stored/DEFLATE decompression, and full payload IEEE CRC-32.
+/// Extracts entry `idx` from opened `zi`, validating the Local File Header (`PK\x03\x04`), LFH encryption
+/// flags (bits 0 and 6), non-streaming LFH CRC consistency, exact byte bounds, Stored/DEFLATE decompression,
+/// and full payload IEEE CRC-32.
 zip_extract_at(zi: ZipIndex, idx: int, limits: ArchiveLimits) -> [int]
   | #badZip
   | #encryptedArchive
@@ -311,10 +306,18 @@ zip_extract_at(zi: ZipIndex, idx: int, limits: ArchiveLimits) -> [int]
     // Every non-directory entry must point to a valid 30-byte `PK\x03\x04` Local File Header.
     #badZip
   } else {
-    // Re-check encryption flags on the Local File Header (bits 0 and 6 = mask 65).
+    // Re-check encryption flags, compression method, and non-DD sizes/CRC on Local File Header.
     lfh_flags = codec_u16_le(zi.data, m.local_off + 6);
-    if bitAnd(lfh_flags, 65) != 0 { #encryptedArchive } else if bitAnd(m.flags, 8) == 0
-      && codec_u32_le(zi.data, m.local_off + 14) != m.crc32 {
+    lfh_method = codec_u16_le(zi.data, m.local_off + 8);
+    lfh_comp = codec_u32_le(zi.data, m.local_off + 18);
+    lfh_uncomp = codec_u32_le(zi.data, m.local_off + 22);
+    has_dd = bitAnd(m.flags, 8) != 0;
+    lfh_sz_bad = !has_dd
+      && (lfh_comp != 4294967295 && lfh_comp != m.comp_size
+        || lfh_uncomp != 4294967295 && lfh_uncomp != m.uncomp_size);
+    if bitAnd(lfh_flags, 65) != 0 { #encryptedArchive } else if lfh_method != m.method || lfh_sz_bad {
+      #badZip
+    } else if !has_dd && codec_u32_le(zi.data, m.local_off + 14) != m.crc32 {
       // When streaming data-descriptor bit 3 is clear, LFH CRC-32 must match CD CRC-32.
       #corruptChecksum
     } else {
@@ -336,8 +339,8 @@ zip_extract_at(zi: ZipIndex, idx: int, limits: ArchiveLimits) -> [int]
   }
 };
 
-/// Opens and extracts every member of a PKZIP archive under `limits`, tracking cumulative
-/// uncompressed bytes across entries so aggregate zip-bombs fail closed with `#limitExceeded`.
+/// Opens and extracts every member of a PKZIP archive under `limits`, tracking cumulative uncompressed bytes
+/// across entries so aggregate zip-bombs fail closed with `#limitExceeded`.
 zip_unpack(data: [int], limits: ArchiveLimits) -> [ArchiveEntry]
   | #badZip
   | #encryptedArchive

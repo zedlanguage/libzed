@@ -1,16 +1,17 @@
-// Pure deterministic CLI argument, flag, and subcommand parser (`libzed::sys::cli`,
-// `PortCaps = []`).
+// Pure deterministic CLI argument, flag, and subcommand parser (`libzed::sys::cli`, `PortCaps = []`).
 //
-// Zero ambient `env::args` reads: parses an explicit `argv` against `CommandSpec`
-// (`--long`, `-s`, `--` terminator, repeated flags) with SymSpell typo hints and
-// usage rendering delegated to `src.sys.cli.helpers`.
+// Zero ambient `env::args` reads: parses an explicit `argv` against `CommandSpec` (`--long`, `-s`, `--`
+// terminator, repeated flags) with SymSpell typo hints and usage rendering delegated to
+// `src.sys.cli.helpers`.
 
 import src.sys.cli.helpers.{
   cli_build_subcmd_set,
   cli_format_flag_line,
   cli_looks_like_flag,
   cli_split_flag_eq_u8,
+  cli_split_long_eq_str,
   cli_suggest_flag_u8,
+  cli_suggest_str,
   cli_usage_header_lines,
 };
 
@@ -73,64 +74,148 @@ local build_flag_index(flags: [FlagSpec]) -> Utf8String ->? int = loop {
 /// Internal error tag tracked across `parse_cli` loop steps (`#ok` or exact failure atom).
 local type CliLoopErr = #ok | CliError;
 
-/// Internal mutable parser state threaded across one `argv` pass of `parse_cli`.
-local struct CliState {
-  i: int,
-  command: Utf8String,
-  sub_picked: bool,
-  after_dd: bool,
-  bools: Utf8String ->? bool,
-  vals: Utf8String ->? Utf8String,
-  multis: Utf8String ->? [Utf8String],
-  pos: [Utf8String],
-  err: CliLoopErr,
-}
-
-/// Applies one known flag `fl` at `st.i`, consuming `argv[st.i + 1]` for value/multi flags.
-local cli_apply_flag(st: CliState, fl: FlagSpec, tok: Utf8String, argv: [Utf8String]) -> CliState {
-  // Look ahead one token for `#valueFlag` and `#multiFlag` arguments.
-  has_next = st.i + 1 < argv.len;
-  next_val = if has_next { argv[st.i + 1] else #outOfBounds -> "" } else { "" };
-  // Dispatch exhaustively over closed `FlagKind` (zero wildcard arms).
-  match fl.kind {
-    #boolFlag -> st with { bools = st.bools.set(fl.long_name, true), i = st.i + 1 },
-    #valueFlag -> if !has_next { st with { err = #missingValue(flag: tok) } } else {
-      st with { vals = st.vals.set(fl.long_name, next_val), i = st.i + 2 }
-    },
-    #multiFlag -> if !has_next { st with { err = #missingValue(flag: tok) } } else {
-      // Append onto existing multi-flag list or start a singleton list on first occurrence.
-      next_m = match st.multis.get(fl.long_name) {
-        #notFound -> st.multis.set(fl.long_name, [next_val]),
-        prev -> st.multis.set(fl.long_name, prev.push(next_val)),
+/// Builds the final `multi_flags` map from flat `(multi_fids, multi_vals)` pairs via a flat
+/// `O(|flags| + |fids|)` CSR scatter (zero nested array-of-arrays `RC = 2` copies).
+local build_multi_map(
+  flags: [FlagSpec],
+  fids: [int],
+  mvals: [Utf8String],
+) -> Utf8String ->? [Utf8String] = if fids.len == 0 { Map() } else {
+  n = flags.len;
+  // Pass 1: count occurrences per flag slot into a flat `[int]` histogram.
+  counts = loop k {
+    initial .c = loop j {
+      initial .z: [int] = [];
+      while j < n;
+      z' = z.push(0);
+    }.z;
+    while k < fids.len;
+    fid = fids[k] else #outOfBounds -> -1;
+    if fid >= 0 && fid < n {
+      cur = c[fid] else #outOfBounds -> 0;
+      c' = c.set(fid, cur + 1) else #outOfBounds -> [];
+    };
+  }.c;
+  // Pass 2: exclusive prefix sums give each flag's contiguous `[lo, hi)` slice.
+  offs = loop j {
+    initial .acc = 0;
+    initial .arr: [int] = [];
+    while j < n;
+    arr' = arr.push(acc);
+    acc' = acc + (counts[j] else #outOfBounds -> 0);
+  };
+  par_off = offs.arr.push(offs.acc);
+  // Pass 3: scatter values into a single flat `[Utf8String]` array in `O(fids.len)`.
+  init_cur = loop j {
+    initial .out: [int] = [];
+    while j < n;
+    out' = out.push(par_off[j] else #outOfBounds -> 0);
+  }.out;
+  init_packed = loop j {
+    initial .out: [Utf8String] = [];
+    while j < offs.acc;
+    out' = out.push("");
+  }.out;
+  packed = loop k {
+    initial cur = init_cur;
+    initial .pk = init_packed;
+    while k < fids.len;
+    fid = fids[k] else #outOfBounds -> -1;
+    if fid >= 0 && fid < n {
+      pos = cur[fid] else #outOfBounds -> 0;
+      v = mvals[k] else #outOfBounds -> "";
+      if pos >= 0 && pos < pk.len {
+        pk' = pk.set(pos, v) else #outOfBounds -> [];
+        cur' = cur.set(fid, pos + 1) else #outOfBounds -> [];
       };
-      st with { multis = next_m, i = st.i + 2 }
-    },
-  }
-}
+    };
+  }.pk;
+  // Pass 4: slice each non-empty flag bucket into the output `Map`.
+  loop j {
+    initial .m: Utf8String ->? [Utf8String] = Map();
+    while j < n;
+    lo = par_off[j] else #outOfBounds -> 0;
+    hi = par_off[j + 1] else #outOfBounds -> lo;
+    if hi > lo {
+      fl = flags[j] else #outOfBounds -> empty_flag_spec();
+      m' = m.set(fl.long_name, packed.slice(lo, hi));
+    };
+  }.m
+};
 
-/// Advances `CliState` by one token from `argv` against `spec`, `flag_idx`, and `sub_set`.
-local cli_step_token(
-  st: CliState,
+/// Classification of one parsed `argv[i]` token returned by `cli_decode_token` without retaining references
+/// to the loop's growing output arrays (`RC = 1` in-place `.push`).
+local type CliAction = #pushPos(tok: Utf8String)
+  | #setAfterDd
+  | #setSubcmd(cmd: Utf8String)
+  | #setBool(name: Utf8String)
+  | #setVal(name: Utf8String, val: Utf8String, step: int[1..=2])
+  | #pushMulti(fid: int, val: Utf8String, step: int[1..=2])
+  | #fail(err: CliError);
+
+/// Collects every declared `--long` and `-short` spelling from `flags` for typo suggestions.
+local collect_flag_names(flags: [FlagSpec]) -> [Utf8String] = loop i {
+  initial .out: [Utf8String] = [];
+  while i < flags.len;
+  fl = flags[i] else #outOfBounds -> empty_flag_spec();
+  o1 = if len(fl.long_name) > 0 { out.push("--" ++ fl.long_name) } else { out };
+  out' = if len(fl.short_name) > 0 { o1.push("-" ++ fl.short_name) } else { o1 };
+}.out;
+
+/// Decodes a single token at `argv[i]` into a pure `CliAction` (never touches output arrays).
+local cli_decode_token(
   spec: CommandSpec,
   flag_idx: Utf8String ->? int,
   sub_set: Set(Utf8String),
   argv: [Utf8String],
-) -> CliState {
-  tok = argv[st.i] else #outOfBounds -> "";
-  if st.after_dd {
-    // After `--`, every remaining token is treated strictly as a positional argument.
-    st with { pos = st.pos.push(tok), i = st.i + 1 }
-  } else if tok == "--" { st with { after_dd = true, i = st.i + 1 } } else {
+  i: int,
+  sub_picked: bool,
+  after_dd: bool,
+) -> CliAction {
+  tok = argv[i] else #outOfBounds -> "";
+  if after_dd { #pushPos(tok:) } else if tok == "--" { #setAfterDd } else {
     match flag_idx.get(tok) {
-      #notFound -> if cli_looks_like_flag(tok) {
-        st with { err = #unknownFlag(flag: tok, suggestion: "") }
-      } else if !st.sub_picked {
-        // First non-flag token selects a subcommand when `spec.subcommands` is non-empty.
-        if sub_set.contains(tok) { st with { command = tok, sub_picked = true, i = st.i + 1 } } else {
-          st with { err = #unknownCommand(cmd: tok, suggestion: "") }
+      #notFound -> match cli_split_long_eq_str(tok) {
+        #noEq -> if cli_looks_like_flag(tok) {
+          #fail(
+            err: #unknownFlag(flag: tok, suggestion: cli_suggest_str(collect_flag_names(spec.flags), tok)),
+          )
+        } else if !sub_picked {
+          if sub_set.contains(tok) { #setSubcmd(cmd: tok) } else {
+            #fail(err: #unknownCommand(cmd: tok, suggestion: cli_suggest_str(spec.subcommands, tok)))
+          }
+        } else { #pushPos(tok:) },
+        pair -> match flag_idx.get(pair[0]) {
+          #notFound -> #fail(
+            err: #unknownFlag(
+              flag: pair[0],
+              suggestion: cli_suggest_str(collect_flag_names(spec.flags), pair[0]),
+            ),
+          ),
+          fid -> {
+            fl = spec.flags[fid] else #outOfBounds -> empty_flag_spec();
+            match fl.kind {
+              #boolFlag -> #fail(err: #unexpectedValue(flag: pair[0])),
+              #valueFlag -> #setVal(name: fl.long_name, val: pair[1], step: 1),
+              #multiFlag -> #pushMulti(fid:, val: pair[1], step: 1),
+            }
+          },
+        },
+      },
+      fid -> {
+        fl = spec.flags[fid] else #outOfBounds -> empty_flag_spec();
+        has_next = i + 1 < argv.len;
+        next_val = if has_next { argv[i + 1] else #outOfBounds -> "" } else { "" };
+        match fl.kind {
+          #boolFlag -> #setBool(name: fl.long_name),
+          #valueFlag -> if !has_next { #fail(err: #missingValue(flag: tok)) } else {
+            #setVal(name: fl.long_name, val: next_val, step: 2)
+          },
+          #multiFlag -> if !has_next { #fail(err: #missingValue(flag: tok)) } else {
+            #pushMulti(fid:, val: next_val, step: 2)
+          },
         }
-      } else { st with { pos = st.pos.push(tok), i = st.i + 1 } },
-      fid -> cli_apply_flag(st, spec.flags[fid] else #outOfBounds -> empty_flag_spec(), tok, argv),
+      },
     }
   }
 }
@@ -140,30 +225,58 @@ parse_cli(spec: CommandSpec, argv: [Utf8String]) -> ParsedCli | CliError {
   // Pre-index flags and subcommands once before scanning `argv` linearly.
   flag_idx = build_flag_index(spec.flags);
   sub_set = cli_build_subcmd_set(spec.subcommands);
-  init = CliState(
-    i: 0,
-    command: spec.name,
-    sub_picked: spec.subcommands.len == 0,
-    after_dd: false,
-    bools: Map(),
-    vals: Map(),
-    multis: Map(),
-    pos: [],
-    err: #ok,
-  );
-  // Step token-by-token until EOF or the first `CliError` halts the loop.
+  // Keep `multi_fids`, `multi_vals`, and `pos` as flat loop variables so `.push` stays `RC = 1`.
   fin = loop {
-    initial .st = init;
-    while st.i < argv.len && st.err is #ok;
-    st' = cli_step_token(st, spec, flag_idx, sub_set, argv);
-  }.st;
+    initial i = 0;
+    initial .command = spec.name;
+    initial sub_picked = spec.subcommands.len == 0;
+    initial after_dd = false;
+    initial .bools: Utf8String ->? bool = Map();
+    initial .vals: Utf8String ->? Utf8String = Map();
+    initial .multi_fids: [int] = [];
+    initial .multi_vals: [Utf8String] = [];
+    initial .pos: [Utf8String] = [];
+    initial .err: CliLoopErr = #ok;
+    while i < argv.len && err is #ok;
+    match cli_decode_token(spec, flag_idx, sub_set, argv, i, sub_picked, after_dd) {
+      #pushPos(tok) -> {
+        pos' = pos.push(tok);
+        i' = i + 1;
+      },
+      #setAfterDd -> {
+        after_dd' = true;
+        i' = i + 1;
+      },
+      #setSubcmd(cmd) -> {
+        command' = cmd;
+        sub_picked' = true;
+        i' = i + 1;
+      },
+      #setBool(name) -> {
+        bools' = bools.set(name, true);
+        i' = i + 1;
+      },
+      #setVal(name, val, step) -> {
+        vals' = vals.set(name, val);
+        i' = i + step;
+      },
+      #pushMulti(fid, val, step) -> {
+        multi_fids' = multi_fids.push(fid);
+        multi_vals' = multi_vals.push(val);
+        i' = i + step;
+      },
+      #fail(e) -> {
+        err' = e;
+      },
+    };
+  };
   // Convert final loop status into either `ParsedCli` or the exact `CliError` variant.
   match fin.err {
     #ok -> ParsedCli(
       command: fin.command,
       bool_flags: fin.bools,
       value_flags: fin.vals,
-      multi_flags: fin.multis,
+      multi_flags: build_multi_map(spec.flags, fin.multi_fids, fin.multi_vals),
       positionals: fin.pos,
     ),
     #unknownFlag(flag, suggestion) -> #unknownFlag(flag:, suggestion:),

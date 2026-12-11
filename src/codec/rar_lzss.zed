@@ -1,30 +1,29 @@
-// RAR5 UnRAR v5 block-header (`0x5A` XOR checksum), canonical Huffman, and LZSS
-// back-reference decoder & encoder (`libzed::codec::rar_lzss`, `PortCaps = []`).
+// RAR5 UnRAR v5 block-header (`0x5A` XOR checksum), canonical Huffman, and LZSS back-reference decoder &
+// encoder (`libzed::codec::rar_lzss`, `PortCaps = []`).
 //
-// Public facade exporting `RarBitR`, `RarHuff`, `rar5_unpack_huff_lzss`,
-// `rar5_frame_lzss_block`, and `rar5_encode_huff_lzss_block`.
-// - Validates the RAR5 block header `0x5A ^ flags ^ size_bytes` XOR checksum and
-//   exact block payload bounds before reading the 129-byte nibble-packed table.
+// Public facade exporting `RarBitR`, `RarHuff`, `rar5_unpack_huff_lzss`, `rar5_frame_lzss_block`, and
+// `rar5_encode_huff_lzss_block`.
+// - Validates the RAR5 block header `0x5A ^ flags ^ size_bytes` XOR checksum and exact block payload bounds
+//   before reading the 129-byte nibble-packed table.
 // - Rejects out-of-range (`> 15`) or Kraft-oversubscribed Huffman trees (`#badRar`).
-// - Enforces strict `max_out` and `unp_size` ceilings during literal and LZSS match
-//   expansion (`#limitExceeded` / `#badRar`).
+// - Enforces strict `max_out` and `unp_size` ceilings during literal and LZSS match expansion
+//   (`#limitExceeded` / `#badRar`).
 // - Delegates block framing and canonical encoding to `src.codec.rar_lzss.encode`.
 
 import src.codec.crc.{codec_empty, codec_get_u8, codec_set_i, codec_zeros};
 
 import src.codec.rar_lzss.encode.{rar5_encode_huff_lzss_block_impl, rar5_frame_lzss_block_impl};
 
-/// MSB-first bit reader bounded by `end_pos` for RAR5 Huffman/LZSS block decoding.
-/// Holds up to 56 buffered bits in `buf` with `cnt` valid bits remaining.
+/// MSB-first bit reader bounded by `end_pos` for RAR5 Huffman/LZSS block decoding. Holds up to 56 buffered
+/// bits in `buf` with `cnt` valid bits remaining.
 struct RarBitR { data: [int], pos: int, end_pos: int, buf: int, cnt: int }
 
-/// Canonical MSB-first Huffman lookup table for RAR5 blocks (`max_bits <= 15`).
-/// `counts[l]` gives the symbol count at bit length `l` (`1..=15`) and `syms` lists
-/// symbols ordered by `(bit_length, symbol_id)`.
+/// Canonical MSB-first Huffman lookup table for RAR5 blocks (`max_bits <= 15`). `counts[l]` gives the symbol
+/// count at bit length `l` (`1..=15`) and `syms` lists symbols ordered by `(bit_length, symbol_id)`.
 struct RarHuff { counts: [int], syms: [int], max_bits: int }
 
-/// Reads `k` MSB-first bits from `br`, refilling 8 bits at a time up to `br.end_pos`.
-/// Returns `(next_reader, value)` or `#badRar` if the block bitstream terminates early.
+/// Reads `k` MSB-first bits from `br`, refilling 8 bits at a time up to `br.end_pos`. Returns
+/// `(next_reader, value)` or `#badRar` if the block bitstream terminates early.
 local rar_br_bits(br: RarBitR, k: int) -> (RarBitR, int) | #badRar = if k <= 0 { (br, 0) } else {
   // Refill the bit reservoir one byte at a time until at least `k` bits are buffered.
   f = loop {
@@ -52,9 +51,9 @@ local rar_br_bits(br: RarBitR, k: int) -> (RarBitR, int) | #badRar = if k <= 0 {
   }
 };
 
-/// Builds a canonical MSB-first `RarHuff` table from per-symbol bit lengths `lens`.
-/// Fails closed with `#badRar` if any length exceeds 15, the tree is empty, or the
-/// Kraft inequality is oversubscribed (`sum 2^(max - l) > 2^max`).
+/// Builds a canonical MSB-first `RarHuff` table from per-symbol bit lengths `lens`. Fails closed with
+/// `#badRar` if any length exceeds 15, the tree is empty, or the Kraft inequality is oversubscribed
+/// (`sum 2^(max - l) > 2^max`).
 local rar_build_huff(lens: [int]) -> RarHuff | #badRar {
   // Pass 1: count symbols per bit length `1..=15` and reject lengths outside `0..=15`.
   cs = loop {
@@ -113,8 +112,8 @@ local rar_build_huff(lens: [int]) -> RarHuff | #badRar {
   }
 }
 
-/// Decodes the next canonical Huffman symbol from `br` using `h` one bit at a time.
-/// Fails closed with `#badRar` on truncated bits or unassigned code prefixes.
+/// Decodes the next canonical Huffman symbol from `br` using `h` one bit at a time. Fails closed with
+/// `#badRar` on truncated bits or unassigned code prefixes.
 local rar_dec_sym(br: RarBitR, h: RarHuff) -> (RarBitR, int) | #badRar {
   // Walk canonical bit lengths `l = 1..=h.max_bits`, shifting one MSB bit per step.
   st = loop {
@@ -158,8 +157,8 @@ local rar_dec_sym(br: RarBitR, h: RarHuff) -> (RarBitR, int) | #badRar {
   if st.err || !st.has_found { #badRar } else { (st.cur, st.found) }
 }
 
-/// Appends an LZSS back-reference of `mlen` bytes copied from `out.len - dist`
-/// byte-by-byte, supporting overlapping self-referential runs (`dist < mlen`).
+/// Appends an LZSS back-reference of `mlen` bytes copied from `out.len - dist` byte-by-byte, supporting
+/// overlapping self-referential runs (`dist < mlen`).
 local rar_copy_match(out: [int], dist: int, mlen: int) -> [int] = loop {
   initial k = 0;
   initial .acc = out;
@@ -169,10 +168,9 @@ local rar_copy_match(out: [int], dist: int, mlen: int) -> [int] = loop {
   k' = k + 1;
 }.acc;
 
-/// Decodes one LZSS match (`sym == 256`: 12-bit `dist - 1`, 8-bit `len - 3`) from `br`
-/// and appends it to `out`, enforcing lookback distance, `max_out`, and `unp_size` caps.
-/// Returns `(next_reader, next_out, err_code)` where `err_code` is `0` ok, `1` `#badRar`,
-/// or `2` `#limitExceeded`.
+/// Decodes one LZSS match (`sym == 256`: 12-bit `dist - 1`, 8-bit `len - 3`) from `br` and appends it to
+/// `out`, enforcing lookback distance, `max_out`, and `unp_size` caps. Returns
+/// `(next_reader, next_out, err_code)` where `err_code` is `0` ok, `1` `#badRar`, or `2` `#limitExceeded`.
 local rar5_decode_match(br: RarBitR, out: [int], unp_size: int, max_out: int) -> (
   RarBitR,
   [int],
@@ -195,8 +193,8 @@ local rar5_decode_match(br: RarBitR, out: [int], unp_size: int, max_out: int) ->
   },
 };
 
-/// Decodes the 258-symbol Huffman + LZSS stream (`0..=255` literal, `256` LZSS match,
-/// `257` EOB) from `br`, verifying exact `unp_size` output length and `max_out` limit.
+/// Decodes the 258-symbol Huffman + LZSS stream (`0..=255` literal, `256` LZSS match, `257` EOB) from `br`,
+/// verifying exact `unp_size` output length and `max_out` limit.
 local rar5_decode_lzss_syms(br: RarBitR, h: RarHuff, unp_size: int, max_out: int) -> [int]
   | #badRar
   | #limitExceeded {
@@ -245,9 +243,9 @@ local rar5_decode_lzss_syms(br: RarBitR, h: RarHuff, unp_size: int, max_out: int
   }
 }
 
-/// Decodes a RAR5 block header (`0x5A ^ flags ^ size_bytes`), reads its 129-byte
-/// nibble-packed code-length table, and expands the 258-symbol Huffman + LZSS payload
-/// (`0..=255` literal, `256` LZSS match, `257` EOB) up to `max_out` bytes.
+/// Decodes a RAR5 block header (`0x5A ^ flags ^ size_bytes`), reads its 129-byte nibble-packed code-length
+/// table, and expands the 258-symbol Huffman + LZSS payload (`0..=255` literal, `256` LZSS match, `257` EOB)
+/// up to `max_out` bytes.
 rar5_unpack_huff_lzss(comp: [int], unp_size: int, max_out: int) -> [int]
   | #badRar
   | #unsupportedRarMethod
@@ -272,13 +270,13 @@ rar5_unpack_huff_lzss(comp: [int], unp_size: int, max_out: int) -> [int]
       x' = bitXor(x, b);
       i' = i + 1;
     };
-    if sz_st.x != bcsum { #badRar } else if bitAnd(bflags, 128) == 0 {
-      // Bit 7 (table present) must be set for standalone RAR5 Huffman blocks.
+    if sz_st.x != bcsum { #badRar } else if bitAnd(bflags, 128) == 0 || bitAnd(bflags, 64) == 0 {
+      // Bit 7 (table present) and bit 6 (last block) must be set for single-block RAR5 LZSS.
       #unsupportedRarMethod
     } else {
-      // Unpack 258 4-bit code lengths (129 bytes) strictly within block size `bsz`.
+      // Unpack 258 4-bit code lengths (129 bytes) strictly matching the full compressed payload.
       tpos = 2 + byte_cnt_sz;
-      if sz_st.bsz < 129 || tpos + sz_st.bsz > comp.len { #badRar } else {
+      if sz_st.bsz < 129 || tpos + sz_st.bsz != comp.len { #badRar } else {
         // Each byte stores two 4-bit code lengths: high nibble (even sym), low nibble (odd sym).
         lens = loop {
           initial i = 0;
@@ -306,6 +304,6 @@ rar5_unpack_huff_lzss(comp: [int], unp_size: int, max_out: int) -> [int]
 rar5_frame_lzss_block(tbl: [int], payload: [int], rem_bits: int) -> [int]
   | #limitExceeded = rar5_frame_lzss_block_impl(tbl, payload, rem_bits);
 
-/// Emits a canonical RAR5 LZSS/Huffman block (`0x5A` checksum, 254x8 + 4x9 Kraft table)
-/// suitable for RAR5 compression methods `1..=5`.
+/// Emits a canonical RAR5 LZSS/Huffman block (`0x5A` checksum, 254x8 + 4x9 Kraft table) suitable for RAR5
+/// compression methods `1..=5`.
 rar5_encode_huff_lzss_block(data: [int]) -> [int] | #limitExceeded = rar5_encode_huff_lzss_block_impl(data);

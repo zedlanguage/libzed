@@ -1,9 +1,8 @@
-// Alpha-invariant structural graph hashing, sorted semantic snapshot diffing, topological
-// CSR `--impact` cones, and hash-verified atomic multi-hunk patching (`libzed::algo::diff_patch`,
-// `PortCaps = []`).
+// Alpha-invariant structural graph hashing, sorted semantic snapshot diffing, topological CSR `--impact`
+// cones, and hash-verified atomic multi-hunk patching (`libzed::algo::diff_patch`, `PortCaps = []`).
 //
-// Pure, zero compiler dependencies, strictly iterative. Heavy merge and BFS reachability
-// loops live in `src.algo.diff_patch.kernels` while this module preserves the full public API.
+// Pure, zero compiler dependencies, strictly iterative. Heavy merge and BFS reachability loops live in
+// `src.algo.diff_patch.kernels` while this module preserves the full public API.
 
 import src.algo.diff_patch.kernels.{
   dp_append_range,
@@ -38,8 +37,8 @@ struct AlphaGraph {
   edge_dst: [int],
 }
 
-/// Hashes opcodes, constants, and positional edge topology into a domain-separated BLAKE3 `#zir`
-/// digest; fails closed with `#invalidGraph` on mismatched lengths or out-of-range endpoints.
+/// Hashes opcodes, constants, and positional edge topology into a domain-separated BLAKE3 `#zir` digest;
+/// fails closed with `#invalidGraph` on mismatched lengths or out-of-range endpoints.
 alpha_graph_hash(g: AlphaGraph) -> Digest256 | #invalidGraph = if g.op_tags.len != g.node_count
   || g.const_vals.len != g.node_count
   || g.edge_src.len != g.edge_dst.len { #invalidGraph } else if !dp_edges_in_bounds(
@@ -105,8 +104,8 @@ struct ImpactReport {
   affected_count: int[0..],
 }
 
-/// Validates DAG acyclicity via `topo_sort` (`#cyclic`) and returns the downstream dependency
-/// cone in deterministic topological order (`#invalidGraph` on out-of-range edges or seeds).
+/// Validates DAG acyclicity via `topo_sort` (`#cyclic`) and returns the downstream dependency cone in
+/// deterministic topological order (`#invalidGraph` on out-of-range edges or seeds).
 compute_impact_cone(node_count: int, edge_src: [int], edge_dst: [int], changed_nodes: [int]) -> ImpactReport
   | #invalidGraph
   | #cyclic = if node_count < 0 || edge_src.len != edge_dst.len { #invalidGraph } else if !dp_edges_in_bounds(
@@ -138,24 +137,28 @@ verify_patch_base_hash(base_bytes: [int], expected_hash: Digest256) -> bool = di
   expected_hash,
 );
 
-/// Validates that all hunks lie within `[0..n]` and are sorted non-overlapping.
+/// Validates that all hunks lie within `[0..n]` and are sorted non-overlapping (rejecting duplicate
+/// zero-width point insertions at the same offset).
 ///
 /// Returns `0` (valid), `1` (`#outOfBounds`), or `2` (`#overlapConflict`).
 local validate_patch_hunks(hunks: [PatchHunk], n: int[0..]) -> int[0..=2] = min(
   max(
     loop {
       initial i = 0;
+      initial prev_start = 0;
       initial prev_end = 0;
       initial .err = 0;
       while i < hunks.len && err == 0;
       hk = hunks[i] else #outOfBounds -> PatchHunk(start: -1, end: -1, replacement: []);
+      dup_point = i > 0 && prev_start == prev_end && hk.start == prev_end && hk.end == prev_end;
       if hk.start < 0 || hk.end < hk.start || hk.end > n {
         err' = 1;
         i' = i + 1;
-      } else if i > 0 && hk.start < prev_end {
+      } else if i > 0 && hk.start < prev_end || dup_point {
         err' = 2;
         i' = i + 1;
       } else {
+        prev_start' = hk.start;
         prev_end' = hk.end;
         i' = i + 1;
       };
@@ -165,8 +168,8 @@ local validate_patch_hunks(hunks: [PatchHunk], n: int[0..]) -> int[0..=2] = min(
   2,
 );
 
-/// Verifies `blake3_u8(base_bytes) == expected_hash` (`#staleHash`) and sorted non-overlapping
-/// `[start, end)` hunks (`#overlapConflict` / `#outOfBounds`), emitting patched bytes atomically.
+/// Verifies `blake3_u8(base_bytes) == expected_hash` (`#staleHash`) and sorted non-overlapping `[start, end)`
+/// hunks (`#overlapConflict` / `#outOfBounds`), emitting patched bytes atomically.
 apply_patch_atomic(base_bytes: [int], expected_hash: Digest256, hunks: [PatchHunk]) -> [int]
   | #staleHash
   | #overlapConflict

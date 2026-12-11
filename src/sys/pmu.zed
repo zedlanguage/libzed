@@ -11,6 +11,7 @@
 import src.codec.base.{
   json_begin_obj,
   json_end_obj,
+  json_escape_str,
   json_field_bool,
   json_field_int,
   json_field_str,
@@ -294,8 +295,12 @@ local eval_work_class(
   cls: ScalingClass,
   bytes_above_pref: bool,
 ) -> BenchVerdict = match cls {
-  #o1 -> if lw * 10 <= sw * bench_o1_limit_ratio_x10() { #passPreferred } else { #failWorkRegression },
-  #ologn -> if lw * 10 <= sw * bench_ologn_limit_ratio_x10() { #passPreferred } else { #failWorkRegression },
+  #o1 -> if lw * 10 <= sw * bench_o1_limit_ratio_x10() {
+    if bytes_above_pref { #passHardCap } else { #passPreferred }
+  } else { #failWorkRegression },
+  #ologn -> if lw * 10 <= sw * bench_ologn_limit_ratio_x10() {
+    if bytes_above_pref { #passHardCap } else { #passPreferred }
+  } else { #failWorkRegression },
   #linear -> if lw * 10 >= sw * bench_hard_limit_ratio_x10() { #failWorkRegression } else if bytes_above_pref
     || lw * 10 > sw * bench_preferred_ratio_x10() { #passHardCap } else { #passPreferred },
   #nlogn -> if lw * 10 >= sw * bench_hard_limit_ratio_x10() { #failWorkRegression } else if bytes_above_pref
@@ -344,7 +349,14 @@ bench_eval_samples(
 bench_verdict_passed(v: BenchVerdict) -> bool = match v {
   #passPreferred -> true,
   #passHardCap -> true,
-  _ -> false,
+  #failWorkRegression -> false,
+  #failBytesRegression -> false,
+  #failUnexpectedAlloc -> false,
+  #failZeroAlloc -> false,
+  #failZeroWork -> false,
+  #failHeapLeak -> false,
+  #failPmuUnavailable -> false,
+  #failPmuMultiplexed -> false,
 };
 
 /// Maps any `BenchVerdict` to a deterministic exit code (`0` = pass, `1..=8` = distinct failures).
@@ -409,7 +421,7 @@ format_bench_verdict_json(
 ) -> Utf8String {
   w0 = json_begin_obj(json_new());
   w1 = json_field_str(w0, "schema", "zedc.bench.v1");
-  w2 = json_field_str(w1, "name", name);
+  w2 = json_field_str(w1, "name", json_escape_str(name));
   w3 = json_field_str(w2, "class", bench_class_name(cls));
   w4 = json_field_bool(w3, "passed", bench_verdict_passed(verdict));
   w5 = json_field_str(w4, "verdict", bench_verdict_name(verdict));

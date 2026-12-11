@@ -1,10 +1,9 @@
-// Open-addressed hash-consing, congruence-closure rebuild, bottom-up acyclic cost
-// extraction, and independent proof-forest verification kernels
-// (`libzed::algo::egraph::kernels`, `PortCaps = []`).
+// Open-addressed hash-consing, congruence-closure rebuild, bottom-up acyclic cost extraction, and independent
+// proof-forest verification kernels (`libzed::algo::egraph::kernels`, `PortCaps = []`).
 //
-// Operates on flat structure-of-arrays tables so `src.algo.egraph` stays cycle-free and
-// well within 500 LOC / 80 LOC-per-function budgets. Every `.set` uses `-> []` after bounds
-// validation to preserve Perceus `RC = 1` in-place mutation.
+// Operates on flat structure-of-arrays tables so `src.algo.egraph` stays cycle-free and well within 500 LOC /
+// 80 LOC-per-function budgets. Every `.set` uses `-> []` after bounds validation to preserve Perceus `RC = 1`
+// in-place mutation.
 
 import src.core.ds.{UnionFind, fill_ints, uf_find_root, uf_union};
 
@@ -13,8 +12,7 @@ import src.core.ds.{UnionFind, fill_ints, uf_find_root, uf_union};
 /// Reads `xs[idx]`, returning `def` when out of bounds.
 eg_get(xs: [int], idx: int, def: int) -> int = xs[idx] else #outOfBounds -> def;
 
-/// Writes `xs[idx] = val` in-place (`RC = 1`) when `0 <= idx < xs.len`; returns `xs` unchanged
-/// otherwise.
+/// Writes `xs[idx] = val` in-place (`RC = 1`) when `0 <= idx < xs.len`; returns `xs` unchanged otherwise.
 eg_set(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len {
   xs.set(idx, val) else #outOfBounds -> []
 } else { xs };
@@ -79,8 +77,8 @@ eg_probe_slots(
 
 // --- Congruence-Closure Rebuild Kernel ---
 
-/// Executes one congruence-closure rebuild sweep across all e-nodes: re-canonicalizes children,
-/// inserts each e-node into a fresh hash-cons table, and merges congruent classes (`rule_id = 99`).
+/// Executes one congruence-closure rebuild sweep across all e-nodes: re-canonicalizes children, inserts each
+/// e-node into a fresh hash-cons table, and merges congruent classes (`rule_id = 99`).
 ///
 /// Returns `(uf, node_c0, node_c1, ht_slots, pf_lhs, pf_rhs, pf_rule, changed)`.
 eg_rebuild_pass_raw(
@@ -143,12 +141,189 @@ eg_rebuild_pass_raw(
   (pass.uf, pass.c0s, pass.c1s, pass.slots, pass.pl, pass.pr, pass.pk, pass.ch)
 }
 
-// --- Knuth-Dijkstra Bottom-Up Acyclic Minimum-Cost Extraction Kernel ---
+// --- Knuth-Dijkstra `O((V + E) log V)` Bottom-Up Acyclic Minimum-Cost Extraction ---
 
-/// Runs bottom-up fixed-point relaxation over all e-nodes to find the minimum acyclic term cost
-/// and witness e-node for every e-class.
+/// Tail-recursive zero-frame-alloc sift-up for `eg_heap_push`.
+local eg_heap_sift_up_rec(arr: [int], i: int, val: int) -> [int] = if i <= 0 {
+  arr.set(0, val) else #outOfBounds -> []
+} else {
+  p = (i - 1) div 2;
+  pv = arr[p] else #outOfBounds -> 0;
+  if val < pv {
+    arr1: [int] = arr.set(i, pv) else #outOfBounds -> [];
+    eg_heap_sift_up_rec(arr1, p, val)
+  } else { arr.set(i, val) else #outOfBounds -> [] }
+};
+
+/// Pushes packed `(cost * stride + nid)` key `val` onto single-array min-heap `h`.
+local eg_heap_push(h: [int], val: int) -> [int] {
+  h0 = h.push(val);
+  eg_heap_sift_up_rec(h0, h0.len - 1, val)
+}
+
+/// Tail-recursive zero-frame-alloc 1-write-per-level hole-sift downward from `i`.
+local eg_heap_sift_down_rec(arr: [int], sz: int, i: int, val: int) -> [int] {
+  l = 2 * i + 1;
+  if l >= sz { arr.set(i, val) else #outOfBounds -> [] } else {
+    r = l + 1;
+    lv = arr[l] else #outOfBounds -> val;
+    best = if r < sz && (arr[r] else #outOfBounds -> lv) < lv { r } else { l };
+    bv = arr[best] else #outOfBounds -> val;
+    if bv < val {
+      arr1: [int] = arr.set(i, bv) else #outOfBounds -> [];
+      eg_heap_sift_down_rec(arr1, sz, best, val)
+    } else { arr.set(i, val) else #outOfBounds -> [] }
+  }
+}
+
+/// Restores min-heap invariant downward from `start` in single-array min-heap `h0`.
+local eg_heap_sift_down(h0: [int], start: int) -> [int] = eg_heap_sift_down_rec(
+  h0,
+  h0.len,
+  start,
+  h0[start] else #outOfBounds -> 0,
+);
+
+/// Pops minimum packed key from `h`, returning `(next_heap, top_key)` (`([], -1)` if empty).
+local eg_heap_pop(h: [int]) -> ([int], int) = if h.len == 0 { ([], -1) } else if h.len == 1 {
+  ([], h[0] else #outOfBounds -> -1)
+} else {
+  top = h[0] else #outOfBounds -> -1;
+  pop_res: ([int], int) = match h.pop() { #empty -> ([], 0), p -> p };
+  trimmed = pop_res[0];
+  last = pop_res[1];
+  h0: [int] = trimmed.set(0, last) else #outOfBounds -> [];
+  (eg_heap_sift_down(h0, 0), top)
+};
+
+/// Builds reverse parent CSR `(par_off, par_nodes)`, canonical child roots `(r0s, r1s)`, and per-node
+/// distinct unresolved child counts `rem` in `O(N)` time (`RC = 1` in-place updates).
+local eg_build_extract_csr(uf: UnionFind, node_c0: [int], node_c1: [int], cap: int) -> (
+  [int],
+  [int],
+  [int],
+  [int],
+  [int],
+) {
+  n = node_c0.len;
+  // Pass 1: canonicalize children, count distinct unresolved children, and tally parent degrees.
+  p1 = loop {
+    initial i = 0;
+    initial .r0s: [int] = [];
+    initial .r1s: [int] = [];
+    initial .rem: [int] = [];
+    initial .deg = fill_ints(cap, 0);
+    while i < n;
+    c0 = eg_get(node_c0, i, -1);
+    c1 = eg_get(node_c1, i, -1);
+    r0 = if c0 >= 0 { uf_find_root(uf, c0) } else { -1 };
+    r1 = if c1 >= 0 { uf_find_root(uf, c1) } else { -1 };
+    has1 = r1 >= 0 && r1 != r0;
+    cnt = if r0 >= 0 { 1 } else { 0 } + if has1 { 1 } else { 0 };
+    d1 = if r0 >= 0 { eg_set(deg, r0, eg_get(deg, r0, 0) + 1) } else { deg };
+    deg' = if has1 { eg_set(d1, r1, eg_get(d1, r1, 0) + 1) } else { d1 };
+    r0s' = r0s.push(r0);
+    r1s' = r1s.push(r1);
+    rem' = rem.push(cnt);
+    i' = i + 1;
+  };
+  r0s_f = p1.r0s;
+  r1s_f = p1.r1s;
+  rem_f = p1.rem;
+  deg_f = p1.deg;
+  // Pass 2: exclusive prefix sums for reverse parent CSR offsets.
+  offs = loop {
+    initial u = 0;
+    initial .sum = 0;
+    initial .arr = fill_ints(cap + 1, 0);
+    while u < cap;
+    arr' = eg_set(arr, u, sum);
+    sum' = sum + eg_get(deg_f, u, 0);
+    u' = u + 1;
+  };
+  par_off = eg_set(offs.arr, cap, offs.sum);
+  // Copy `par_off` into a fresh scatter cursor so `par_off` remains untouched and `cur` stays `RC = 1`.
+  init_cur = loop i {
+    initial .out: [int] = [];
+    while i < par_off.len;
+    out' = out.push(eg_get(par_off, i, 0));
+  }.out;
+  // Pass 3: scatter parent e-node IDs into `par_nodes` with direct `RC = 1` updates.
+  scat = loop {
+    initial i = 0;
+    initial cur = init_cur;
+    initial .pn = fill_ints(offs.sum, 0);
+    while i < n;
+    r0 = eg_get(r0s_f, i, -1);
+    r1 = eg_get(r1s_f, i, -1);
+    has1 = r1 >= 0 && r1 != r0;
+    if r0 >= 0 {
+      pos0 = eg_get(cur, r0, 0);
+      pn1 = eg_set(pn, pos0, i);
+      cur1 = eg_set(cur, r0, pos0 + 1);
+      if has1 {
+        pos1 = eg_get(cur1, r1, 0);
+        pn' = eg_set(pn1, pos1, i);
+        cur' = eg_set(cur1, r1, pos1 + 1);
+      } else {
+        pn' = pn1;
+        cur' = cur1;
+      };
+    };
+    i' = i + 1;
+  };
+  (par_off, scat.pn, r0s_f, r1s_f, rem_f)
+}
+
+/// Decrements unresolved child counts for all parent e-nodes of newly finalized `root`, pushing newly ready
+/// parents whose own e-class is not yet finalized onto packed min-heap `h_in`.
+local eg_relax_parents(
+  uf: UnionFind,
+  par_off: [int],
+  par_nodes: [int],
+  node_op: [int],
+  node_cls: [int],
+  r0s: [int],
+  r1s: [int],
+  op_costs: [int],
+  best_c: [int],
+  best_n: [int],
+  root: int,
+  stride: int[1..],
+  rem_in: [int],
+  h_in: [int],
+) -> ([int], [int]) {
+  lo = eg_get(par_off, root, 0);
+  hi = eg_get(par_off, root + 1, lo);
+  st = loop {
+    initial ei = lo;
+    initial .rem = rem_in;
+    initial .hp = h_in;
+    while ei < hi;
+    p = eg_get(par_nodes, ei, -1);
+    nr = eg_get(rem, p, 0) - 1;
+    rem' = eg_set(rem, p, nr);
+    if nr == 0 {
+      // Skip pushing parents whose e-class is already finalized at a strictly <= acyclic cost.
+      proot = uf_find_root(uf, eg_get(node_cls, p, 0));
+      if eg_get(best_n, proot, -1) < 0 {
+        base = max(0, eg_get(op_costs, eg_get(node_op, p, 0), 1));
+        r0 = eg_get(r0s, p, -1);
+        r1 = eg_get(r1s, p, -1);
+        c0 = if r0 >= 0 { eg_get(best_c, r0, 0) } else { 0 };
+        c1 = if r1 >= 0 { eg_get(best_c, r1, 0) } else { 0 };
+        hp' = eg_heap_push(hp, (base + c0 + c1) * stride + p);
+      };
+    };
+    ei' = ei + 1;
+  };
+  (st.rem, st.hp)
+}
+
+/// Runs genuine `O((V + E) log V)` Knuth-Dijkstra bottom-up acyclic minimum-cost extraction.
 ///
-/// Returns `(best_cost_by_root, best_node_by_root)`.
+/// Guarantees every extracted e-class is strictly acyclic even when `op_costs` contains `0`. Returns
+/// `(best_cost_by_root, best_node_by_root)`.
 eg_extract_fixpoint_raw(
   uf: UnionFind,
   node_op: [int],
@@ -158,48 +333,74 @@ eg_extract_fixpoint_raw(
   op_costs: [int],
 ) -> ([int], [int]) {
   n = node_op.len;
+  stride = max(1, n + 1);
   inf = 1000000000;
   cap = uf.parent.len;
+  // Unpack CSR tuple up front so `rem0` drops its tuple reference (`RC = 1` in-place updates).
+  (par_off, par_nodes, r0s, r1s, rem0) = eg_build_extract_csr(uf, node_c0, node_c1, cap);
+  // Collect all 0-child leaf e-nodes (`rem0[i] == 0`), then heapify bottom-up in `O(N)` (Floyd).
+  raw_leaves = loop {
+    initial i = 0;
+    initial .hp: [int] = [];
+    while i < n;
+    if eg_get(rem0, i, 1) == 0 {
+      cost = max(0, eg_get(op_costs, eg_get(node_op, i, 0), 1));
+      hp' = hp.push(cost * stride + i);
+    };
+    i' = i + 1;
+  }.hp;
+  init_hp = loop {
+    initial idx = raw_leaves.len div 2 - 1;
+    initial .hp = raw_leaves;
+    while idx >= 0;
+    hp' = eg_heap_sift_down(hp, idx);
+    idx' = idx - 1;
+  }.hp;
+  // Finalize e-classes in non-decreasing minimum acyclic cost order.
   run = loop {
-    initial round = 0;
+    initial hp = init_hp;
+    initial rem = rem0;
     initial .best_c = fill_ints(cap, inf);
     initial .best_n = fill_ints(cap, -1);
-    initial changed = true;
-    while round < n + 1 && changed;
-    // Relax each e-node's total cost `op_cost + cost(c0) + cost(c1)` into its root e-class.
-    pass = loop {
-      initial i = 0;
-      initial .bc = best_c;
-      initial .bn = best_n;
-      initial .ch = false;
-      while i < n;
-      op = eg_get(node_op, i, 0);
-      base_cost = eg_get(op_costs, op, 1);
-      c0 = eg_get(node_c0, i, -1);
-      c1 = eg_get(node_c1, i, -1);
-      cost0 = if c0 >= 0 { eg_get(bc, uf_find_root(uf, c0), inf) } else { 0 };
-      cost1 = if c1 >= 0 { eg_get(bc, uf_find_root(uf, c1), inf) } else { 0 };
-      total = if cost0 >= inf || cost1 >= inf { inf } else { base_cost + cost0 + cost1 };
-      root = uf_find_root(uf, eg_get(node_cls, i, 0));
-      cur_c = eg_get(bc, root, inf);
-      better = total < cur_c;
-      bc' = if better { eg_set(bc, root, total) } else { bc };
-      bn' = if better { eg_set(bn, root, i) } else { bn };
-      ch' = ch || better;
-      i' = i + 1;
+    while hp.len > 0;
+    (hp_p, packed) = eg_heap_pop(hp);
+    cost = packed div stride;
+    nid = packed mod stride;
+    root = uf_find_root(uf, eg_get(node_cls, nid, 0));
+    if eg_get(best_n, root, -1) >= 0 {
+      hp' = hp_p;
+    } else {
+      bc1 = eg_set(best_c, root, cost);
+      bn1 = eg_set(best_n, root, nid);
+      (rem2, hp2) = eg_relax_parents(
+        uf,
+        par_off,
+        par_nodes,
+        node_op,
+        node_cls,
+        r0s,
+        r1s,
+        op_costs,
+        bc1,
+        bn1,
+        root,
+        stride,
+        rem,
+        hp_p,
+      );
+      best_c' = bc1;
+      best_n' = bn1;
+      rem' = rem2;
+      hp' = hp2;
     };
-    best_c' = pass.bc;
-    best_n' = pass.bn;
-    changed' = pass.ch;
-    round' = round + 1;
   };
   (run.best_c, run.best_n)
 }
 
 // --- Independent Proof-Forest Certificate Verifier Kernel ---
 
-/// Checks a single proof-forest derivation step `i` (`0=Refl`, `1=Rule`, `2=Sym`, `3=Trans`),
-/// returning `(step_valid, proven_lhs, proven_rhs)`.
+/// Checks a single proof-forest derivation step `i` (`0=Refl`, `1=Rule`, `2=Sym`, `3=Trans`), returning
+/// `(step_valid, proven_lhs, proven_rhs)`.
 local eg_check_proof_step(k: int, a: int, b: int, aux: int, i: int, proven_l: [int], proven_r: [int]) -> (
   bool,
   int,
@@ -222,8 +423,8 @@ local eg_check_proof_step(k: int, a: int, b: int, aux: int, i: int, proven_l: [i
   _ -> (false, -1, -1),
 };
 
-/// Independently verifies every derivation step in a proof-forest certificate in `O(|cert|)` time
-/// and checks that the final proven equality matches `(goal_lhs, goal_rhs)`.
+/// Independently verifies every derivation step in a proof-forest certificate in `O(|cert|)` time and checks
+/// that the final proven equality matches `(goal_lhs, goal_rhs)`.
 eg_verify_proof_raw(
   step_kinds: [int],
   step_a: [int],

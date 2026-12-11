@@ -1,8 +1,8 @@
 // Hash-index and binary min-heap kernels for `VfsLruTier` (`libzed::vfs::cache::index`, `PortCaps = []`).
 //
 // Pure array helpers backing the `O(1)` lookup / `O(log K)` eviction LRU tier in `src.vfs.cache`:
-// - Open-addressed linear-probing hash table (`ht` stores `slot_id + 1`, `0 = empty`) with
-//   tombstone-free backward-shift deletion (`vfs_ht_delete`) and power-of-two rehashing.
+// - Open-addressed linear-probing hash table (`ht` stores `slot_id + 1`, `0 = empty`) with tombstone-free
+//   backward-shift deletion (`vfs_ht_delete`) and power-of-two rehashing.
 // - Indexed binary min-heap ordered by logical access `ticks` (`vfs_heap_sift_up`, `vfs_heap_sift_down`),
 //   maintaining `heap_pos[slot_id] == heap_index` for `O(log K)` arbitrary-slot touch/removal.
 // - Perceus `RC == 1`-preserving path-array update (`vfs_set_path`).
@@ -127,9 +127,9 @@ vfs_ht_delete(ht: [int], kh: [int], sid: int, h: int) -> [int] = match vfs_ht_fi
         done' = true;
       } else {
         home = bitAnd(kh[b - 1] else #outOfBounds -> 0, mask);
-        // Cyclic probe distances from `home` to `hole` vs. `cur`.
-        d_cur = bitAnd(cur - home, mask);
-        d_hole = bitAnd(hole - home, mask);
+        // Non-negative cyclic probe distances from `home` to `hole` vs. `cur`.
+        d_cur = bitAnd(cur - home + mask + 1, mask);
+        d_hole = bitAnd(hole - home + mask + 1, mask);
         if d_hole < d_cur {
           arr' = codec_set_i(codec_set_i(arr, hole, b), cur, 0);
           hole' = cur;

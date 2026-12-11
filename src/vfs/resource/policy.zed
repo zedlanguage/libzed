@@ -19,15 +19,18 @@ local WIN_PRIMARY() -> int = 1;
 /// Hedge winner code `2`: secondary hedge leg finished first.
 local WIN_SECONDARY() -> int = 2;
 
-/// Computes the backoff sleep duration (ns) for retry index `retry_idx` under schedule `kind`.
-res_backoff_delay_ns_core(kind: int, base_ns: int, step_ns: int, max_ns: int, retry_idx: int) -> int = if kind
-  == KIND_BACKOFF_CONST() { base_ns } else if kind == KIND_BACKOFF_LINEAR() {
-  min(base_ns + step_ns * retry_idx, max_ns)
-} else {
-  // Clamp shift exponent to `0..=30` to prevent bit-shift overflow before capping at `max_ns`.
-  sh0 = min(max(retry_idx, 0), 30);
-  min(base_ns * shl(1, sh0), max_ns)
-};
+/// Computes the non-negative backoff sleep duration (ns) for `retry_idx` under schedule `kind`.
+res_backoff_delay_ns_core(kind: int, base_ns: int, step_ns: int, max_ns: int, retry_idx: int) -> int {
+  b = max(0, base_ns);
+  st = max(0, step_ns);
+  mx = max(0, max_ns);
+  ri = max(0, retry_idx);
+  if kind == KIND_BACKOFF_CONST() { b } else if kind == KIND_BACKOFF_LINEAR() { min(b + st * ri, mx) } else {
+    // Clamp shift exponent to `0..=30` to prevent bit-shift overflow before capping at `mx`.
+    sh0 = min(ri, 30);
+    min(b * shl(1, sh0), mx)
+  }
+}
 
 /// Executes the deterministic retry state machine assuming write-idempotency is already verified.
 ///
@@ -56,7 +59,7 @@ res_retry_run(
       // Deadline expired before launching the next attempt.
       err' = 1;
     } else {
-      dur = attempt_durs[att] else #outOfBounds -> 0;
+      dur = max(0, attempt_durs[att] else #outOfBounds -> 0);
       code = attempt_status[att] else #outOfBounds -> 2;
       after_op = cur_ns + dur;
       if code == 0 {
@@ -162,22 +165,24 @@ res_hedge_run(
   s_dur_ns: int,
   s_ok: bool,
   s_val: int,
-) -> (int, int, bool, bool, int) | #timeout | #hedgeFailed = if deadline_ns >= 0 && start_ns >= deadline_ns {
-  #timeout
-} else if p_dur_ns <= hedge_after_ns && p_ok {
-  // Primary finished before the hedge timer fired: secondary is never launched.
-  match hedge_check_dl(start_ns, p_dur_ns, deadline_ns) {
-    #timeout -> #timeout,
-    el -> (p_val, WIN_PRIMARY(), false, false, el),
+) -> (int, int, bool, bool, int) | #timeout | #hedgeFailed {
+  p_dur = max(0, p_dur_ns);
+  s_dur = max(0, s_dur_ns);
+  if deadline_ns >= 0 && start_ns >= deadline_ns { #timeout } else if p_dur <= hedge_after_ns && p_ok {
+    // Primary finished before the hedge timer fired: secondary is never launched.
+    match hedge_check_dl(start_ns, p_dur, deadline_ns) {
+      #timeout -> #timeout,
+      el -> (p_val, WIN_PRIMARY(), false, false, el),
+    }
+  } else if p_dur <= hedge_after_ns && !p_ok && !p_retryable {
+    // Primary failed with a non-retryable error before the hedge timer fired: fail immediately.
+    match hedge_check_dl(start_ns, p_dur, deadline_ns) { #timeout -> #timeout, _el -> #hedgeFailed }
+  } else {
+    // Launch secondary at `min(p_dur, hedge_after_ns)` (immediately if primary failed retryably early).
+    sec_off = min(p_dur, hedge_after_ns);
+    match hedge_check_dl(start_ns, sec_off, deadline_ns) {
+      #timeout -> #timeout,
+      _el -> hedge_resolve_two(start_ns, deadline_ns, p_dur, p_ok, p_val, s_ok, s_val, sec_off + s_dur),
+    }
   }
-} else if p_dur_ns <= hedge_after_ns && !p_ok && !p_retryable {
-  // Primary failed with a non-retryable error before the hedge timer fired: fail immediately.
-  match hedge_check_dl(start_ns, p_dur_ns, deadline_ns) { #timeout -> #timeout, _el -> #hedgeFailed }
-} else {
-  // Launch secondary at `min(p_dur_ns, hedge_after_ns)` (immediately if primary failed retryably early).
-  sec_off = min(p_dur_ns, hedge_after_ns);
-  match hedge_check_dl(start_ns, sec_off, deadline_ns) {
-    #timeout -> #timeout,
-    _el -> hedge_resolve_two(start_ns, deadline_ns, p_dur_ns, p_ok, p_val, s_ok, s_val, sec_off + s_dur_ns),
-  }
-};
+}

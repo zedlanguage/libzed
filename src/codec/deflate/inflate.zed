@@ -1,8 +1,8 @@
 // Pure-Zed RFC 1951 DEFLATE block inflater (`libzed::codec::deflate::inflate`, `PortCaps = []`).
 //
-// Decodes all three RFC 1951 block types (type 0 stored, type 1 fixed Huffman, type 2 dynamic
-// Huffman) with LZ77 sliding-window back-reference expansion and strict `max_out` bounds checks.
-// Returns raw `(bytes, next_pos)` tuples so `src.codec.deflate` stays cycle-free.
+// Decodes all three RFC 1951 block types (type 0 stored, type 1 fixed Huffman, type 2 dynamic Huffman) with
+// LZ77 sliding-window back-reference expansion and strict `max_out` bounds checks. Returns raw
+// `(bytes, next_pos)` tuples so `src.codec.deflate` stays cycle-free.
 
 import src.codec.crc.{codec_append_slice, codec_empty, codec_get_u8};
 
@@ -25,8 +25,8 @@ import src.codec.deflate_huff.{
 
 /// Copies `mlen` bytes from `dist` bytes behind the current tail of `out_init`.
 ///
-/// Copies one byte at a time so overlapping back-references (`dist < mlen`) repeat the pattern
-/// exactly as specified by RFC 1951 §3.2.3.
+/// Copies one byte at a time so overlapping back-references (`dist < mlen`) repeat the pattern exactly as
+/// specified by RFC 1951 §3.2.3.
 local def_copy_backref(out_init: [int], dist: int, mlen: int) -> [int] = loop {
   initial k = 0;
   initial .acc = out_init;
@@ -38,8 +38,8 @@ local def_copy_backref(out_init: [int], dist: int, mlen: int) -> [int] = loop {
 
 /// Decodes one LZ77 length/distance pair (`sym` in `257..=285`) and appends the matched bytes.
 ///
-/// Enforces valid distance symbol (`0..=29`), in-window distance (`1..=out.len`), and output
-/// budget `out.len + mlen <= max_out`, failing closed with `#badDeflate` or `#limitExceeded`.
+/// Enforces valid distance symbol (`0..=29`), in-window distance (`1..=out.len`), and output budget
+/// `out.len + mlen <= max_out`, failing closed with `#badDeflate` or `#limitExceeded`.
 local def_inflate_match(br: DefBitR, out: [int], sym: int, dh: DefHuff, max_out: int) -> (DefBitR, [int])
   | #badDeflate
   | #limitExceeded {
@@ -75,8 +75,8 @@ local def_inflate_match(br: DefBitR, out: [int], sym: int, dh: DefHuff, max_out:
 
 /// Decodes one fixed or dynamic Huffman block until end-of-block symbol `256`.
 ///
-/// Symbols `0..=255` emit literal bytes, `256` ends the block, `257..=285` invoke LZ77 match
-/// expansion via `def_inflate_match`, and `>= 286` are rejected as `#badDeflate`.
+/// Symbols `0..=255` emit literal bytes, `256` ends the block, `257..=285` invoke LZ77 match expansion via
+/// `def_inflate_match`, and `>= 286` are rejected as `#badDeflate`.
 local def_inflate_huff_block(br: DefBitR, out_init: [int], lh: DefHuff, dh: DefHuff, max_out: int) -> (
   DefBitR,
   [int],
@@ -136,8 +136,8 @@ local def_inflate_huff_block(br: DefBitR, out_init: [int], lh: DefHuff, dh: DefH
 
 /// Decodes an RFC 1951 type-0 uncompressed stored block after byte-aligning the bit reader.
 ///
-/// Validates the 4-byte `LEN`/`NLEN` one's-complement header (`bitXor(blen, nlen) == 0xFFFF`),
-/// remaining input bounds, and `out_init.len + blen <= max_out` before copying `blen` raw bytes.
+/// Validates the 4-byte `LEN`/`NLEN` one's-complement header (`bitXor(blen, nlen) == 0xFFFF`), remaining
+/// input bounds, and `out_init.len + blen <= max_out` before copying `blen` raw bytes.
 local def_inflate_stored(br: DefBitR, out_init: [int], max_out: int) -> (DefBitR, [int])
   | #badDeflate
   | #limitExceeded {
@@ -159,10 +159,14 @@ local def_inflate_stored(br: DefBitR, out_init: [int], max_out: int) -> (DefBitR
 
 /// Inflates an RFC 1951 DEFLATE stream starting at byte `start_pos` up to `max_out` bytes.
 ///
-/// Loops through blocks until `BFINAL == 1`, dispatching type 0 (stored), type 1 (fixed Huffman),
-/// and type 2 (dynamic Huffman) while rejecting reserved type 3 as `#badDeflate`. Returns
+/// Loops through blocks until `BFINAL == 1`, dispatching type 0 (stored), type 1 (fixed Huffman), and type 2
+/// (dynamic Huffman) while rejecting reserved type 3 as `#badDeflate`. Returns
 /// `(output_bytes, aligned_next_byte_pos)` on success.
-def_inflate_raw(data: [int], start_pos: int, max_out: int) -> ([int], int) | #badDeflate | #limitExceeded {
+def_inflate_raw(data: [int], start_pos: int, max_out: int) -> ([int], int)
+  | #badDeflate
+  | #limitExceeded = if start_pos < 0 || start_pos > data.len { #badDeflate } else if max_out < 0 {
+  #limitExceeded
+} else {
   // Prebuild fixed RFC 1951 tables once per stream so type-1 blocks incur zero rebuild overhead.
   fix_l = def_fixed_lit_huff();
   fix_d = def_fixed_dist_huff();
@@ -206,4 +210,4 @@ def_inflate_raw(data: [int], start_pos: int, max_out: int) -> ([int], int) | #ba
     }
   };
   match st.err { 1 -> #badDeflate, 2 -> #limitExceeded, _ -> (st.out, def_br_byte_pos(def_br_align(st.cur))) }
-}
+};

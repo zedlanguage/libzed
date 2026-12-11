@@ -1,13 +1,13 @@
 // Low-level PKZIP/ZIP64 wire header parsers and Local File Header cross-verifier
 // (`libzed::vfs::zip_view::headers`, `PortCaps = []`).
 //
-// This submodule isolates pure byte-level PKZIP structure decoding from the high-level
-// `VfsMount` container index in `src.vfs.zip_view`:
+// This submodule isolates pure byte-level PKZIP structure decoding from the high-level `VfsMount` container
+// index in `src.vfs.zip_view`:
 //   - End-of-Central-Directory (EOCD) reverse scan over the trailing 64 KiB comment window.
 //   - ZIP64 EOCD Locator / Record resolution with checked unsigned 64-bit little-endian loads.
 //   - ZIP64 Extra Field (`0x0001`) decoding for entries whose 32-bit fields hold `0xFFFF_FFFF`.
-//   - Local File Header (LFH) signature, flag, method, size, and CRC-32 cross-verification
-//     against the Central Directory (CD) to reject polyglot or spoofed headers.
+//   - Local File Header (LFH) signature, flag, method, size, and CRC-32 cross-verification against the
+//     Central Directory (CD) to reject polyglot or spoofed headers.
 //
 // Zero ambient capabilities; operates strictly on `VfsSlice` byte views with zero payload copies.
 
@@ -15,9 +15,9 @@ import src.codec.crc.{codec_u16_le, codec_u32_le};
 
 import src.vfs.slice.{VfsSlice};
 
-/// Reads an unsigned 64-bit little-endian integer at `data[pos .. pos + 8]`, rejecting
-/// negative offsets, out-of-bounds slices, or values with bit 63 set (`>= 2^63`) that
-/// cannot be represented as a non-negative signed `int`.
+/// Reads an unsigned 64-bit little-endian integer at `data[pos .. pos + 8]`, rejecting negative offsets,
+/// out-of-bounds slices, or values with bit 63 set (`>= 2^63`) that cannot be represented as a non-negative
+/// signed `int`.
 vz_u64_checked(data: [int], pos: int) -> int[0..] | #badZip = if pos < 0 || pos + 8 > data.len {
   #badZip
 } else {
@@ -27,9 +27,9 @@ vz_u64_checked(data: [int], pos: int) -> int[0..] | #badZip = if pos < 0 || pos 
   if hi >= 2147483648 || lo < 0 || hi < 0 { #badZip } else { hi * 4294967296 + lo }
 };
 
-/// Scans backwards from the end of `s` (at most `65,535 + 22` bytes) for the PKZIP End of
-/// Central Directory signature (`0x0605_4b50`) whose declared comment length reaches `s.len`.
-/// Returns the relative byte offset of the EOCD record, or `#badZip` when absent.
+/// Scans backwards from the end of `s` (at most `65,535 + 22` bytes) for the PKZIP End of Central Directory
+/// signature (`0x0605_4b50`) whose declared comment length reaches `s.len`. Returns the relative byte offset
+/// of the EOCD record, or `#badZip` when absent.
 vz_find_eocd(s: VfsSlice) -> int[0..] | #badZip = if s.len < 22 { #badZip } else {
   // The ZIP comment field is a 16-bit length, bounding the earliest legal EOCD offset.
   min_p = max(0, s.len - 65557);
@@ -52,8 +52,8 @@ vz_find_eocd(s: VfsSlice) -> int[0..] | #badZip = if s.len < 22 { #badZip } else
   if st.ok && found >= 0 { found } else { #badZip }
 };
 
-/// Decodes the ZIP64 EOCD Locator (`0x0706_4b50`) and ZIP64 EOCD Record (`0x0606_4b50`)
-/// immediately preceding the classic EOCD at `eocd`, replacing any saturated 16/32-bit fields.
+/// Decodes the ZIP64 EOCD Locator (`0x0706_4b50`) and ZIP64 EOCD Record (`0x0606_4b50`) immediately preceding
+/// the classic EOCD at `eocd`, replacing any saturated 16/32-bit fields.
 local vz_resolve_cd_zip64(s: VfsSlice, eocd: int[0..], cnt32: int, sz32: int, off32: int) -> (int, int, int)
   | #badZip {
   base = s.offset + eocd;
@@ -85,16 +85,24 @@ local vz_resolve_cd_zip64(s: VfsSlice, eocd: int[0..], cnt32: int, sz32: int, of
   }
 }
 
-/// Resolves the Central Directory span `(cd_offset, cd_size, entry_count)` from the EOCD at
-/// `eocd`, upgrading through ZIP64 records whenever any classic 16/32-bit field is saturated.
+/// Resolves the Central Directory span `(cd_offset, cd_size, entry_count)` from the EOCD at `eocd`, upgrading
+/// through ZIP64 records whenever any classic 16/32-bit field is saturated.
 vz_resolve_cd(s: VfsSlice, eocd: int[0..]) -> (int, int, int) | #badZip {
   base = s.offset + eocd;
+  // Reject multi-disk / split archives (`disk_no` +4, `cd_disk` +6, `disk_entries` +8).
+  disk_no = codec_u16_le(s.data, base + 4);
+  cd_disk = codec_u16_le(s.data, base + 6);
+  disk_entries = codec_u16_le(s.data, base + 8);
   // Classic EOCD fields: total entries (+10), CD byte length (+12), CD relative offset (+16).
   cnt32 = codec_u16_le(s.data, base + 10);
   sz32 = codec_u32_le(s.data, base + 12);
   off32 = codec_u32_le(s.data, base + 16);
-  // Classic 32-bit EOCD fast path when no field holds its ZIP64 sentinel (`0xFFFF` / `0xFFFF_FFFF`).
-  if cnt32 != 65535 && sz32 != 4294967295 && off32 != 4294967295 {
+  if disk_no != 0 && disk_no != 65535
+    || cd_disk != 0 && cd_disk != 65535
+    || disk_entries != 65535 && disk_entries != cnt32 { #badZip } else if cnt32 != 65535
+    && sz32 != 4294967295
+    && off32 != 4294967295 {
+    // Classic 32-bit EOCD fast path when no field holds its ZIP64 sentinel (`0xFFFF` / `0xFFFF_FFFF`).
     if off32 < 0 || sz32 < 0 || off32 + sz32 > eocd { #badZip } else { (off32, sz32, cnt32) }
   } else { vz_resolve_cd_zip64(s, eocd, cnt32, sz32, off32) }
 }
@@ -107,9 +115,9 @@ local vz_z64_slot(data: [int], pos: int, end: int, cur: int) -> (int, int) | #ba
   match vz_u64_checked(data, pos) { #badZip -> #badZip, v -> (v, pos + 8) }
 };
 
-/// Decodes a ZIP64 Extended Information Extra Field (`0x0001`) body in `data[body .. end]`,
-/// reading uncompressed size, compressed size, and local header offset in spec order for
-/// whichever of `(u, c, o)` equals `0xFFFF_FFFF`.
+/// Decodes a ZIP64 Extended Information Extra Field (`0x0001`) body in `data[body .. end]`, reading
+/// uncompressed size, compressed size, and local header offset in spec order for whichever of `(u, c, o)`
+/// equals `0xFFFF_FFFF`.
 local vz_z64_record(data: [int], body: int, end: int, u: int, c: int, o: int) -> (int, int, int)
   | #badZip = match vz_z64_slot(data, body, end, u) {
   #badZip -> #badZip,
@@ -119,9 +127,9 @@ local vz_z64_record(data: [int], body: int, end: int, u: int, c: int, o: int) ->
   },
 };
 
-/// Scans a Central Directory entry's extra-field list `data[start .. start + elen]` for the
-/// ZIP64 tag (`0x0001`) whenever any of `(u0, c0, o0)` is saturated at `0xFFFF_FFFF`.
-/// Returns verified non-negative `(uncomp_size, comp_size, local_hdr_offset)` or `#badZip`.
+/// Scans a Central Directory entry's extra-field list `data[start .. start + elen]` for the ZIP64 tag
+/// (`0x0001`) whenever any of `(u0, c0, o0)` is saturated at `0xFFFF_FFFF`. Returns verified non-negative
+/// `(uncomp_size, comp_size, local_hdr_offset)` or `#badZip`.
 vz_z64_extra(data: [int], start: int, elen: int, u0: int, c0: int, o0: int) -> (int, int, int) | #badZip {
   // Skip extra-field parsing entirely when all three 32-bit CD fields fit natively.
   if u0 != 4294967295 && c0 != 4294967295 && o0 != 4294967295 { (u0, c0, o0) } else {
@@ -166,10 +174,10 @@ vz_z64_extra(data: [int], start: int, elen: int, u0: int, c0: int, o0: int) -> (
   }
 }
 
-/// Cross-checks a file entry's Local File Header (`0x0403_4b50`) at `lfh_off` against the
-/// Central Directory metadata (`method`, `flags`, `crc`, `comp_size`, `uncomp_size`).
-/// Returns the verified slice-relative payload offset (`data_offset`) on success, or fails
-/// closed with `#badZip`, `#encryptedArchive`, or `#corruptChecksum`.
+/// Cross-checks a file entry's Local File Header (`0x0403_4b50`) at `lfh_off` against the Central Directory
+/// metadata (`method`, `flags`, `crc`, `comp_size`, `uncomp_size`). Returns the verified slice-relative
+/// payload offset (`data_offset`) on success, or fails closed with `#badZip`, `#encryptedArchive`, or
+/// `#corruptChecksum`.
 vz_verify_lfh(
   s: VfsSlice,
   lfh_off: int,

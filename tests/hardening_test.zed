@@ -1,0 +1,440 @@
+// Adversarial security, correctness, complexity, and UTF-8 hardening regression suite covering all non-EOP
+// `libzed` domains (`PortCaps = []`).
+//
+// Every check in this suite reproduced a confirmed defect (RED before hardening, GREEN after).
+
+import src.algo.diff_patch.{PatchHunk, apply_patch_atomic, patch_hash_bytes};
+
+import src.algo.egraph.{
+  eg_add_node,
+  eg_extract_acyclic,
+  eg_find_root_o1,
+  eg_new,
+  eg_op_neg,
+  eg_op_var,
+  eg_rebuild,
+  eg_union,
+};
+
+import src.codec.archive_base.{ArchiveEntry, archive_limits_default};
+
+import src.codec.base.{base64_decode_u8};
+
+import src.codec.compress.{COMP_GZIP, comp_pipeline_decode, comp_pipeline_encode, comp_then};
+
+import src.codec.crc.{
+  codec_append,
+  codec_bytes_eq,
+  codec_empty,
+  codec_push_u16_le,
+  codec_set_i,
+  codec_zeros,
+  crc32_ieee_slice,
+};
+
+import src.codec.deflate.{def_inflate};
+
+import src.codec.lzma2.{lzma2_decode};
+
+import src.codec.rar.{rar5_pack_stored, rar_unpack};
+
+import src.codec.rar.vint.{rar5_frame_block};
+
+import src.codec.rar_lzss.{rar5_encode_huff_lzss_block, rar5_unpack_huff_lzss};
+
+import src.codec.tar.{tar_unpack};
+
+import src.codec.tar.header.{tar_parse_pax};
+
+import src.codec.zip.{zip_extract_at, zip_open, zip_pack, zip_unpack};
+
+import src.core.brand.{file_idx};
+
+import src.core.hash.{Digest256};
+
+import src.math.num.{
+  IntInterval,
+  iv_is_empty,
+  quant_bits,
+  quant_packed_bytes,
+  scaling_is_o1,
+  scaling_within_preferred,
+};
+
+import src.proto.json_rpc.{json_parse_strict, rpc_decode_frame};
+
+import src.sys.cache.{cache_digest_key_lo, flat_cache_get_o1, flat_cache_insert, flat_cache_new};
+
+import src.sys.cli.{CommandSpec, FlagSpec, cli_get_multi, cli_get_value, parse_cli, split_flag_eq_u8};
+
+import src.sys.fs.{fs_cap_new, normalize_path_u8, path_is_under_u8, vfs_new, vfs_write};
+
+import src.sys.fs.paths.{fs_str_to_u8};
+
+import src.sys.pmu.{ScalingInput, bench_eval_scaling, format_bench_verdict_json};
+
+import src.text.diag.{DiagDoc, render_diag_json};
+
+import src.text.log.{LogField, LogRecord, format_log_json};
+
+import src.text.text.{source_map_add, source_map_new, span_new};
+
+import src.vfs.cache.{vfs_cache_get, vfs_cache_insert, vfs_cache_new};
+
+import src.vfs.container.{vfs_sniff_slice};
+
+import src.vfs.policy.{vfs_tracker_new};
+
+import src.vfs.resource.{BACKOFF_CONST, res_hedge_checked, res_policy_idempotent, res_retry_checked};
+
+import src.vfs.slice.{vfs_slice_from_bytes};
+
+import src.vfs.tar_view.{vfs_mount_tar_bytes};
+
+import src.vfs.tar_view.header.{vt_parse_pax};
+
+import src.vfs.zip_view.{VFS_FMT_UNKNOWN, vfs_mount_zip_bytes};
+
+/// Checks RFC 8259 UTF-8 validation in JSON strings and LSP header smuggling rejection.
+test_hardening_json_rpc() -> bool {
+  // Invalid UTF-8 sequences inside JSON string literals must fail closed with `#invalidJson`.
+  bad_ff = json_parse_strict([34, 255, 34], 8) is #invalidJson;
+  bad_overlong = json_parse_strict([34, 192, 175, 34], 8) is #invalidJson;
+  bad_surr_utf8 = json_parse_strict([34, 237, 160, 128, 34], 8) is #invalidJson;
+  bad_trunc_utf8 = json_parse_strict([34, 194, 34], 8) is #invalidJson;
+  // Valid multi-byte UTF-8 `"café"` (`[34, 99, 97, 102, 195, 169, 34]`) must still parse.
+  ok_utf8 = match json_parse_strict([34, 99, 97, 102, 195, 169, 34], 8) {
+    #invalidJson -> false,
+    #nestingTooDeep -> false,
+    s -> s.root_kind == 4,
+  };
+  // Smuggled bare-LF header (`X: 1\nContent-Length: 99\r\nContent-Length: 2\r\n\r\n{}`).
+  smug_lf = fs_str_to_u8("X: 1\nContent-Length: 99\r\nContent-Length: 2\r\n\r\n{}");
+  // Colon-less garbage header and space-before-colon header smuggling.
+  smug_nocolon = fs_str_to_u8("garbage-header\r\nContent-Length: 2\r\n\r\n{}");
+  smug_space = fs_str_to_u8("Content-Length : 99\r\nContent-Length: 2\r\n\r\n{}");
+  rej_lf = rpc_decode_frame(smug_lf, 1024, 8) is #malformedHeader;
+  rej_nc = rpc_decode_frame(smug_nocolon, 1024, 8) is #malformedHeader;
+  rej_sp = rpc_decode_frame(smug_space, 1024, 8) is #malformedHeader;
+  bad_ff && bad_overlong && bad_surr_utf8 && bad_trunc_utf8 && ok_utf8 && rej_lf && rej_nc && rej_sp
+}
+
+/// Checks UTF-8 CLI `--flag=value`, `#unexpectedValue`, SymSpell hints, and JSON escaping.
+test_hardening_cli_and_json_render() -> bool {
+  // UTF-8 preservation in `split_flag_eq_u8` (`--name=café`) and empty flag name `--=x`.
+  utf8_eq = match split_flag_eq_u8(fs_str_to_u8("--name=café")) {
+    #noEq -> false,
+    pr -> pr[0] == "--name" && pr[1] == "café",
+  };
+  empty_flag_rej = split_flag_eq_u8(fs_str_to_u8("--=x")) is #noEq;
+  spec = CommandSpec(
+    name: "tool",
+    summary: "s",
+    flags: [
+      FlagSpec(long_name: "verbose", short_name: "v", kind: #boolFlag, help: "v"),
+      FlagSpec(long_name: "out", short_name: "o", kind: #valueFlag, help: "o"),
+      FlagSpec(long_name: "tag", short_name: "t", kind: #multiFlag, help: "t"),
+    ],
+    subcommands: ["run", "check"],
+  );
+  eq_parse = match parse_cli(spec, ["check", "--out=café=1.json", "--tag=a=b", "--tag=c"]) {
+    #unknownFlag(_, _) -> false,
+    #missingValue(_) -> false,
+    #unexpectedValue(_) -> false,
+    #unknownCommand(_, _) -> false,
+    p -> (cli_get_value(p, "out") else #notFound -> "") == "café=1.json"
+      && cli_get_multi(p, "tag").len == 2
+      && (cli_get_multi(p, "tag")[0] else #outOfBounds -> "") == "a=b",
+  };
+  bool_unexp = match parse_cli(spec, ["check", "--verbose=true"]) {
+    #unexpectedValue(flag) -> flag == "--verbose",
+    _ -> false,
+  };
+  flag_sug = match parse_cli(spec, ["check", "--verbsoe"]) {
+    #unknownFlag(flag, suggestion) -> flag == "--verbsoe" && suggestion == "--verbose",
+    _ -> false,
+  };
+  cmd_sug = match parse_cli(spec, ["chcek"]) {
+    #unknownCommand(cmd, suggestion) -> cmd == "chcek" && suggestion == "check",
+    _ -> false,
+  };
+  // Rendered JSON from diag, log, and pmu must parse strictly under RFC 8259 with quotes/newlines.
+  sm = source_map_add(source_map_new(), "a\"b.zed", [97])[0];
+  doc = DiagDoc(
+    code: "E_\"1",
+    severity: #error,
+    title: "bad \"quote\" \\ \n café",
+    primary_span: span_new(file_idx(0), 0, 1),
+    labels: [],
+    notes: ["note \"x\"\t\\y"],
+    repairs: [],
+  );
+  d_json_ok = !(json_parse_strict(fs_str_to_u8(render_diag_json(doc, sm)), 16) is #invalidJson);
+  rec = LogRecord(
+    seq: 1,
+    timestamp_ns: 10,
+    level: #info,
+    target: "t\"1",
+    message: "msg \"quoted\"\nline2",
+    fields: [LogField(key: "k\"1", val: "v\\2\t\"")],
+  );
+  l_json_ok = !(json_parse_strict(fs_str_to_u8(format_log_json(rec)), 16) is #invalidJson);
+  inp = ScalingInput(small_work: 100, large_work: 800, small_bytes: 0, large_bytes: 0, live_after: 0);
+  p_json_ok = !(json_parse_strict(
+    fs_str_to_u8(format_bench_verdict_json("b\"name\\1", #linear, inp, #passPreferred)),
+    16,
+  ) is #invalidJson);
+  utf8_eq
+    && empty_flag_rej
+    && eq_parse
+    && bool_unexp
+    && flag_sug
+    && cmd_sug
+    && d_json_ok
+    && l_json_ok
+    && p_json_ok
+}
+
+/// Checks `sys.fs` NUL/backslash traversal guards, empty path under `.`, and `sys.pmu` verdicts.
+test_hardening_fs_and_pmu() -> bool {
+  nul_rej = normalize_path_u8([115, 114, 99, 47, 97, 0, 98]) is #pathTraversal;
+  bs_rej = normalize_path_u8([115, 114, 99, 92, 46, 46, 92, 101, 116, 99]) is #pathTraversal;
+  cap = fs_cap_new([[115, 114, 99]], false);
+  vfs_bs_rej = vfs_write(vfs_new(cap), [115, 114, 99, 92, 97], [1]) is #pathTraversal;
+  empty_not_under_dot = !path_is_under_u8([], [46]);
+  // O(1) with `#anyBytes` where bytes grew 9.5x must report `#passHardCap`, not `#passPreferred`.
+  v_o1_hard = bench_eval_scaling(
+    ScalingInput(small_work: 1000, large_work: 1000, small_bytes: 100, large_bytes: 950, live_after: 0),
+    #o1,
+    #anyBytes,
+  );
+  v_log_hard = bench_eval_scaling(
+    ScalingInput(small_work: 1000, large_work: 1500, small_bytes: 100, large_bytes: 950, live_after: 0),
+    #ologn,
+    #anyBytes,
+  );
+  nul_rej
+    && bs_rej
+    && vfs_bs_rej
+    && empty_not_under_dot
+    && v_o1_hard is #passHardCap
+    && v_log_hard is #passHardCap
+}
+
+/// Checks degenerate infinite intervals, `+inf` scaling guard, quant bits, e-graph, and diff_patch.
+test_hardening_math_and_algo() -> bool {
+  // `[+inf, +inf]` and `[-inf, -inf]` contain zero integers and must report empty.
+  inf_empty = iv_is_empty(IntInterval(lo: #posInf, hi: #posInf))
+    && iv_is_empty(IntInterval(lo: #negInf, hi: #negInf));
+  // `+inf` base must never satisfy scaling ratio predicates.
+  pinf = 1.0 / 0.0;
+  inf_scale_rej = !scaling_within_preferred(pinf, 100.0) && !scaling_is_o1(pinf, 1.0);
+  q_nonneg = quant_bits(#fixed(-4, -4)) == 0 && quant_packed_bytes(#fixed(-4, -4), 8) == 0;
+  // Purely cyclic e-class with 0-cost ops must fail `#invalidClass`, not pick a cyclic node.
+  eg0 = eg_new(16);
+  v0 = eg_add_node(eg0, eg_op_var(), -1, -1, 1);
+  n0 = eg_add_node(v0[0], eg_op_neg(), v0[1], -1, 0);
+  u0 = eg_union(n0[0], v0[1], n0[1], 1)[0];
+  // Leaf `v0` has cost 1 while cyclic `Neg(v0)` has cost 0 -> acyclic extractor MUST pick `v0`!
+  acyc_ok = match eg_extract_acyclic(u0, v0[1], [1, 1, 0, 0, 0]) {
+    #invalidClass -> false,
+    p -> p.best_node == v0[1] && p.best_op == eg_op_var(),
+  };
+  // Deep congruence cascade (depth 20 > old 16-pass cap): `x == y` implies `Neg^20(x) == Neg^20(y)`.
+  eg_c = eg_new(64);
+  rx = eg_add_node(eg_c, eg_op_var(), -1, -1, 1);
+  ry = eg_add_node(rx[0], eg_op_var(), -1, -1, 2);
+  built = loop i {
+    initial .g = ry[0];
+    initial .ax = rx[1];
+    initial .ay = ry[1];
+    while i < 20;
+    nx = eg_add_node(g, eg_op_neg(), ax, -1, 0);
+    ny = eg_add_node(nx[0], eg_op_neg(), ay, -1, 0);
+    g' = ny[0];
+    ax' = nx[1];
+    ay' = ny[1];
+  };
+  rb = eg_rebuild(eg_union(built.g, rx[1], ry[1], 1)[0]);
+  deep_cong_ok = eg_find_root_o1(rb.uf, built.ax) == eg_find_root_o1(rb.uf, built.ay);
+  // Duplicate zero-width point hunks `[2, 2)` + `[2, 2)` must fail with `#overlapConflict`.
+  base = [65, 66, 67, 68];
+  dup_pt_rej = apply_patch_atomic(
+    base,
+    patch_hash_bytes(base),
+    [PatchHunk(start: 2, end: 2, replacement: [88]), PatchHunk(start: 2, end: 2, replacement: [89])],
+  ) is #overlapConflict;
+  inf_empty && inf_scale_rej && q_nonneg && acyc_ok && deep_cong_ok && dup_pt_rej
+}
+
+/// Helper building a 512-byte TAR header whose checksum field is all NULs and signed byte sum is 0.
+local build_zero_signed_csum_tar() -> [int] {
+  // 8 spaces at 148..156 sum to +256; two 0x80 (-128 signed) bytes cancel signed sum to 0!
+  h0 = codec_set_i(codec_set_i(codec_zeros(512), 0, 128), 1, 128);
+  codec_append(h0, codec_zeros(1024))
+}
+
+/// Checks Base64 canonical padding, pipeline bomb cap, negative start_pos/max_out, and TAR/PAX.
+test_hardening_codec_stream_and_tar() -> bool {
+  // RFC 4648 §3.5: non-zero padding bits (`"AB=="` and `"AAB="`) must fail closed.
+  b64_p2 = base64_decode_u8([65, 66, 61, 61]) is #badEncoding(..);
+  b64_p1 = base64_decode_u8([65, 65, 66, 61]) is #badEncoding(..);
+  // Nested gzip(gzip(8256 'A's)): inner emits ~70 B of repeated 258-byte match tokens (inner ratio ~118x) and
+  // outer compresses those tokens further (~50 B, outer ratio ~1.4x). With `max_ratio = 125`, both individual
+  // stages stay <= 125x while cumulative ratio ~165x > 125x!
+  pipe = comp_then(COMP_GZIP(), COMP_GZIP());
+  pat = loop i {
+    initial .out = codec_empty();
+    while i < 8256;
+    out' = out.push(65);
+  }.out;
+  bomb_enc = comp_pipeline_encode(pipe, pat) else #unsupportedCompression -> codec_empty();
+  pipe_bomb_rej = comp_pipeline_decode(pipe, bomb_enc, 65536, 125) is #limitExceeded;
+  // Negative `start_pos` and negative `max_out` fail closed in `def_inflate` and `lzma2_decode`.
+  def_neg_pos = def_inflate([3, 0], -1, 16) is #badDeflate;
+  def_neg_cap = def_inflate([3, 0], 0, -1) is #limitExceeded;
+  lz_neg_pos = lzma2_decode([0], -1, 16) is #badXz;
+  lz_neg_cap = lzma2_decode([0], 0, -1) is #limitExceeded;
+  // TAR blank-checksum signed-sum=0 bypass and empty/colon-less PAX records must fail closed.
+  bad_tar_csum = build_zero_signed_csum_tar();
+  tar_csum_rej = tar_unpack(bad_tar_csum, archive_limits_default()) is #corruptChecksum;
+  vt_csum_rej = vfs_mount_tar_bytes(bad_tar_csum, 16) is #corruptChecksum;
+  pax_empty_k = tar_parse_pax(fs_str_to_u8("5 =a\n")) is #badTar;
+  vt_pax_noeq = vt_parse_pax(fs_str_to_u8("8 bogus\n"), 0, 8) is #badTar;
+  vt_pax_empk = vt_parse_pax(fs_str_to_u8("5 =a\n"), 0, 5) is #badTar;
+  b64_p2
+    && b64_p1
+    && pipe_bomb_rej
+    && def_neg_pos
+    && def_neg_cap
+    && lz_neg_pos
+    && lz_neg_cap
+    && tar_csum_rej
+    && vt_csum_rej
+    && pax_empty_k
+    && vt_pax_noeq
+    && vt_pax_empk
+}
+
+/// Checks ZIP LFH/CD cross-check & multi-disk rejection, RAR4/5 EOA/solid/LZSS checks.
+test_hardening_zip_and_rar() -> bool {
+  lim = archive_limits_default();
+  // 1. ZIP LFH method mismatch (`LFH method = 8` while `CD method = 0`) must fail `#badZip`.
+  zs = zip_pack([ArchiveEntry(path: [97, 46, 116], data: [1, 2, 3, 4], is_dir: false)], false)
+    else #unsafeArchivePath -> codec_empty()
+    else #limitExceeded -> codec_empty();
+  z_bad_meth = codec_set_i(zs, 8, 8);
+  zip_lfh_meth_rej = match zip_open(z_bad_meth, lim) {
+    #badZip -> true,
+    #encryptedArchive -> false,
+    #unsupportedMethod -> false,
+    #unsafeArchivePath -> false,
+    #limitExceeded -> false,
+    zi -> zip_extract_at(zi, 0, lim) is #badZip,
+  };
+  // 2. ZIP multi-disk EOCD (`disk_no = 1` at `eocd + 4`) must fail `#badZip` in both codec & vfs.
+  eocd_off = zs.len - 22;
+  z_multidisk = codec_set_i(zs, eocd_off + 4, 1);
+  zip_md_rej = zip_open(z_multidisk, lim) is #badZip && vfs_mount_zip_bytes(z_multidisk, 16) is #badZip;
+  // 3. ZIP directory path already ending in `/` must not produce double-slash on round-trip.
+  z_dir = zip_pack([ArchiveEntry(path: [100, 105, 114, 47], data: [], is_dir: true)], false)
+    else #unsafeArchivePath -> codec_empty()
+    else #limitExceeded -> codec_empty();
+  zip_dir_ok = match zip_unpack(z_dir, lim) {
+    #badZip -> false,
+    #encryptedArchive -> false,
+    #unsupportedMethod -> false,
+    #unsafeArchivePath -> false,
+    #corruptChecksum -> false,
+    #limitExceeded -> false,
+    es -> es.len == 1
+      && codec_bytes_eq(
+        (es[0] else #outOfBounds -> ArchiveEntry(path: [], data: [], is_dir: true)).path,
+        [100, 105, 114],
+      ),
+  };
+  // 4. RAR5 truncated (missing EOA block) must fail `#badRar`.
+  rs = rar5_pack_stored([ArchiveEntry(path: [97], data: [1, 2], is_dir: false)])
+    else #unsafeArchivePath -> codec_empty();
+  // Strip trailing 8-byte EOA block (`rar5_frame_block([5, 0, 0])`).
+  rs_trunc = rs.slice(0, rs.len - 8);
+  rar5_no_eoa_rej = rar_unpack(rs_trunc, lim) is #badRar;
+  // 5. RAR5 Main Header with solid flag (`af = 4`) must fail `#unsupportedRarMethod`.
+  rar5_solid = codec_append(
+    codec_append([82, 97, 114, 33, 26, 7, 1, 0], rar5_frame_block([1, 0, 4])),
+    rar5_frame_block([5, 0, 0]),
+  );
+  rar5_solid_rej = rar_unpack(rar5_solid, lim) is #unsupportedRarMethod;
+  // 6. RAR4 empty magic-only file and solid Main Header (`hflags = 8`) must fail closed.
+  rar4_empty_rej = rar_unpack([82, 97, 114, 33, 26, 7, 0], lim) is #badRar;
+  // Build minimal valid-CRC RAR4 solid Main Header (`type=0x73, flags=0x0008, size=7`).
+  r4_body = [115, 8, 0, 7, 0];
+  r4_crc = bitAnd(crc32_ieee_slice(r4_body, 0, 5), 65535);
+  r4_solid = codec_append(codec_push_u16_le([82, 97, 114, 33, 26, 7, 0], r4_crc), r4_body);
+  rar4_solid_rej = rar_unpack(r4_solid, lim) is #unsupportedRarMethod;
+  // 7. RAR5 LZSS block with trailing garbage byte must fail `#badRar`.
+  blk = rar5_encode_huff_lzss_block([1, 2, 3, 4]) else #limitExceeded -> codec_empty();
+  lzss_trail_rej = rar5_unpack_huff_lzss(blk.push(0), 4, 64) is #badRar;
+  zip_lfh_meth_rej
+    && zip_md_rej
+    && zip_dir_ok
+    && rar5_no_eoa_rej
+    && rar5_solid_rej
+    && rar4_empty_rej
+    && rar4_solid_rej
+    && lzss_trail_rej
+}
+
+/// Checks VFS BZIP2 magic sniffer, negative retry/hedge duration clamping, and FlatCache keys.
+test_hardening_vfs_and_cache() -> bool {
+  // 1. `"BZh"` (3 bytes) and `"BZh0"` (invalid level) must sniff as `VFS_FMT_UNKNOWN` (`0`).
+  sn_short = vfs_sniff_slice(vfs_slice_from_bytes([66, 90, 104])) == VFS_FMT_UNKNOWN();
+  sn_lvl0 = vfs_sniff_slice(vfs_slice_from_bytes([66, 90, 104, 48])) == VFS_FMT_UNKNOWN();
+  // 2. Negative retry duration / backoff must NOT rewind monotonic clock to bypass deadline.
+  ret_neg = res_retry_checked(
+    res_policy_idempotent(),
+    2,
+    BACKOFF_CONST(),
+    -500,
+    0,
+    100,
+    90,
+    100,
+    [-50, 20],
+    [1, 0],
+    7,
+  ) is #timeout;
+  // 3. Negative hedge `p_dur_ns` must clamp to 0 (non-negative `elapsed_ns`).
+  hdg_ok = match res_hedge_checked(res_policy_idempotent(), 10, 0, 100, -50, true, true, 11, 5, true, 22) {
+    #invalidLimit -> false,
+    #nonIdempotentRetry -> false,
+    #timeout -> false,
+    #hedgeFailed -> false,
+    out -> out.elapsed_ns == 0,
+  };
+  // 4. `cache_digest_key_lo` must not collide bits 24..31 of `words[0]` with low bits of `words[1]`.
+  da = Digest256(words: [16777216, 0, 0, 0, 0, 0, 0, 0]);
+  db = Digest256(words: [0, 1, 0, 0, 0, 0, 0, 0]);
+  dig_no_overlap = cache_digest_key_lo(da) != cache_digest_key_lo(db);
+  // 5. `FlatCache` with stride-8 keys + negative keys works cleanly and does not fail on wrap.
+  fc = loop i {
+    initial .c = flat_cache_new(16);
+    while i < 16;
+    c' = flat_cache_insert(c, i * 8 - 64, i * 16, i + 10);
+  }.c;
+  fc_ok = flat_cache_get_o1(fc, 0, 128) == 18 && flat_cache_get_o1(fc, -64, 0) == 10;
+  // 6. VFS LRU cache wrap-around delete & lookup consistency.
+  lru_ok = {
+    st = loop i {
+      initial .c = vfs_cache_new(64, 64);
+      initial .t = vfs_tracker_new();
+      while i < 24;
+      r = vfs_cache_insert(c, t, 1, [65 + i], vfs_slice_from_bytes([1, 2, 3, 4, 5, 6, 7, 8]));
+      c' = r[0];
+      t' = r[1];
+    };
+    g = vfs_cache_get(st.c, st.t, 1, [65 + 23]);
+    g[3] && st.c.mem.live_count == 8
+  };
+  sn_short && sn_lvl0 && ret_neg && hdg_ok && dig_no_overlap && fc_ok && lru_ok
+}

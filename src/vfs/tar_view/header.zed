@@ -14,8 +14,8 @@ import src.codec.archive_base.{archive_trim_nul};
 
 import src.codec.crc.{codec_append, codec_empty, codec_get_u8, codec_slice_bytes};
 
-/// Returns `true` iff all 512 bytes starting at `data[abs .. abs + 512]` are NUL (`0`).
-/// TAR archives terminate cleanly at the first all-zero 512-byte block.
+/// Returns `true` iff all 512 bytes starting at `data[abs .. abs + 512]` are NUL (`0`). TAR archives
+/// terminate cleanly at the first all-zero 512-byte block.
 vt_block_zero(data: [int], abs: int) -> bool = loop {
   initial i = 0;
   initial .ok = true;
@@ -25,8 +25,8 @@ vt_block_zero(data: [int], abs: int) -> bool = loop {
   i' = i + 1;
 }.ok;
 
-/// Parses a GNU positive base-256 binary integer stored in `data[abs .. abs + len]` where
-/// byte 0 is `0x80` (`128`), enforcing zero high padding bytes and the 52-bit cap `2^52 - 1`.
+/// Parses a GNU positive base-256 binary integer stored in `data[abs .. abs + len]` where byte 0 is `0x80`
+/// (`128`), enforcing zero high padding bytes and the 52-bit cap `2^52 - 1`.
 local vt_parse_base256(data: [int], abs: int, len: int) -> int | #badTar {
   b0 = codec_get_u8(data, abs);
   // Only positive base-256 values (`b0 == 0x80`) are accepted; reject negative (`0xFF`) fields.
@@ -47,8 +47,8 @@ local vt_parse_base256(data: [int], abs: int, len: int) -> int | #badTar {
   }
 }
 
-/// Parses a TAR numeric header field in `data[abs .. abs + len]`, accepting either GNU positive
-/// base-256 (`bit 7 == 1`) or POSIX ASCII octal digits (`'0'..'7'`) with space/NUL padding.
+/// Parses a TAR numeric header field in `data[abs .. abs + len]`, accepting either GNU positive base-256
+/// (`bit 7 == 1`) or POSIX ASCII octal digits (`'0'..'7'`) with space/NUL padding.
 vt_parse_num(data: [int], abs: int, len: int) -> int | #badTar = if len <= 0
   || abs < 0
   || abs + len > data.len { #badTar } else {
@@ -78,25 +78,35 @@ vt_parse_num(data: [int], abs: int, len: int) -> int | #badTar = if len <= 0
   }
 };
 
-/// Verifies the 512-byte TAR header checksum stored at field offset `+148` (8 bytes).
-/// Both standard unsigned and historical signed byte sums are accepted while treating the
-/// 8-byte checksum field itself as ASCII spaces (`0x20`).
-vt_verify_csum(data: [int], abs: int) -> bool = match vt_parse_num(data, abs + 148, 8) {
-  #badTar -> false,
-  want -> {
-    sm = loop {
-      initial i = 0;
-      initial .u = 0;
-      initial .sg = 0;
-      while i < 512;
-      // Bytes `[148, 156)` contribute ASCII space (`32`) during checksum computation.
-      b = if i >= 148 && i < 156 { 32 } else { codec_get_u8(data, abs + i) };
-      u' = u + b;
-      sg' = sg + if b >= 128 { b - 256 } else { b };
-      i' = i + 1;
-    };
-    want == sm.u || want == sm.sg
-  },
+/// Returns `true` iff `data[abs..abs+len]` contains at least one ASCII octal digit (`'0'..'7'`).
+local vt_has_octal_digit(data: [int], abs: int, len: int) -> bool = loop {
+  initial i = 0;
+  initial .found = false;
+  while i < len && !found;
+  found' = codec_get_u8(data, abs + i) is int[48..=55];
+  i' = i + 1;
+}.found;
+
+/// Verifies the 512-byte TAR header checksum stored at field offset `+148` (8 bytes). Both standard unsigned
+/// and historical signed byte sums are accepted while rejecting blank checksum fields with zero octal digits.
+vt_verify_csum(data: [int], abs: int) -> bool = if !vt_has_octal_digit(data, abs + 148, 8) { false } else {
+  match vt_parse_num(data, abs + 148, 8) {
+    #badTar -> false,
+    want -> {
+      sm = loop {
+        initial i = 0;
+        initial .u = 0;
+        initial .sg = 0;
+        while i < 512;
+        // Bytes `[148, 156)` contribute ASCII space (`32`) during checksum computation.
+        b = if i >= 148 && i < 156 { 32 } else { codec_get_u8(data, abs + i) };
+        u' = u + b;
+        sg' = sg + if b >= 128 { b - 256 } else { b };
+        i' = i + 1;
+      };
+      want == sm.u || want == sm.sg
+    },
+  }
 };
 
 /// Parses the leading `<decimal_length> ` prefix of a single PAX extended header record in
@@ -125,8 +135,8 @@ local vt_parse_pax_rec_len(data: [int], start: int, end: int) -> (int, int) | #b
   if sp.err || !sp.done || sp.acc <= 0 { #badTar } else { (sp.i, sp.acc) }
 }
 
-/// Parses a non-negative ASCII decimal integer in `data[start .. end]` for PAX `size=<val>`,
-/// rejecting empty values, non-digits, or values exceeding `4503599627370495` (`2^52 - 1`).
+/// Parses a non-negative ASCII decimal integer in `data[start .. end]` for PAX `size=<val>`, rejecting empty
+/// values, non-digits, or values exceeding `4503599627370495` (`2^52 - 1`).
 local vt_parse_pax_dec(data: [int], start: int, end: int) -> int | #badTar {
   ds = loop {
     initial k = start;
@@ -159,8 +169,20 @@ local vt_match_pax_key5(
   && codec_get_u8(data, pos + 3) == c3
   && codec_get_u8(data, pos + 4) == c4;
 
-/// Parses a PAX (`'x'` or `'g'`) extended header payload `data[abs .. abs + len]`, extracting
-/// the last `path=` override (empty when absent) and optional `size=` override (`int | #none`).
+/// Returns `true` when `data[start..end]` has a non-empty key before `'='` (`61`).
+local vt_pax_has_key_eq(data: [int], start: int, end: int) -> bool = if start >= end
+  || codec_get_u8(data, start) == 61 { false } else {
+  loop {
+    initial k = start + 1;
+    initial .found = false;
+    while k < end && !found;
+    found' = codec_get_u8(data, k) == 61;
+    k' = k + 1;
+  }.found
+};
+
+/// Parses a PAX (`'x'` or `'g'`) extended header payload `data[abs .. abs + len]`, extracting the last
+/// `path=` override (empty when absent) and optional `size=` override (`int | #none`).
 vt_parse_pax(data: [int], abs: int, len: int) -> ([int], int | #none) | #badTar {
   end = abs + len;
   // Walk `<len> <key>=<value>\n` records strictly up to `end`.
@@ -178,8 +200,11 @@ vt_parse_pax(data: [int], abs: int, len: int) -> ([int], int | #none) | #badTar 
       },
       rl -> {
         rend = p + rl[1];
-        // Every PAX record must fit within `end`, leave room for a body, and end in LF (`10`).
-        if rend > end || rl[0] >= rend - 1 || codec_get_u8(data, rend - 1) != 10 {
+        // Every PAX record must fit within `end`, end in LF (`10`), and have `<key>=<val>`.
+        if rend > end
+          || rl[0] >= rend - 1
+          || codec_get_u8(data, rend - 1) != 10
+          || !vt_pax_has_key_eq(data, rl[0], rend - 1) {
           bad' = true;
           p' = end;
         } else {
@@ -212,8 +237,8 @@ vt_parse_pax(data: [int], abs: int, len: int) -> ([int], int | #none) | #badTar 
   if st.bad { #badTar } else { (st.path, if st.has_sz { st.sz } else { #none }) }
 }
 
-/// Extracts the POSIX `ustar` entry path from a 512-byte TAR header at `abs`, prepending the
-/// 155-byte prefix field (`+345`) with `'/'` whenever the `"ustar"` magic (`+257..+262`) matches.
+/// Extracts the POSIX `ustar` entry path from a 512-byte TAR header at `abs`, prepending the 155-byte prefix
+/// field (`+345`) with `'/'` whenever the `"ustar"` magic (`+257..+262`) matches.
 vt_ustar_name(data: [int], abs: int) -> [int] {
   name = archive_trim_nul(data, abs, 100);
   // Check ASCII `"ustar"` (`117, 115, 116, 97, 114`) at header offset `+257`.

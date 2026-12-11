@@ -1,15 +1,14 @@
-// Low-level flat-array helpers and open-addressed hash-table slot scanners for
-// `src.sys.cache` (`src.sys.cache.flat_ops`, `PortCaps = []`).
+// Low-level flat-array helpers and open-addressed hash-table slot scanners for `src.sys.cache`
+// (`src.sys.cache.flat_ops`, `PortCaps = []`).
 //
-// Imported by the public `src.sys.cache` facade. All array updates use
-// `else #outOfBounds -> []` after bounds checks so Perceus maintains unique `RC = 1`
-// in-place buffer reuse.
+// Imported by the public `src.sys.cache` facade. All array updates use `else #outOfBounds -> []` after bounds
+// checks so Perceus maintains unique `RC = 1` in-place buffer reuse.
 
 /// Bounds-checked integer array read returning `def` when `idx` lies outside `0..<xs.len`.
 c_get(xs: [int], idx: int, def: int) -> int = xs[idx] else #outOfBounds -> def;
 
-/// Bounds-checked in-place integer array update preserving Perceus `RC = 1` reuse
-/// via `else #outOfBounds -> []`.
+/// Bounds-checked in-place integer array update preserving Perceus `RC = 1` reuse via
+/// `else #outOfBounds -> []`.
 c_set(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len {
   xs.set(idx, val) else #outOfBounds -> []
 } else { xs };
@@ -21,18 +20,28 @@ c_next_pow2(n: int) -> int = loop {
   p' = p * 2;
 }.p;
 
-/// Computes the initial linear-probe slot index in `0..<cap` for a 120-bit `(k_lo, k_hi)`
-/// key pair using power-of-two masking (`cap - 1`) and builtin `abs`.
+/// Computes the initial linear-probe slot index in `0..<cap` for a 120-bit `(k_lo, k_hi)` key pair using
+/// strictly unboxed 30-bit avalanche mixing (`0 -> 0 B` `ExpectZero` safe).
 flat_slot_start(k_lo: int, k_hi: int, cap: int) -> int {
-  mask = cap - 1;
-  mix = bitXor(k_lo, k_hi * 31 + 17);
-  bitAnd(abs(mix), mask)
+  m30 = 1073741823;
+  // Normalize negative keys without `abs` overflow while salting sign bits distinctly.
+  u_lo = if k_lo < 0 { -k_lo } else { k_lo };
+  u_hi = if k_hi < 0 { -k_hi } else { k_hi };
+  s_lo = if k_lo < 0 { 131071 } else { 0 };
+  s_hi = if k_hi < 0 { 524287 } else { 0 };
+  // Fold 60-bit halves into 30-bit lanes so every product stays `< 2^59` (zero BigInt alloc).
+  lo_f = bitXor(bitAnd(u_lo, m30), bitAnd(shr(u_lo, 30), m30));
+  hi_f = bitXor(bitAnd(u_hi, m30), bitAnd(shr(u_hi, 30), m30));
+  h_lo = bitAnd(lo_f * 265443577 + s_lo, m30);
+  h_hi = bitAnd(hi_f * 374761393 + s_hi, m30);
+  x1 = bitXor(h_lo, bitAnd(h_hi + shr(h_hi, 15), m30));
+  x2 = bitAnd(bitXor(x1, shr(x1, 15)) * 265443577, m30);
+  bitAnd(bitXor(x2, shr(x2, 13)), cap - 1)
 }
 
-/// Scans open-addressed probe chain from `flat_slot_start` to locate either an existing
-/// occupied slot for `(k_lo, k_hi)` or the first reusable tombstone / empty slot.
-/// Returns `(found_slot, target_idx, existed)`: `found_slot` is `false` only if the table
-/// is completely full with zero empty or tombstone entries.
+/// Scans open-addressed probe chain from `flat_slot_start` to locate either an existing occupied slot for
+/// `(k_lo, k_hi)` or the first reusable tombstone / empty slot. Returns `(found_slot, target_idx, existed)`:
+/// `found_slot` is `false` only if the table is completely full with zero empty or tombstone entries.
 flat_scan_insert_slot(states: [int], keys_lo: [int], keys_hi: [int], cap: int, k_lo: int, k_hi: int) -> (
   bool,
   int,
@@ -75,8 +84,8 @@ flat_scan_insert_slot(states: [int], keys_lo: [int], keys_hi: [int], cap: int, k
   } else { (false, 0, false) }
 }
 
-/// Scans the open-addressed probe chain for `(k_lo, k_hi)`, returning its occupied slot
-/// index or `#notFound` if an empty slot terminates the chain first.
+/// Scans the open-addressed probe chain for `(k_lo, k_hi)`, returning its occupied slot index or `#notFound`
+/// if an empty slot terminates the chain first.
 flat_scan_delete_slot(states: [int], keys_lo: [int], keys_hi: [int], cap: int, k_lo: int, k_hi: int) -> int
   | #notFound {
   mask = cap - 1;

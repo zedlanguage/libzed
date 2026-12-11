@@ -1,16 +1,15 @@
-// Low-level container format sniffing, entry decompression, zero-copy stored slice
-// extraction, and memory-vs-spill materialization (`libzed::vfs::container::materialize`,
-// `PortCaps = []`).
+// Low-level container format sniffing, entry decompression, zero-copy stored slice extraction, and
+// memory-vs-spill materialization (`libzed::vfs::container::materialize`, `PortCaps = []`).
 //
 // Isolates pure slice-level mechanics from `VfsState` orchestration in `src.vfs.container`:
-//   - `vfs_sniff_format_id`: strictly `O(1)` zero-allocation container magic detector
-//     returning the bounded tag `int[0..=6]` so callers dispatch exhaustively without wildcards.
-//   - `vfs_open_stored_entry`: strictly `O(1)` zero-copy child `VfsSlice` extraction with
-//     optional CRC-32 verification for stored ZIP, TAR, and RAR5 entries.
-//   - `vfs_decompress_entry_raw`: bounded DEFLATE (`zip`) and Huffman+LZSS (`rar5`) entry
-//     decompression with exact length, CRC-32, and shared `VfsAllowance` reservation checks.
-//   - `vfs_materialize_bytes`: shared MemoryCache vs TempFileSpill materialization accounting
-//     used by both compressed `.tar.{gz,bz2,xz}` mounts and compressed archive entries.
+//   - `vfs_sniff_format_id`: strictly `O(1)` zero-allocation container magic detector returning the bounded
+//     tag `int[0..=6]` so callers dispatch exhaustively without wildcards.
+//   - `vfs_open_stored_entry`: strictly `O(1)` zero-copy child `VfsSlice` extraction with optional CRC-32
+//     verification for stored ZIP, TAR, and RAR5 entries.
+//   - `vfs_decompress_entry_raw`: bounded DEFLATE (`zip`) and Huffman+LZSS (`rar5`) entry decompression with
+//     exact length, CRC-32, and shared `VfsAllowance` reservation checks.
+//   - `vfs_materialize_bytes`: shared MemoryCache vs TempFileSpill materialization accounting used by both
+//     compressed `.tar.{gz,bz2,xz}` mounts and compressed archive entries.
 //
 // Pure, zero ambient capabilities (`PortCaps = []`).
 
@@ -44,9 +43,9 @@ import src.vfs.tar_view.{vfs_tar_header_valid};
 
 import src.vfs.zip_view.{VFS_FMT_ZIP, VfsEntryRec};
 
-/// Strictly `O(1)`, zero-alloc magic sniffer returning a bounded container format tag:
-/// `0 = UNKNOWN`, `1 = ZIP`, `2 = TAR`, `3 = RAR5`, `4 = GZIP`, `5 = BZIP2`, `6 = XZ`.
-/// Uncompressed TAR requires `len >= 512`, a non-zero first block, and a valid checksum.
+/// Strictly `O(1)`, zero-alloc magic sniffer returning a bounded container format tag: `0 = UNKNOWN`,
+/// `1 = ZIP`, `2 = TAR`, `3 = RAR5`, `4 = GZIP`, `5 = BZIP2`, `6 = XZ`. Uncompressed TAR requires
+/// `len >= 512`, a non-zero first block, and a valid checksum.
 vfs_sniff_format_id(s: VfsSlice) -> int[0..=6] {
   // PKZIP local file header (`0x0403_4b50`) or empty-archive EOCD (`0x0605_4b50`).
   if s.len >= 4 && codec_u32_le(s.data, s.offset) is int[67324752, 101010256] {
@@ -57,11 +56,12 @@ vfs_sniff_format_id(s: VfsSlice) -> int[0..=6] {
   } else if s.len >= 2 && codec_get_u8(s.data, s.offset) == 31 && codec_get_u8(s.data, s.offset + 1) == 139 {
     // RFC 1952 GZIP magic `0x1F 0x8B`.
     4
-  } else if s.len >= 3
+  } else if s.len >= 4
     && codec_get_u8(s.data, s.offset) == 66
     && codec_get_u8(s.data, s.offset + 1) == 90
-    && codec_get_u8(s.data, s.offset + 2) == 104 {
-    // BZIP2 magic `"BZh"` (`0x42 0x5A 0x68`).
+    && codec_get_u8(s.data, s.offset + 2) == 104
+    && codec_get_u8(s.data, s.offset + 3) is int[49..=57] {
+    // BZIP2 magic `"BZh"` followed by level digit `'1'..'9'` (`49..=57`).
     5
   } else if s.len >= 6
     && codec_u32_le(s.data, s.offset) == 1484404733
@@ -75,9 +75,8 @@ vfs_sniff_format_id(s: VfsSlice) -> int[0..=6] {
   } else { 0 }
 }
 
-/// Extracts a strictly `O(1)` zero-copy child `VfsSlice` for a stored entry `rec` inside
-/// `backing`, verifying its IEEE CRC-32 when `rec.has_crc` is set and bumping
-/// `tracker.zero_copy_slices_created`.
+/// Extracts a strictly `O(1)` zero-copy child `VfsSlice` for a stored entry `rec` inside `backing`, verifying
+/// its IEEE CRC-32 when `rec.has_crc` is set and bumping `tracker.zero_copy_slices_created`.
 vfs_open_stored_entry(backing: VfsSlice, rec: VfsEntryRec, tracker: VfsTracker) -> (VfsSlice, VfsTracker)
   | #outOfBounds
   | #corruptChecksum = match vfs_slice_subslice(backing, rec.data_offset, rec.comp_size) {
@@ -92,9 +91,9 @@ vfs_open_stored_entry(backing: VfsSlice, rec: VfsEntryRec, tracker: VfsTracker) 
   },
 };
 
-/// Decompresses a non-stored ZIP (raw DEFLATE) or RAR5 (Huffman+LZSS) archive entry while
-/// enforcing remaining inflation budget (`min(rec.uncomp_size, remaining)`), exact output
-/// byte count, IEEE CRC-32 checksum, and cumulative `VfsAllowance` reservation.
+/// Decompresses a non-stored ZIP (raw DEFLATE) or RAR5 (Huffman+LZSS) archive entry while enforcing remaining
+/// inflation budget (`min(rec.uncomp_size, remaining)`), exact output byte count, IEEE CRC-32 checksum, and
+/// cumulative `VfsAllowance` reservation.
 vfs_decompress_entry_raw(format: int, backing: VfsSlice, rec: VfsEntryRec, allowance: VfsAllowance) -> (
   [int],
   VfsAllowance,
@@ -140,10 +139,10 @@ vfs_decompress_entry_raw(format: int, backing: VfsSlice, rec: VfsEntryRec, allow
 }
 
 /// Materializes freshly decompressed bytes `raw` according to cost-driven `plan`:
-///   - `VFS_PLAN_TEMP_SPILL`: evicts oldest spill entries to stay within `eff_max_spill` and
-///     `max_open_fds`, registers a tracked spill handle, and wraps `raw` with `SLICE_BACKING_SPILL`.
-///   - Memory/Stream plans: wraps `raw` with `SLICE_BACKING_BYTES` and charges `bytes_copied_to_mem`.
-/// Always bumps `tracker.decompression_count` and returns `(slice, cache, tracker, next_spill_id)`.
+///   - `VFS_PLAN_TEMP_SPILL`: evicts oldest spill entries to stay within `eff_max_spill` and `max_open_fds`,
+///     registers a tracked spill handle, and wraps `raw` with `SLICE_BACKING_SPILL`.
+///   - Memory/Stream plans: wraps `raw` with `SLICE_BACKING_BYTES` and charges `bytes_copied_to_mem`. Always
+///     bumps `tracker.decompression_count` and returns `(slice, cache, tracker, next_spill_id)`.
 vfs_materialize_bytes(
   raw: [int],
   plan: int,

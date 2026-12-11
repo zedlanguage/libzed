@@ -10,6 +10,7 @@ import src.codec.base.{
   JsonWriter,
   json_begin_obj,
   json_end_obj,
+  json_escape_str,
   json_field_int,
   json_field_key,
   json_field_str,
@@ -158,14 +159,14 @@ format_log_plain(rec: LogRecord) -> Utf8String {
   }
 }
 
-/// Renders `rec` as a deterministic JSON object with nested `"fields"` object.
+/// Renders `rec` as a deterministic RFC 8259 JSON object with nested `"fields"` object.
 format_log_json(rec: LogRecord) -> Utf8String {
   w1 = json_begin_obj(json_new());
   w2 = json_field_int(w1, "seq", rec.seq);
   w3 = json_field_int(w2, "ts_ns", rec.timestamp_ns);
   w4 = json_field_str(w3, "level", log_level_name(rec.level));
-  w5 = json_field_str(w4, "target", rec.target);
-  w6 = json_field_str(w5, "msg", rec.message);
+  w5 = json_field_str(w4, "target", json_escape_str(rec.target));
+  w6 = json_field_str(w5, "msg", json_escape_str(rec.message));
   w7 = json_begin_obj(json_field_key(w6, "fields"));
   // Append every structured key/value pair inside the nested `"fields"` JSON object.
   w8 = loop {
@@ -173,7 +174,7 @@ format_log_json(rec: LogRecord) -> Utf8String {
     initial .cur = w7;
     while i < rec.fields.len;
     f = rec.fields[i] else #outOfBounds -> LogField(key: "", val: "");
-    cur' = json_field_str(cur, f.key, f.val);
+    cur' = json_field_str(cur, json_escape_str(f.key), json_escape_str(f.val));
     i' = i + 1;
   }.cur;
   json_finish(json_end_obj(json_end_obj(w8)))
@@ -205,13 +206,22 @@ os_clock_monotonic_ns() -> int | OsClockError = now();
 /// Reads Unix-epoch wall-clock nanoseconds from the OS clock port (`wallTime`).
 os_clock_wall_ns() -> int | OsClockError = wallTime();
 
-/// Reads both `wallTime()` and `now()` linearly on the `clock` port in one session.
+/// Reads both `wallTime()` and `now()` linearly on the `clock` port without negative sentinels.
 os_clock_read_both() -> OsClockSample | OsClockError {
-  w = wallTime() else #permissionDenied -> -1 else #intOverflow -> -2 else #ioError -> -3 else #timeout -> -4;
-  m = now() else #permissionDenied -> -1 else #intOverflow -> -2 else #ioError -> -3 else #timeout -> -4;
-  if w == -1 || m == -1 { #permissionDenied } else if w == -2 || m == -2 { #intOverflow } else if w == -3
-    || m == -3 { #ioError } else if w == -4 || m == -4 { #timeout } else {
-    OsClockSample(wall_ns: w, monotonic_ns: m)
+  w = wallTime();
+  m = now();
+  match w {
+    #permissionDenied -> #permissionDenied,
+    #intOverflow -> #intOverflow,
+    #ioError -> #ioError,
+    #timeout -> #timeout,
+    wall_ns -> match m {
+      #permissionDenied -> #permissionDenied,
+      #intOverflow -> #intOverflow,
+      #ioError -> #ioError,
+      #timeout -> #timeout,
+      monotonic_ns -> OsClockSample(wall_ns:, monotonic_ns:),
+    },
   }
 }
 

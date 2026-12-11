@@ -3,10 +3,9 @@
 //
 // Zero-cycle submodule backing `src.codec.rar`:
 // - Verifies the low 16 bits of IEEE CRC-32 over every RAR4 block header (`#corruptChecksum`).
-// - Rejects encrypted main headers (`0x0080`), encrypted files (`0x0004`), split/solid/
-//   64-bit large-size file flags (`0x01 | 0x02 | 0x10 | 0x100`), and non-Stored
-//   compression methods (`method != 0x30`), failing closed with `#encryptedArchive`
-//   or `#unsupportedRarMethod`.
+// - Rejects encrypted main headers (`0x0080`), encrypted files (`0x0004`), split/solid/ 64-bit large-size
+//   file flags (`0x01 | 0x02 | 0x10 | 0x100`), and non-Stored compression methods (`method != 0x30`), failing
+//   closed with `#encryptedArchive` or `#unsupportedRarMethod`.
 // - Validates `LONG_BLOCK` (`0x8000`) auxiliary skip sizes on non-file blocks, enforces
 //   `archive_validate_path` and `ArchiveLimits`, and checks full 32-bit file CRC-32.
 
@@ -28,8 +27,8 @@ import src.codec.crc.{
   crc32_ieee_slice,
 };
 
-/// Parses and extracts a single RAR4 file block (`htype == 0x74`) at offset `p`.
-/// RAR4 fixed file-header offsets relative to `p`:
+/// Parses and extracts a single RAR4 file block (`htype == 0x74`) at offset `p`. RAR4 fixed file-header
+/// offsets relative to `p`:
 /// - `7..11`: `PACK_SIZE` (u32 LE), `11..15`: `UNP_SIZE` (u32 LE),
 /// - `16..20`: `FILE_CRC` (u32 LE), `25`: `METHOD` (`0x30` = Stored),
 /// - `26..28`: `NAME_SIZE` (u16 LE), `32..32+NAME_SIZE`: entry path bytes.
@@ -90,8 +89,8 @@ local rar4_parse_file(
   }
 };
 
-/// Computes the next block offset for a non-file RAR4 block (such as comment or
-/// subblock), checking `LONG_BLOCK` (`0x8000`) additional data size bounds.
+/// Computes the next block offset for a non-file RAR4 block (such as comment or subblock), checking
+/// `LONG_BLOCK` (`0x8000`) additional data size bounds.
 local rar4_skip_nonfile(data: [int], p: int, hflags: int, hsize: int) -> int | #badRar = if bitAnd(
   hflags,
   32768,
@@ -109,8 +108,8 @@ local rar4_skip_nonfile(data: [int], p: int, hflags: int, hsize: int) -> int | #
 };
 
 /// Reads and CRC-verifies the 7-byte base header of a RAR4 block at offset `p`:
-/// `[HEAD_CRC: u16, HEAD_TYPE: u8, HEAD_FLAGS: u16, HEAD_SIZE: u16]`.
-/// Returns `(htype, hflags, hsize)` or `#badRar` / `#corruptChecksum`.
+/// `[HEAD_CRC: u16, HEAD_TYPE: u8, HEAD_FLAGS: u16, HEAD_SIZE: u16]`. Returns `(htype, hflags, hsize)` or
+/// `#badRar` / `#corruptChecksum`.
 local rar4_read_header(data: [int], p: int) -> (int, int, int) | #badRar | #corruptChecksum = if p + 7
   > data.len {
   // Remaining trailing bytes shorter than the 7-byte base RAR4 header fail closed.
@@ -146,16 +145,59 @@ local rar4_finish_result(err: int, entries: [ArchiveEntry]) -> [ArchiveEntry]
   _ -> entries,
 };
 
-/// Unpacks a verified RAR4 archive (starting right after the 7-byte magic signature)
-/// under `limits`, failing closed on bad header/payload CRCs, encryption, unsupported
-/// methods, traversal paths, or limit breaches.
+/// Advances one RAR4 block starting at `p`, returning `(next_p, entries, tot_u, done, err)`.
+local rar4_step_block(data: [int], p: int, entries: [ArchiveEntry], tot_u: int, limits: ArchiveLimits) -> (
+  int,
+  [ArchiveEntry],
+  int,
+  bool,
+  int,
+) = match rar4_read_header(data, p) {
+  #badRar -> (p, entries, tot_u, false, 1),
+  #corruptChecksum -> (p, entries, tot_u, false, 5),
+  hdr -> {
+    htype = hdr[0];
+    hflags = hdr[1];
+    hsize = hdr[2];
+    match htype {
+      // Main archive header (`0x73` = 115): reject encrypted (`0x80`) and volume/solid (`0x01|0x08`).
+      115 -> (
+        p + hsize,
+        entries,
+        tot_u,
+        false,
+        if bitAnd(hflags, 128) != 0 { 2 } else if bitAnd(hflags, 9) != 0 { 3 } else { 0 },
+      ),
+      // End-of-archive marker (`0x7B` = 123) terminates block scanning cleanly.
+      123 -> (p + hsize, entries, tot_u, true, 0),
+      // File header block (`0x74` = 116): validate and extract Stored payload.
+      116 -> match rar4_parse_file(data, p, hflags, hsize, limits, entries.len, tot_u) {
+        #badRar -> (p, entries, tot_u, false, 1),
+        #encryptedArchive -> (p, entries, tot_u, false, 2),
+        #unsupportedRarMethod -> (p, entries, tot_u, false, 3),
+        #unsafeArchivePath -> (p, entries, tot_u, false, 4),
+        #corruptChecksum -> (p, entries, tot_u, false, 5),
+        #limitExceeded -> (p, entries, tot_u, false, 6),
+        fe -> (fe[1], entries.push(fe[0]), tot_u + fe[0].data.len, false, 0),
+      },
+      // Any other RAR4 block kind: skip header plus optional `LONG_BLOCK` data.
+      _ -> match rar4_skip_nonfile(data, p, hflags, hsize) {
+        #badRar -> (p, entries, tot_u, false, 1),
+        next_p -> (next_p, entries, tot_u, false, 0),
+      },
+    }
+  },
+};
+
+/// Unpacks a verified RAR4 archive (starting right after the 7-byte magic signature) under `limits`, failing
+/// closed on bad header/payload CRCs, encryption, unsupported methods, traversal paths, or limit breaches.
 rar4_unpack(data: [int], limits: ArchiveLimits) -> [ArchiveEntry]
   | #badRar
   | #encryptedArchive
   | #unsupportedRarMethod
   | #unsafeArchivePath
   | #corruptChecksum
-  | #limitExceeded {
+  | #limitExceeded = if data.len <= 7 { #badRar } else {
   // Scan sequential RAR4 blocks starting at byte 7 right after `Rar!\x1a\x07\x00`.
   st = loop {
     initial p = 7;
@@ -164,68 +206,12 @@ rar4_unpack(data: [int], limits: ArchiveLimits) -> [ArchiveEntry]
     initial .err = 0;
     initial done = false;
     while p < data.len && !done && err == 0;
-    match rar4_read_header(data, p) {
-      #badRar -> {
-        err' = 1;
-      },
-      #corruptChecksum -> {
-        err' = 5;
-      },
-      hdr -> {
-        htype = hdr[0];
-        hflags = hdr[1];
-        hsize = hdr[2];
-        match htype {
-          // Main archive header (`0x73` = 115): bit 0x0080 marks encrypted headers.
-          115 -> {
-            if bitAnd(hflags, 128) != 0 {
-              err' = 2;
-            };
-            p' = p + hsize;
-          },
-          // End-of-archive marker (`0x7B` = 123) terminates block scanning cleanly.
-          123 -> {
-            done' = true;
-            p' = p + hsize;
-          },
-          // File header block (`0x74` = 116): validate and extract Stored payload.
-          116 -> match rar4_parse_file(data, p, hflags, hsize, limits, entries.len, tot_u) {
-            #badRar -> {
-              err' = 1;
-            },
-            #encryptedArchive -> {
-              err' = 2;
-            },
-            #unsupportedRarMethod -> {
-              err' = 3;
-            },
-            #unsafeArchivePath -> {
-              err' = 4;
-            },
-            #corruptChecksum -> {
-              err' = 5;
-            },
-            #limitExceeded -> {
-              err' = 6;
-            },
-            fe -> {
-              p' = fe[1];
-              entries' = entries.push(fe[0]);
-              tot_u' = tot_u + fe[0].data.len;
-            },
-          },
-          // Any other RAR4 block kind: skip header plus optional `LONG_BLOCK` data.
-          _ -> match rar4_skip_nonfile(data, p, hflags, hsize) {
-            #badRar -> {
-              err' = 1;
-            },
-            next_p -> {
-              p' = next_p;
-            },
-          },
-        }
-      },
-    }
+    step = rar4_step_block(data, p, entries, tot_u, limits);
+    p' = step[0];
+    entries' = step[1];
+    tot_u' = step[2];
+    done' = step[3];
+    err' = step[4];
   };
   rar4_finish_result(st.err, st.entries)
-}
+};

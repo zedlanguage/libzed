@@ -1,0 +1,211 @@
+// Hardware-PMU `1x -> 8x` scaling benchmark suite verifying every complexity and hot-path performance fix
+// from the `libzed` non-EOP hardening audit (`PortCaps = []`).
+//
+// Proves under live Linux `PERF_COUNT_HW_INSTRUCTIONS` (`zedc bench --dot-assign --require-pmu`):
+// 1. `bench_alloc_egraph_deep_chain`: `O(n log n)` Knuth-Dijkstra extraction on a depth-`n` chain (guards
+//    against `O(n^2)` Bellman-Ford regression).
+// 2. `bench_alloc_flat_cache_stride8`: `O(n)` `FlatCache` insert + lookup on stride-8 and negative keys
+//    (guards against primary clustering and `RC = 2` array copying).
+// 3. `bench_alloc_vfs_walk_nested_pop`: `O(n)` `vfs_walk_recursive` over `n/4` nested stored TARs (guards
+//    against `O(n^2)` `stk.slice(0, top_i)` stack popping).
+// 4. `bench_alloc_json_rpc_utf8_headers`: `O(n)` RFC 8259 UTF-8 JSON + RFC 7230 LSP multi-header frame
+//    validation.
+// 5. `bench_alloc_cli_utf8_and_escape`: `O(n)` `--flag=value` UTF-8 CLI parsing and `json_escape_str` RFC
+//    8259 escaping.
+// 6. `bench_o1_hardening_hotpath`: strictly `O(1)` `ExpectZero` (`0 -> 0 B`, `<= 1.5x`).
+// 7. `test_hardening_bench_smoke_and_neg_controls`: smoke + quadratic/alloc negative controls.
+
+import src.algo.egraph.{eg_add_node, eg_extract_acyclic, eg_new, eg_op_neg, eg_op_var};
+
+import src.codec.archive_base.{ArchiveEntry, archive_empty_entries};
+
+import src.codec.base.{json_escape_str};
+
+import src.codec.crc.{codec_empty};
+
+import src.codec.tar.{tar_pack};
+
+import src.proto.json_rpc.{rpc_decode_frame, rpc_err_code_lookup_o1};
+
+import src.sys.cache.{flat_cache_get_o1, flat_cache_insert, flat_cache_new};
+
+import src.sys.cache.flat_ops.{flat_slot_start};
+
+import src.sys.cli.{CommandSpec, FlagSpec, cli_get_multi, parse_cli};
+
+import src.sys.fs.paths.{fs_str_to_u8};
+
+import src.sys.pmu.{ScalingInput, bench_eval_scaling};
+
+import src.text.text.{int_to_hex_padded};
+
+import src.vfs.core.{vfs_context_default, vfs_walk_recursive};
+
+import src.vfs.resource.{BACKOFF_EXP, res_backoff_delay_ns};
+
+import src.vfs.slice.{vfs_slice_from_bytes};
+
+/// 1. `O(n log n)` `MustAllocate`: builds a depth-`n` `Neg^n(var)` e-graph chain and extracts the root via
+///    Knuth-Dijkstra (`O(n^2)` under the old Bellman-Ford extractor).
+bench_alloc_egraph_deep_chain(n: int) -> int {
+  cnt = max(8, n);
+  eg0 = eg_new(cnt + 4);
+  rv = eg_add_node(eg0, eg_op_var(), -1, -1, 1);
+  built = loop i {
+    initial .g = rv[0];
+    initial .cur = rv[1];
+    while i < cnt;
+    nxt = eg_add_node(g, eg_op_neg(), cur, -1, 0);
+    g' = nxt[0];
+    cur' = nxt[1];
+  };
+  match eg_extract_acyclic(built.g, built.cur, [1, 1, 5, 10, 2]) { #invalidClass -> -1, p -> 1 + p.best_cost }
+}
+
+/// 2. `O(n)` `MustAllocate`: inserts `n` stride-8 and negative keys into `FlatCache` and probes all `n` keys
+///    (old `flat_slot_start` hashed all keys to colliding clusters).
+bench_alloc_flat_cache_stride8(n: int) -> int {
+  cnt = max(16, n);
+  fc = loop i {
+    initial .c = flat_cache_new(cnt);
+    while i < cnt;
+    c' = flat_cache_insert(c, i * 8 - cnt * 4, i * 16 + 3, i + 1);
+  }.c;
+  loop i {
+    initial .sum = 0;
+    while i < cnt;
+    sum' = sum + flat_cache_get_o1(fc, i * 8 - cnt * 4, i * 16 + 3);
+  }.sum
+}
+
+/// 3. `O(n)` `MustAllocate`: mounts and walks a root stored TAR containing `n / 4` nested stored TAR
+///    containers via `vfs_walk_recursive` (exercises `O(1)` `stk.pop()`).
+bench_alloc_vfs_walk_nested_pop(n: int) -> int {
+  cnt = max(4, n div 4);
+  inner = tar_pack([ArchiveEntry(path: [108, 46, 116], data: [1, 2], is_dir: false)])
+    else #unsafeArchivePath -> codec_empty();
+  es = loop i {
+    initial .acc = archive_empty_entries();
+    while i < cnt;
+    nm = [110, 95, 48 + i div 100 mod 10, 48 + i div 10 mod 10, 48 + i mod 10, 46, 116, 97, 114];
+    acc' = acc.push(ArchiveEntry(path: nm, data: inner, is_dir: false));
+  }.acc;
+  outer = tar_pack(es) else #unsafeArchivePath -> codec_empty();
+  match vfs_walk_recursive(vfs_slice_from_bytes(outer), 2, vfs_context_default().state) {
+    #limitExceeded -> -1,
+    #unsafeArchivePath -> -2,
+    #corruptChecksum -> -3,
+    #badContainer -> -4,
+    r -> r[0].len,
+  }
+}
+
+/// 4. `O(n)` `MustAllocate`: validates a multi-header LSP frame containing an `n`-element multi-byte UTF-8
+///    JSON array (`["café",...]`).
+bench_alloc_json_rpc_utf8_headers(n: int) -> int {
+  cnt = max(4, n);
+  // Build JSON body `["café","café",...]` in `O(n)`.
+  body = loop i {
+    initial .out: [int] = [91];
+    while i < cnt;
+    o1 = if i > 0 { out.push(44) } else { out };
+    out' = o1.push(34).push(99).push(97).push(102).push(195).push(169).push(34);
+  }.out.push(93);
+  hdr = fs_str_to_u8("Content-Type: application/vscode-jsonrpc; charset=utf-8\r\nContent-Length: ");
+  len_bs = fs_str_to_u8(int_to_dec(body.len));
+  frame = hdr.concat(len_bs).concat([13, 10, 13, 10]).concat(body);
+  match rpc_decode_frame(frame, body.len + 64, 8) {
+    #malformedHeader -> -1,
+    #frameTooLarge -> -2,
+    #truncatedFrame -> -3,
+    #invalidJson -> -4,
+    #nestingTooDeep -> -5,
+    fr -> fr.summary.token_count,
+  }
+}
+
+/// 5. `O(n)` `MustAllocate`: parses `n` inline UTF-8 `--tag=café_XXXX` arguments (proving `O(n)` multi-flag
+///    collection) and escapes `n` quoted/backslashed UTF-8 messages via `json_escape_str`.
+bench_alloc_cli_utf8_and_escape(n: int) -> int {
+  cnt = max(4, n);
+  spec = CommandSpec(
+    name: "t",
+    summary: "s",
+    flags: [FlagSpec(long_name: "tag", short_name: "t", kind: #multiFlag, help: "t")],
+    subcommands: [],
+  );
+  argv = loop i {
+    initial .out: [Utf8String] = [];
+    while i < cnt;
+    // Offset by `4096` (`0x1000`) so every key has uniform 4-hex-digit width across `1x -> 8x`.
+    out' = out.push("--tag=café_" ++ int_to_hex_padded(4096 + i, 4));
+  }.out;
+  parsed_cnt = match parse_cli(spec, argv) {
+    #unknownFlag(_, _) -> -1,
+    #missingValue(_) -> -2,
+    #unexpectedValue(_) -> -3,
+    #unknownCommand(_, _) -> -4,
+    p -> cli_get_multi(p, "tag").len,
+  };
+  esc_bytes = loop i {
+    initial .acc = 0;
+    while i < cnt;
+    acc' = acc + json_escape_str("msg \"café\" \\" ++ int_to_hex_padded(4096 + i, 4)).byte_len;
+  }.acc;
+  if parsed_cnt < 0 { -1 } else { parsed_cnt + esc_bytes }
+}
+
+/// 6. Strictly `O(1)` `ExpectZero` (`0 -> 0 B`, `<= 1.5x`): live `n`-dependent scalar avalanche slot probe,
+///    error lookup, and clamped backoff computation.
+bench_o1_hardening_hotpath(n: int) -> int {
+  k = max(1, n);
+  s0 = flat_slot_start(k * 8 - 1024, k * 16 + 3, 1024);
+  s1 = flat_slot_start(-(k * 13 + 7), k * 31 + 1, 1024);
+  bo = res_backoff_delay_ns(BACKOFF_EXP(), 10, 5, 1000, k mod 6);
+  s0 + s1 + bo + rpc_err_code_lookup_o1(-32602)
+}
+
+/// Deliberate `O(n^2)` loop verifying `bench_eval_scaling` rejects quadratic regressions.
+local quad_neg_work(n: int) -> int = loop i {
+  initial .acc = 0;
+  while i < n;
+  inner = loop j {
+    initial .s = 0;
+    while j < i;
+    s' = s + 1;
+  }.s;
+  acc' = acc + inner;
+}.acc;
+
+/// Smoke-tests all hardening scaling drivers and verifies negative controls fail closed.
+test_hardening_bench_smoke_and_neg_controls() -> bool {
+  ok_eg = bench_alloc_egraph_deep_chain(16) == 34;
+  ok_fc = bench_alloc_flat_cache_stride8(16) == 136;
+  ok_vfs = bench_alloc_vfs_walk_nested_pop(16) == 8;
+  ok_rpc = bench_alloc_json_rpc_utf8_headers(8) == 10;
+  ok_cli = bench_alloc_cli_utf8_and_escape(8) > 20;
+  ok_o1 = bench_o1_hardening_hotpath(64) >= 0 && bench_o1_hardening_hotpath(512) >= 0;
+  // Negative controls: O(n^2) work (~64x), ExpectZero alloc (+1 B), MustAllocate zero (0 B).
+  neg_quad = bench_eval_scaling(
+    ScalingInput(
+      small_work: max(1, quad_neg_work(64)),
+      large_work: max(1, quad_neg_work(512)),
+      small_bytes: 0,
+      large_bytes: 0,
+      live_after: 0,
+    ),
+    #linear,
+    #expectZero,
+  ) is #failWorkRegression;
+  neg_alloc = bench_eval_scaling(
+    ScalingInput(small_work: 1000, large_work: 1000, small_bytes: 0, large_bytes: 1, live_after: 0),
+    #o1,
+    #expectZero,
+  ) is #failUnexpectedAlloc;
+  neg_zero = bench_eval_scaling(
+    ScalingInput(small_work: 1000, large_work: 8000, small_bytes: 0, large_bytes: 0, live_after: 0),
+    #linear,
+    #mustAllocate,
+  ) is #failZeroAlloc;
+  ok_eg && ok_fc && ok_vfs && ok_rpc && ok_cli && ok_o1 && neg_quad && neg_alloc && neg_zero
+}

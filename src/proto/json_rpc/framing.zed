@@ -1,9 +1,9 @@
 // JSON-RPC 2.0 `Content-Length` (LSP) header framing and NDJSON line validation helpers
 // (`src.proto.json_rpc.framing`, `PortCaps = []`).
 //
-// Imported by the public `src.proto.json_rpc` facade. Enforces single `Content-Length`
-// headers, anti-OOM `max_frame_bytes` caps during decimal parsing, exact CRLF framing,
-// and single-line NDJSON framing with zero module cycles.
+// Imported by the public `src.proto.json_rpc` facade. Enforces single `Content-Length` headers, anti-OOM
+// `max_frame_bytes` caps during decimal parsing, exact CRLF framing, and single-line NDJSON framing with zero
+// module cycles.
 
 import src.proto.json_rpc.json_parser.{jr_get};
 
@@ -11,8 +11,8 @@ import src.text.text.{ascii_to_lower, is_ascii_digit};
 
 // --- `Content-Length` Header Scanner & Anti-OOM Value Parser ---
 
-/// Scans `raw` for the mandatory `\r\n\r\n` header/body separator, returning its starting
-/// byte offset or `#notFound` if no complete header block is present.
+/// Scans `raw` for the mandatory `\r\n\r\n` header/body separator, returning its starting byte offset or
+/// `#notFound` if no complete header block is present.
 rpc_find_header_sep(raw: [int]) -> int | #notFound {
   // Linear 4-byte window matching CR (`13`), LF (`10`), CR (`13`), LF (`10`).
   st = loop {
@@ -63,9 +63,9 @@ local jr_is_cl_header(raw: [int], ls: int, le: int) -> bool {
     }.ok
 }
 
-/// Parses the decimal value after `"Content-Length:"` within `raw[start..le]`, allowing
-/// optional leading/trailing `SP`/`TAB`, rejecting empty or non-digit values with
-/// `#malformedHeader`, and saturating overflow past `max_frame_bytes` to `#frameTooLarge`.
+/// Parses the decimal value after `"Content-Length:"` within `raw[start..le]`, allowing optional
+/// leading/trailing `SP`/`TAB`, rejecting empty or non-digit values with `#malformedHeader`, and saturating
+/// overflow past `max_frame_bytes` to `#frameTooLarge`.
 local jr_parse_cl_value(raw: [int], start: int, le: int, max_frame_bytes: int) -> int
   | #malformedHeader
   | #frameTooLarge {
@@ -102,11 +102,47 @@ local jr_parse_cl_value(raw: [int], start: int, le: int, max_frame_bytes: int) -
   } else { dig.val }
 }
 
+/// Returns `true` iff byte `b` is an RFC 7230 HTTP/LSP header-name token character (`tchar`).
+local jr_is_header_tchar(
+  b: int,
+) -> bool = b is int[33, 35..=39, 42..=43, 45..=46, 48..=57, 65..=90, 94..=122, 124, 126];
+
+/// Validates that header line `raw[ls..le)` has a non-empty RFC 7230 token name immediately followed by `:`
+/// and contains zero bare CR/LF/NUL/control bytes (blocks header smuggling).
+local jr_valid_header_line(raw: [int], ls: int, le: int) -> bool {
+  // Phase 0: scan token characters before `:`; Phase 1: scan value bytes after `:`.
+  st = loop {
+    initial p = ls;
+    initial .seen_colon = false;
+    initial name_len = 0;
+    initial .bad = false;
+    while p < le && !bad;
+    b = jr_get(raw, p, 0);
+    if !seen_colon {
+      if b == 58 {
+        seen_colon' = true;
+        bad' = name_len == 0;
+      } else if jr_is_header_tchar(b) {
+        name_len' = name_len + 1;
+      } else {
+        bad' = true;
+      }
+    } else if b == 9 || b is int[32..=126] || b is int[128..=255] {
+      bad' = false;
+    } else {
+      // Reject bare CR (13), LF (10), NUL (0), DEL (127), and other C0 control bytes.
+      bad' = true;
+    };
+    p' = p + 1;
+  };
+  !st.bad && st.seen_colon
+}
+
 /// Closed header-scan error status inside `rpc_parse_headers`.
 type HdrScanErr = #ok | #malformedHeader | #frameTooLarge;
 
-/// Parses all CRLF-separated header lines in `raw[0..sep]`, requiring exactly one valid
-/// `Content-Length` header not exceeding `max_frame_bytes`.
+/// Parses all CRLF-separated header lines in `raw[0..sep]`, requiring exactly one valid `Content-Length`
+/// header not exceeding `max_frame_bytes`.
 rpc_parse_headers(raw: [int], sep: int, max_frame_bytes: int) -> int | #malformedHeader | #frameTooLarge {
   // Walk header lines `[ls, le)` separated by `\r\n`, counting `Content-Length` occurrences.
   hdr = loop {
@@ -137,8 +173,11 @@ rpc_parse_headers(raw: [int], sep: int, max_frame_bytes: int) -> int | #malforme
           },
         };
       }
+    } else if !jr_valid_header_line(raw, ls, le) {
+      // Reject bare CR/LF smuggling, missing `:`, space before `:`, or control bytes.
+      err' = #malformedHeader;
     } else {
-      // Non-`Content-Length` headers (e.g. `Content-Type`) are skipped cleanly.
+      // Well-formed non-`Content-Length` headers (e.g. `Content-Type`) are skipped cleanly.
       ls' = next_ls;
     }
   };

@@ -1,10 +1,10 @@
-// Pure-Zed compression facade (`gzip`, `bzip2`, `xz`, raw `deflate`) and composable
-// two-stage `CodecPipeline` (`libzed::codec::compress`, `PortCaps = []`).
+// Pure-Zed compression facade (`gzip`, `bzip2`, `xz`, raw `deflate`) and composable two-stage `CodecPipeline`
+// (`libzed::codec::compress`, `PortCaps = []`).
 //
 // Exposes `O(1)` zero-allocation magic-byte sniffing (`detect_compression`), uniform single-stage
-// encode/decode entrypoints enforcing fail-closed output-byte and expansion-ratio limits, and
-// two-stage `CodecPipeline` composition (`comp_then`, `comp_pipeline_encode`, `comp_pipeline_decode`).
-// Pure (`PortCaps = []`), zero I/O.
+// encode/decode entrypoints enforcing fail-closed output-byte and expansion-ratio limits, and two-stage
+// `CodecPipeline` composition (`comp_then`, `comp_pipeline_encode`, `comp_pipeline_decode`). Pure
+// (`PortCaps = []`), zero I/O.
 
 import src.codec.archive_base.{archive_ratio_ok};
 
@@ -40,8 +40,8 @@ struct CodecPipeline { outer: int, inner: int }
 
 /// Strictly `O(1)`, zero-alloc magic-byte sniffer (`1f 8b` gzip, `BZh1..9` bzip2, `fd 37 7a 58 5a 00` xz).
 ///
-/// Inspects only the leading 2..=6 header bytes and returns `COMP_NONE()` when no container magic
-/// matches (including raw headerless DEFLATE streams).
+/// Inspects only the leading 2..=6 header bytes and returns `COMP_NONE()` when no container magic matches
+/// (including raw headerless DEFLATE streams).
 detect_compression(data: [int]) -> int = if data.len >= 2
   && codec_get_u8(data, 0) == 31
   && codec_get_u8(data, 1) == 139 {
@@ -84,8 +84,8 @@ comp_encode(kind: int, data: [int]) -> [int] | #unsupportedCompression = match k
 
 /// Inflates a raw RFC 1951 DEFLATE stream under both `max_out` and `max_ratio` caps.
 ///
-/// Rejects trailing unconsumed bytes (`r.next_pos != data.len`) as `#badDeflate` and post-decode
-/// expansion ratio violations as `#limitExceeded`.
+/// Rejects trailing unconsumed bytes (`r.next_pos != data.len`) as `#badDeflate` and post-decode expansion
+/// ratio violations as `#limitExceeded`.
 local comp_decode_deflate_limited(data: [int], max_out: int, max_ratio: int) -> [int]
   | #badDeflate
   | #limitExceeded {
@@ -139,8 +139,8 @@ comp_decode_auto(data: [int], max_out: int, max_ratio: int) -> [int]
 
 /// Constructs a composable two-stage codec pipeline (`outer.then(inner)`).
 ///
-/// Encoding applies `inner` first and wraps the result with `outer`; decoding unwraps `outer`
-/// first and then decodes the inner payload with `inner`.
+/// Encoding applies `inner` first and wraps the result with `outer`; decoding unwraps `outer` first and then
+/// decodes the inner payload with `inner`.
 comp_then(outer: int, inner: int) -> CodecPipeline = CodecPipeline(outer:, inner:);
 
 /// Encodes `data` through `pipe.inner` and then wraps the intermediate bytes with `pipe.outer`.
@@ -154,7 +154,8 @@ comp_pipeline_encode(pipe: CodecPipeline, data: [int]) -> [int] | #unsupportedCo
 
 /// Decodes `data` by unwrapping `pipe.outer` first and then decoding `pipe.inner` under limits.
 ///
-/// Enforces `max_out` and `max_ratio` independently on both the outer and inner decode stages.
+/// Enforces `max_out` and cumulative `max_ratio` against original `data.len` so nested pipelines cannot
+/// amplify compression ratios quadratically (`max_ratio^2`).
 comp_pipeline_decode(pipe: CodecPipeline, data: [int], max_out: int, max_ratio: int) -> [int]
   | #unsupportedCompression
   | #badGzip
@@ -170,5 +171,18 @@ comp_pipeline_decode(pipe: CodecPipeline, data: [int], max_out: int, max_ratio: 
   #badDeflate -> #badDeflate,
   #corruptChecksum -> #corruptChecksum,
   #limitExceeded -> #limitExceeded,
-  mid -> comp_decode_limited(pipe.inner, mid, max_out, max_ratio),
+  mid -> {
+    // Clamp inner stage output by original `data.len * max_ratio` to block `max_ratio^2` bombs.
+    inner_cap = if max_ratio > 0 { min(max_out, max(max(1, data.len) * max_ratio, 256)) } else { max_out };
+    match comp_decode_limited(pipe.inner, mid, inner_cap, max_ratio) {
+      #unsupportedCompression -> #unsupportedCompression,
+      #badGzip -> #badGzip,
+      #badBzip2 -> #badBzip2,
+      #badXz -> #badXz,
+      #badDeflate -> #badDeflate,
+      #corruptChecksum -> #corruptChecksum,
+      #limitExceeded -> #limitExceeded,
+      out -> if !archive_ratio_ok(data.len, out.len, max_ratio) { #limitExceeded } else { out },
+    }
+  },
 };
